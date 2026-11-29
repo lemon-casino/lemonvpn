@@ -91,6 +91,7 @@ impl Engine {
             state::start_recorder(shutdown.clone()),
             events::start(shutdown.clone()),
             crate::group_policy::start(shutdown.clone()),
+            crate::dns_transport::start_idle_reaper(shutdown.clone()),
             thread::spawn({
                 let shutdown = shutdown.clone();
                 move || {
@@ -168,6 +169,7 @@ impl Engine {
         }
         STOPPING.store(true, Ordering::SeqCst);
         self.shutdown.cancel();
+        crate::dns_transport::flush();
         crate::lan::shutdown();
         crate::dns_server::shutdown();
         crate::connections::close_all();

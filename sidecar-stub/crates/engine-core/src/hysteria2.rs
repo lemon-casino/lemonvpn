@@ -11,17 +11,23 @@
 //! Salamander obfuscation are not implemented; links asking for obfs fail up
 //! front instead of failing authentication mysteriously.
 
+use std::future::{poll_fn, Future};
 use std::io;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::{Arc, LazyLock, OnceLock, mpsc};
+use std::pin::pin;
+use std::sync::{mpsc, Arc, LazyLock, Mutex, OnceLock};
+use std::task::Poll;
 use std::thread;
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::time::Instant;
 
-/// QUIC connect + H3 auth must finish inside this window.
+/// Time available for queueing and setting up the QUIC tunnel.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+const DIAL_QUEUE_CAPACITY: usize = 32;
+const HALF_CLOSE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Auth success status (`protocol/http.go:17`).
 const STATUS_AUTH_OK: u16 = 233;
@@ -83,6 +89,7 @@ pub(crate) fn hy2(
         .or_else(|| addrs.first())
         .ok_or_else(|| invalid("节点地址解析失败"))?;
 
+    let budget = crate::io_budget::Budget::new(DIAL_TIMEOUT);
     let (outer, inner) = loopback_pair()?;
     let (reply_tx, reply_rx) = mpsc::channel();
     let job = Job {
@@ -92,16 +99,27 @@ pub(crate) fn hy2(
         insecure,
         host: host.to_owned(),
         port,
-        inner: Some(inner),
+        inner,
         reply: reply_tx,
+        budget: budget.clone(),
     };
     sender()
-        .send(job)
-        .map_err(|_| invalid("Hysteria2 工作线程已退出"))?;
-    match reply_rx.recv() {
+        .try_send(job)
+        .map_err(|error| match error {
+            tokio::sync::mpsc::error::TrySendError::Full(_) => {
+                io::Error::new(io::ErrorKind::WouldBlock, "Hysteria2 拨号队列已满")
+            }
+            tokio::sync::mpsc::error::TrySendError::Closed(_) => invalid("Hysteria2 工作线程已退出"),
+        })?;
+    match reply_rx.recv_timeout(budget.remaining()?) {
         Ok(result) => result.map(|()| outer),
-        Err(_) => Err(invalid("Hysteria2 工作线程已退出")),
+        Err(mpsc::RecvTimeoutError::Timeout) => Err(dial_timeout()),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(invalid("Hysteria2 工作线程已退出")),
     }
+}
+
+fn dial_timeout() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "Hysteria2 连接超时")
 }
 
 /// Loopback socket pair: the caller keeps `outer`, the worker relays `inner`
@@ -121,11 +139,12 @@ struct Job {
     insecure: bool,
     host: String,
     port: u16,
-    inner: Option<TcpStream>,
+    inner: TcpStream,
     reply: mpsc::Sender<io::Result<()>>,
+    budget: crate::io_budget::Budget,
 }
 
-type JobTx = tokio::sync::mpsc::UnboundedSender<Job>;
+type JobTx = tokio::sync::mpsc::Sender<Job>;
 
 /// The one worker: owns the tokio runtime (QUIC drivers need one) and serves
 /// dials one at a time. Relay pumps are spawned onto the runtime, so the
@@ -133,7 +152,7 @@ type JobTx = tokio::sync::mpsc::UnboundedSender<Job>;
 fn sender() -> &'static JobTx {
     static SENDER: OnceLock<JobTx> = OnceLock::new();
     SENDER.get_or_init(|| {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Job>();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Job>(DIAL_QUEUE_CAPACITY);
         thread::spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -161,13 +180,29 @@ async fn dial_and_relay(job: Job) {
         port,
         inner,
         reply,
+        budget,
     } = job;
-    let Some(inner) = inner else {
-        let _ = reply.send(Err(invalid("缺少桥接套接字")));
-        return;
+    let result = async {
+        let transfer = tokio::time::timeout(
+            budget.remaining()?,
+            run_job(password, server, server_name, insecure, host, port, inner),
+        )
+        .await
+        .map_err(|_| dial_timeout())??;
+        budget.remaining()?;
+        Ok::<_, io::Error>(transfer)
+    }
+    .await;
+    match result {
+        Ok(transfer) => {
+            if reply.send(Ok(())).is_ok() {
+                tokio::spawn(transfer);
+            }
+        }
+        Err(error) => {
+            let _ = reply.send(Err(error));
+        }
     };
-    let result = run_job(password, server, server_name, insecure, host, port, inner).await;
-    let _ = reply.send(result);
 }
 
 async fn run_job(
@@ -178,7 +213,7 @@ async fn run_job(
     host: String,
     port: u16,
     inner: TcpStream,
-) -> io::Result<()> {
+) -> io::Result<impl Future<Output = ()> + Send + 'static> {
     let local: SocketAddr = if server.is_ipv4() {
         "0.0.0.0:0".parse().expect("valid bind address")
     } else {
@@ -201,63 +236,87 @@ async fn run_job(
     )?;
     endpoint.set_default_client_config(client);
 
-    let (conn, preface) = tokio::time::timeout(DIAL_TIMEOUT, async {
-        let conn = endpoint
-            .connect(server, &server_name)
-            .map_err(|e| io_err("Hysteria2 拨号", e))?
-            .await
-            .map_err(|e| io_err("Hysteria2 连接", e))?;
-        let preface = authenticate(&conn, &password).await?;
-        Ok::<_, io::Error>((conn, preface))
-    })
-    .await
-    .map_err(|_| invalid("Hysteria2 连接超时"))??;
-
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| io_err("Hysteria2 目标流", e))?;
+    let conn = endpoint
+        .connect(server, &server_name)
+        .map_err(|e| io_err("Hysteria2 拨号", e))?
+        .await
+        .map_err(|e| io_err("Hysteria2 连接", e))?;
+    let preface = authenticate(&conn, &password).await?;
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|e| io_err("Hysteria2 目标流", e))?;
     send.write_all(&encode_tcp_request(&target_string(&host, port)))
         .await
         .map_err(|e| io_err("Hysteria2 目标请求", e))?;
 
-    let sock = tokio::net::TcpStream::from_std(inner)?;
-    let (mut sock_read, mut sock_write) = sock.into_split();
-    let up = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match sock_read.read(&mut buf).await {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    if send.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-            }
+    inner.set_nonblocking(true)?;
+    let socket = tokio::net::TcpStream::from_std(inner)?;
+    Ok(async move {
+        // The endpoint and critical H3 streams stay alive for the relay.
+        let _keep = (endpoint, preface);
+        let (tcp_read, tcp_write) = socket.into_split();
+        let _ = relay(tcp_read, send, recv, tcp_write, HALF_CLOSE_IDLE_TIMEOUT).await;
+        conn.close(0u32.into(), b"relay finished");
+    })
+}
+
+async fn pump(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    last_progress: &Mutex<Instant>,
+) -> io::Result<()> {
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        let count = reader.read(&mut buffer).await?;
+        if count == 0 {
+            return writer.shutdown().await;
         }
-        let _ = send.finish();
-    });
-    let down = tokio::spawn(async move {
-        let mut buf = vec![0u8; 16 * 1024];
-        loop {
-            match recv.read(&mut buf).await {
-                // quinn's read yields Some(len) for data, None at the FIN.
-                Ok(Some(n)) => {
-                    if sock_write.write_all(&buf[..n]).await.is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
+        writer.write_all(&buffer[..count]).await?;
+        *last_progress.lock().unwrap() = Instant::now();
+    }
+}
+
+async fn relay(
+    tcp_read: impl AsyncRead + Unpin,
+    quic_write: impl AsyncWrite + Unpin,
+    quic_read: impl AsyncRead + Unpin,
+    tcp_write: impl AsyncWrite + Unpin,
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    let last_progress = Mutex::new(Instant::now());
+    let mut up = pin!(pump(tcp_read, quic_write, &last_progress));
+    let mut down = pin!(pump(quic_read, tcp_write, &last_progress));
+    let upload_finished = poll_fn(|cx| {
+        if let Poll::Ready(result) = up.as_mut().poll(cx) {
+            return Poll::Ready(result.map(|()| true));
         }
-        let _ = sock_write.shutdown().await;
-    });
-    tokio::spawn(async move {
-        // The preface streams and connection handles must outlive both pumps:
-        // dropping the endpoint closes the UDP socket and kills the tunnel
-        // mid-relay, and closing a critical H3 stream is a protocol error.
-        let _keep = (endpoint, conn, preface);
-        let _ = up.await;
-        let _ = down.await;
-    });
-    Ok(())
+        down.as_mut().poll(cx).map(|result| result.map(|()| false))
+    })
+    .await?;
+    *last_progress.lock().unwrap() = Instant::now();
+    if upload_finished {
+        drain(down, &last_progress, idle_timeout).await
+    } else {
+        drain(up, &last_progress, idle_timeout).await
+    }
+}
+
+async fn drain(
+    remaining: impl Future<Output = io::Result<()>>,
+    last_progress: &Mutex<Instant>,
+    idle_timeout: Duration,
+) -> io::Result<()> {
+    let mut remaining = pin!(remaining);
+    loop {
+        let deadline = *last_progress.lock().unwrap() + idle_timeout;
+        if let Ok(result) = tokio::time::timeout_at(deadline, remaining.as_mut()).await {
+            return result;
+        }
+        if last_progress.lock().unwrap().elapsed() >= idle_timeout {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "Hysteria2 半关闭超时"));
+        }
+    }
 }
 
 /// H3 client preface streams + the auth exchange; the streams are returned so
@@ -1178,6 +1237,36 @@ mod tests {
         outer.read_to_end(&mut back).unwrap();
         assert_eq!(back, b"hello");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn half_closed_relay_cancels_an_idle_peer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let (mut client, local) = tokio::io::duplex(64);
+            let (remote, mut peer) = tokio::io::duplex(64);
+            let (local_read, local_write) = tokio::io::split(local);
+            let (remote_read, remote_write) = tokio::io::split(remote);
+            client.shutdown().await.unwrap();
+            let transfer = tokio::spawn(relay(
+                local_read,
+                remote_write,
+                remote_read,
+                local_write,
+                Duration::from_millis(30),
+            ));
+            assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+            let error = tokio::time::timeout(Duration::from_secs(2), transfer)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        });
     }
 
     fn hy2_server(password: &'static str, expect: &'static str) -> (u16, thread::JoinHandle<()>) {

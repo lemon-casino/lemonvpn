@@ -94,6 +94,36 @@ pub(crate) fn dependencies(filter: &str) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+pub(crate) fn literal_node_names(filter: &str) -> Result<Vec<String>, String> {
+    if let Some(args) = filter
+        .trim()
+        .strip_prefix("outbound(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return Ok(split_top(args, ",")?.into_iter().map(unquote).collect());
+    }
+    let mut names = Vec::new();
+    for term in split_top(filter, "&&")? {
+        let term = term.trim();
+        let term = term.strip_prefix('!').unwrap_or(term).trim();
+        let Some((call, args)) = term.split_once('(') else {
+            continue;
+        };
+        if call.trim() != "name" {
+            continue;
+        }
+        let Some(args) = args.strip_suffix(')') else {
+            continue;
+        };
+        for arg in split_top(args, ",")? {
+            if !arg.starts_with("keyword:") && !arg.starts_with("regex:") {
+                names.push(unquote(arg));
+            }
+        }
+    }
+    Ok(names)
+}
+
 fn evaluate_term(term: &str, groups: &[Group], nodes: &[Node]) -> Result<HashSet<String>, String> {
     let (negated, body) = match term.strip_prefix('!') {
         Some(body) => (true, body.trim()),

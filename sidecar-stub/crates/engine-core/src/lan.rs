@@ -276,6 +276,7 @@ pub(crate) fn update(body: &str) -> Result<String, (u16, &'static str, String)> 
 fn serve(listener: TcpListener, settings: Settings, stop: Arc<AtomicBool>, udp: Arc<crate::lan_udp::Hub>) {
     let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     while !stop.load(Ordering::SeqCst) && !crate::runtime::stopping() {
+        clients.retain(|(_, task)| !task.is_finished());
         udp.poll();
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -319,7 +320,6 @@ fn serve(listener: TcpListener, settings: Settings, stop: Arc<AtomicBool>, udp: 
             }
             Err(_) => thread::sleep(Duration::from_millis(100)),
         }
-        clients.retain_mut(|(_, task)| !task.is_finished());
     }
     for (socket, _) in &clients {
         crate::connections::close_inbound(socket);

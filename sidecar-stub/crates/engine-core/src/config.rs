@@ -1965,6 +1965,56 @@ fn build(content: String, modified: Option<SystemTime>) -> Config {
     build_with_providers(content, modified, &crate::providers::nodes(&names))
 }
 
+pub(crate) fn configured_node_names() -> Vec<String> {
+    parse(&current().content).nodes.into_iter().map(|node| node.name).collect()
+}
+
+pub(crate) fn saved_node_names() -> Vec<String> {
+    let content = fs::read_to_string(config_path()).unwrap_or_else(|_| DEFAULT_CONFIG.to_owned());
+    parse(&content).nodes.into_iter().map(|node| node.name).collect()
+}
+
+pub(crate) fn saved_alias_references() -> HashSet<String> {
+    let saved = fs::read_to_string(config_path()).unwrap_or_else(|_| DEFAULT_CONFIG.to_owned());
+    let mut parsed = parse(&saved);
+    merge_includes(&mut parsed, &Default::default());
+    let mut names = HashSet::new();
+    names.extend(
+        parsed.rules.into_iter().chain(parsed.fallback).map(|rule| rule.outbound),
+    );
+    for group in parsed.groups {
+        names.extend(
+            [group.default, group.final_outbound, group.dialer, group.landing]
+                .into_iter()
+                .flatten(),
+        );
+        for filter in group.filters {
+            names.extend(crate::group_filter::literal_node_names(&filter).unwrap_or_default());
+        }
+    }
+
+    if let Some(active) = READ_CONFIG.get() {
+        let active = active.read().unwrap_or_else(|p| p.into_inner());
+        names.extend(
+            active.rules.iter().chain([&active.fallback]).map(|rule| rule.outbound.clone()),
+        );
+        for group in &active.groups {
+            names.extend(
+                [&group.default, &group.final_outbound, &group.dialer, &group.landing]
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
+        }
+    }
+    let resources = crate::rules_runtime::current();
+    names.extend(resources.document.bindings.iter().map(|item| item.outbound.clone()));
+    names.extend(resources.document.resolvers.iter().map(|item| item.outbound.clone()));
+    names.extend(resources.document.providers.iter().map(|item| item.outbound.clone()));
+    names.extend(crate::control::selected_members());
+    names
+}
+
 /// The provider roster is injected so tests can parse a source without the
 /// machine's on-disk subscription storage leaking into the assertions.
 fn build_with_providers(

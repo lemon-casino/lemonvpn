@@ -22,6 +22,9 @@ struct Idle {
     socket: TcpStream,
     at: Instant,
 }
+const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_POOL_KEYS: usize = 128;
 #[derive(Default)]
 struct Stat {
     name: String,
@@ -130,6 +133,54 @@ pub fn flush() {
         }
     }
 }
+
+fn expire_idle(pool: &mut BTreeMap<String, Vec<Idle>>) {
+    pool.retain(|_, connections| {
+        connections.retain(|entry| entry.at.elapsed() < IDLE_TIMEOUT);
+        !connections.is_empty()
+    });
+}
+
+pub(crate) fn start_idle_reaper(shutdown: crate::runtime::Shutdown) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !shutdown.wait(IDLE_SWEEP_INTERVAL) {
+            if let Some(pool) = POOL.get() {
+                expire_idle(&mut pool.lock().unwrap());
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn expired_idle_socket_is_closed_without_a_cache_lookup() {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    let socket = TcpStream::connect(address).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let fresh_socket = TcpStream::connect(address).unwrap();
+    let _fresh_peer = listener.accept().unwrap();
+    let mut pool = BTreeMap::from([
+        ("expired".to_owned(), vec![Idle {
+            decision: None,
+            wire: Box::new(socket.try_clone().unwrap()),
+            socket,
+            at: Instant::now() - IDLE_TIMEOUT,
+        }]),
+        ("fresh".to_owned(), vec![Idle {
+            decision: None,
+            wire: Box::new(fresh_socket.try_clone().unwrap()),
+            socket: fresh_socket,
+            at: Instant::now(),
+        }]),
+    ]);
+    expire_idle(&mut pool);
+    assert!(!pool.contains_key("expired"));
+    assert_eq!(pool["fresh"].len(), 1);
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+}
+
 pub fn epoch() -> u64 {
     EPOCH.load(Ordering::Acquire)
 }
@@ -474,15 +525,13 @@ fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<
         serde_json::to_string(resolver).map_err(invalid)?,
         generation
     );
-    let cached = POOL
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .get_mut(&key)
-        .and_then(|list| {
-            list.retain(|v| v.at.elapsed() < Duration::from_secs(30));
+    let cached = {
+        let mut pool = POOL.get_or_init(Default::default).lock().unwrap();
+        pool.get_mut(&key).and_then(|list| {
+            list.retain(|entry| entry.at.elapsed() < IDLE_TIMEOUT);
             list.pop()
-        });
+        })
+    };
     let reused = cached.is_some();
     let (mut wire, socket, decision) = if let Some(idle) = cached {
         (idle.wire, idle.socket, idle.decision)
@@ -569,19 +618,23 @@ fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<
         },
     };
     if let Some(decision)=&decision{crate::config::infrastructure_success(decision);}
-    if reusable && epoch == self::epoch() && generation == crate::config::generation() {
+    if reusable && generation == crate::config::generation() {
         let mut pool = POOL.get().unwrap().lock().unwrap();
-        if pool.len() > 128 {
-            pool.clear();
-        }
-        let list = pool.entry(key).or_default();
-        if list.len() < 4 {
-            list.push(Idle {
-                decision,
-                wire,
-                socket,
-                at: Instant::now(),
-            });
+        if epoch == self::epoch() && !crate::runtime::stopping() {
+            if pool.len() >= MAX_POOL_KEYS && !pool.contains_key(&key) {
+                expire_idle(&mut pool);
+            }
+            if pool.len() < MAX_POOL_KEYS || pool.contains_key(&key) {
+                let list = pool.entry(key).or_default();
+                if list.len() < 4 {
+                    list.push(Idle {
+                        decision,
+                        wire,
+                        socket,
+                        at: Instant::now(),
+                    });
+                }
+            }
         }
     }
     Ok(reply)

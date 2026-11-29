@@ -407,6 +407,10 @@ pub fn selection_override(group: &str) -> Option<String> {
     selection_override_for(group, "tcp")
 }
 
+pub(crate) fn selected_members() -> Vec<String> {
+    selections().values().cloned().collect()
+}
+
 pub fn selection_override_for(group: &str, network: &str) -> Option<String> {
     selections()
         .get(&format!("{network}:{group}"))

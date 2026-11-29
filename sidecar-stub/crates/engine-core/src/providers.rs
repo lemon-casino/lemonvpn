@@ -6,7 +6,7 @@
 //! provider keeps its nodes as share links, which is also the cache: a provider
 //! created with `cache: false` drops them at startup and must be refreshed.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -29,6 +29,7 @@ const DEFAULT_INTERVAL: u64 = 3600;
 const MAX_URL: usize = 4096;
 const MAX_LINK: usize = 8192;
 const MAX_SUBSCRIPTION_BYTES: usize = 8 * 1024 * 1024;
+const MAX_INACTIVE_ALIASES: usize = 512;
 const MAX_PAGE: usize = 100;
 const MAX_INTERVAL: u64 = 31_536_000;
 /// How often the automatic refresh checks whether a provider is due.
@@ -51,8 +52,12 @@ pub struct Provider {
     pub user_agent: String,
     pub cache: bool,
     pub nodes: Vec<Share>,
-    /// Locally deleted subscription links; retained across refresh and restart.
-    pub excluded: HashSet<String>,
+    // Persist the legacy routing name against the link's identity, including while absent.
+    aliases: BTreeMap<String, NodeAlias>,
+    /// Legacy link exclusions apply to every occurrence of a link.
+    excluded: HashSet<String>,
+    /// New exclusions identify a single subscription alias.
+    excluded_aliases: HashSet<String>,
     pub updated_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,
     pub traffic: Option<Traffic>,
@@ -61,6 +66,12 @@ pub struct Provider {
     pub last_error: Option<(String, String)>,
     /// A refresh is queued or running; never persisted.
     pub refreshing: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NodeAlias {
+    name: String,
+    order: usize,
 }
 
 impl Provider {
@@ -79,7 +90,9 @@ impl Provider {
             user_agent,
             cache,
             nodes: Vec::new(),
+            aliases: BTreeMap::new(),
             excluded: HashSet::new(),
+            excluded_aliases: HashSet::new(),
             updated_at: None,
             expires_at: None,
             traffic: None,
@@ -126,7 +139,9 @@ fn load() -> Vec<Provider> {
                         .unwrap_or_else(|| DEFAULT_USER_AGENT.to_owned()),
                     cache: fields[6] == "1",
                     nodes: Vec::new(),
+                    aliases: BTreeMap::new(),
                     excluded: HashSet::new(),
+                    excluded_aliases: HashSet::new(),
                     updated_at: unix_field(fields[7]),
                     expires_at: unix_field(fields[8]),
                     status: match fields[9] {
@@ -144,8 +159,7 @@ fn load() -> Vec<Provider> {
                 });
             }
             Some(&"n") if fields.len() >= 3 => {
-                let (Some(name), Some(link)) = (decode_field(fields[1]), decode_field(fields[2]))
-                else {
+                let Some(link) = decode_field(fields[2]) else {
                     continue;
                 };
                 let Some(provider) = providers.last_mut() else {
@@ -155,19 +169,54 @@ fn load() -> Vec<Provider> {
                     Ok(parsed) => parsed,
                     Err(_) => continue,
                 };
-                parsed.name = Some(name);
+                parsed.name = decode_field(fields[1]);
                 provider.nodes.push(parsed);
             }
-            Some(&"x")
+            Some(&"a")
+                if fields.len() == 4
+                    && fields[1].len() == 64
+                    && fields[1].bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+            {
+                if let (Some(provider), Some(name), Ok(order)) = (
+                    providers.last_mut(),
+                    decode_field(fields[2]),
+                    fields[3].parse(),
+                ) {
+                    provider
+                        .aliases
+                        .insert(fields[1].to_owned(), NodeAlias { name, order });
+                }
+            }
+            Some(&("x" | "xa"))
                 if fields.len() == 2
                     && fields[1].len() == 64
                     && fields[1].bytes().all(|byte| byte.is_ascii_hexdigit()) =>
             {
                 if let Some(provider) = providers.last_mut() {
-                    provider.excluded.insert(fields[1].to_owned());
+                    let exclusions = if fields[0] == "xa" {
+                        &mut provider.excluded_aliases
+                    } else {
+                        &mut provider.excluded
+                    };
+                    exclusions.insert(fields[1].to_owned());
                 }
             }
             _ => {}
+        }
+    }
+    if providers
+        .iter()
+        .any(|provider| !provider.nodes.is_empty() && provider.aliases.is_empty())
+    {
+        allocate_aliases(&mut providers, &config::saved_node_names());
+    }
+    if compact_aliases(&mut providers) {
+        if let Err(error) = save(&providers) {
+            crate::logs::warn(
+                "engine::providers",
+                "Could not save compacted subscription aliases.",
+                Some(crate::logs::fields(&[("error", &error)])),
+            );
         }
     }
     for provider in &mut providers {
@@ -223,10 +272,22 @@ fn render(providers: &[Provider]) -> String {
                 encode_field(Some(&node.link)),
             ));
         }
-        let mut excluded: Vec<_> = provider.excluded.iter().collect();
-        excluded.sort();
-        for fingerprint in excluded {
-            text.push_str(&format!("x {fingerprint}\n"));
+        for (identity, alias) in &provider.aliases {
+            text.push_str(&format!(
+                "a {identity} {} {}\n",
+                encode_field(Some(&alias.name)),
+                alias.order
+            ));
+        }
+        for (record, exclusions) in [
+            ("x", &provider.excluded),
+            ("xa", &provider.excluded_aliases),
+        ] {
+            let mut keys: Vec<_> = exclusions.iter().collect();
+            keys.sort();
+            for key in keys {
+                text.push_str(&format!("{record} {key}\n"));
+            }
         }
     }
     text
@@ -275,31 +336,140 @@ fn save(providers: &[Provider]) -> Result<(), String> {
 /// configuration build while its lock is held; this takes the provider lock and
 /// must never call back into `config`.
 pub fn nodes(existing: &[String]) -> Vec<config::Node> {
-    let store = store();
+    let mut store = store();
+    // Seed old stores in their original order so existing rules and selections retain their target.
+    allocate_aliases(&mut store, existing);
     collect_nodes(&store, existing)
+}
+
+fn identity(provider_kind: &str, node: &Share) -> String {
+    if provider_kind == "inline" {
+        return crate::sha256::hex(format!("{:?}\0{}", node.name, node.link).as_bytes());
+    }
+    crate::sha256::hex(node.link.as_bytes())
+}
+
+fn alias_key(occurrences: &mut HashMap<String, usize>, identity: String) -> String {
+    let count = occurrences.entry(identity.clone()).or_default();
+    let key = if *count == 0 {
+        identity
+    } else {
+        crate::sha256::hex(format!("{identity}:{count}").as_bytes())
+    };
+    *count += 1;
+    key
+}
+
+fn allocate_aliases(providers: &mut [Provider], existing: &[String]) {
+    let mut taken: HashSet<String> = existing.iter().cloned().collect();
+    taken.extend(
+        providers
+            .iter()
+            .flat_map(|provider| provider.aliases.values().map(|alias| alias.name.clone())),
+    );
+    for provider in providers {
+        let mut occurrences = HashMap::new();
+        let mut order = provider
+            .aliases
+            .values()
+            .map(|alias| alias.order)
+            .max()
+            .map_or(0, |previous| previous.saturating_add(1));
+        for (index, node) in provider.nodes.iter().enumerate() {
+            let key = alias_key(&mut occurrences, identity(provider.kind, node));
+            provider.aliases.entry(key).or_insert_with(|| {
+                let base = node
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{}-{}", provider.name, index + 1));
+                let alias = NodeAlias {
+                    name: unique(&base, &mut taken),
+                    order,
+                };
+                order = order.saturating_add(1);
+                alias
+            });
+        }
+    }
+}
+
+fn compact_aliases(providers: &mut [Provider]) -> bool {
+    if !providers
+        .iter()
+        .any(|provider| provider.aliases.len() > MAX_INACTIVE_ALIASES)
+    {
+        return false;
+    }
+    let protected_names = config::saved_alias_references();
+    let mut changed = false;
+    for provider in providers {
+        changed |= trim_aliases(provider, &protected_names);
+    }
+    changed
+}
+
+fn trim_aliases(provider: &mut Provider, protected_names: &HashSet<String>) -> bool {
+    if provider.aliases.len() <= MAX_INACTIVE_ALIASES {
+        return false;
+    }
+    let mut occurrences = HashMap::new();
+    let active: HashSet<_> = provider
+        .nodes
+        .iter()
+        .map(|node| alias_key(&mut occurrences, identity(provider.kind, node)))
+        .collect();
+    let mut inactive: Vec<_> = provider
+        .aliases
+        .iter()
+        .filter(|(key, alias)| {
+            !active.contains(*key)
+                && !protected_names.contains(&alias.name)
+                && !provider.excluded.contains(*key)
+                && !provider.excluded_aliases.contains(*key)
+        })
+        .map(|(key, alias)| (alias.order, key))
+        .collect();
+    if inactive.len() <= MAX_INACTIVE_ALIASES {
+        return false;
+    }
+    inactive.sort_unstable();
+    let count = inactive.len() - MAX_INACTIVE_ALIASES;
+    let expired: Vec<_> = inactive.into_iter().take(count).map(|(_, key)| key.clone()).collect();
+    for key in expired {
+        provider.aliases.remove(&key);
+    }
+    true
+}
+
+fn active_nodes(provider: &Provider) -> impl Iterator<Item = (usize, String, &NodeAlias, &Share)> {
+    let mut occurrences = HashMap::new();
+    provider
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(move |(index, node)| {
+            let identity = identity(provider.kind, node);
+            let key = alias_key(&mut occurrences, identity.clone());
+            let alias = provider.aliases.get(&key)?;
+            if provider.excluded.contains(&identity) || provider.excluded_aliases.contains(&key) {
+                return None;
+            }
+            Some((index, key, alias, node))
+        })
 }
 
 fn collect_nodes(store: &[Provider], existing: &[String]) -> Vec<config::Node> {
     let mut taken: HashSet<String> = existing.iter().cloned().collect();
     let mut nodes = Vec::new();
     for provider in store.iter() {
-        for (index, node) in provider.nodes.iter().enumerate() {
-            let base = node
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("{}-{}", provider.name, index + 1));
-            let name = unique(&base, &mut taken);
-            // Reserve hidden entries' names too, so deleting a duplicate title
-            // cannot silently rename another node and redirect its references.
-            if !provider.excluded.is_empty()
-                && provider
-                    .excluded
-                    .contains(&crate::sha256::hex(node.link.as_bytes()))
-            {
+        let mut active: Vec<_> = active_nodes(provider).collect();
+        active.sort_by_key(|(_, _, alias, _)| alias.order);
+        for (_, _, alias, node) in active {
+            if !taken.insert(alias.name.clone()) {
                 continue;
             }
             nodes.push(config::Node {
-                name,
+                name: alias.name.clone(),
                 protocol: node.protocol.clone(),
                 host: node.host.clone(),
                 port: node.port,
@@ -466,13 +636,7 @@ fn provider_json(provider: &Provider) -> String {
             .as_deref()
             .map(json::quoted)
             .unwrap_or_else(|| "null".to_owned()),
-        provider
-            .nodes
-            .iter()
-            .filter(|node| !provider
-                .excluded
-                .contains(&crate::sha256::hex(node.link.as_bytes())))
-            .count(),
+        active_nodes(provider).count(),
         timestamp(provider.updated_at.filter(|time| *time > UNIX_EPOCH)),
         timestamp(provider.expires_at),
         provider.status,
@@ -841,11 +1005,13 @@ fn fetch_provider(name: &str) -> Result<String, (String, String)> {
         Ok((nodes, fetch::user_info(&response)))
     });
 
+    let existing = config::configured_node_names();
     let mut store = store();
     let previous = store.clone();
-    let Some(provider) = store.iter_mut().find(|provider| provider.name == name) else {
+    let Some(index) = store.iter().position(|provider| provider.name == name) else {
         return Err(("fetch_failed".to_owned(), "订阅已被删除".to_owned()));
     };
+    let provider = &mut store[index];
     provider.refreshing = false;
     match outcome {
         Ok((nodes, info)) => {
@@ -862,7 +1028,9 @@ fn fetch_provider(name: &str) -> Result<String, (String, String)> {
                 .as_ref()
                 .and_then(|info| info.expire)
                 .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
-            let body = provider_json(provider);
+            allocate_aliases(&mut store, &existing);
+            compact_aliases(&mut store);
+            let body = provider_json(&store[index]);
             if let Err(message) = save(&store) {
                 *store = previous;
                 if let Some(provider) = store.iter_mut().find(|provider| provider.name == name) {
@@ -915,6 +1083,7 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
     let mut parsed = share::parse(&link).map_err(|message| (422, "unsupported_value", message))?;
     parsed.name = Some(name.clone());
 
+    let existing = config::configured_node_names();
     if config::node_names()
         .iter()
         .any(|existing| existing == &name)
@@ -928,6 +1097,7 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
                 .nodes
                 .iter()
                 .any(|node| node.name.as_deref() == Some(name.as_str()))
+                || provider.aliases.values().any(|alias| alias.name == name)
         }) {
             return Err((409, "state_conflict", format!("节点 `{name}` 已存在")));
         }
@@ -943,7 +1113,9 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
                     user_agent: DEFAULT_USER_AGENT.to_owned(),
                     cache: true,
                     nodes: Vec::new(),
+                    aliases: BTreeMap::new(),
                     excluded: HashSet::new(),
+                    excluded_aliases: HashSet::new(),
                     updated_at: Some(SystemTime::now()),
                     expires_at: None,
                     traffic: None,
@@ -955,6 +1127,7 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
             }
         };
         store[inline].nodes.push(parsed);
+        allocate_aliases(&mut store, &existing);
         if let Err(message) = save(&store) {
             *store = previous;
             return Err((500, "internal_error", message));
@@ -994,13 +1167,11 @@ pub(crate) fn remove_node_checked(
                 "节点来源已变化，请刷新后重试".to_owned(),
             )
         })?;
-    let index = provider
-        .nodes
-        .iter()
-        .position(|entry| {
-            Some(&entry.link) == node.link.as_ref()
-                && (provider.kind != "inline" || entry.name.as_deref() == Some(node.name.as_str()))
+    let (index, key) = active_nodes(provider)
+        .find(|(_, _, alias, entry)| {
+            alias.name == node.name && Some(&entry.link) == node.link.as_ref()
         })
+        .map(|(index, key, _, _)| (index, key))
         .ok_or_else(|| {
             (
                 409,
@@ -1010,10 +1181,8 @@ pub(crate) fn remove_node_checked(
         })?;
     if provider.kind == "inline" {
         provider.nodes.remove(index);
-    } else if !provider
-        .excluded
-        .insert(crate::sha256::hex(provider.nodes[index].link.as_bytes()))
-    {
+        provider.aliases.remove(&key);
+    } else if !provider.excluded_aliases.insert(key) {
         return Ok(0);
     }
     if let Err(message) = validate(collect_nodes(&store, existing)) {
@@ -1036,8 +1205,12 @@ pub(crate) fn remove_node_checked(
 
 #[cfg(test)]
 mod tests {
-    use super::{render, Provider, Traffic};
+    use super::{
+        active_nodes, allocate_aliases, collect_nodes, render, trim_aliases, NodeAlias, Provider,
+        Traffic, MAX_INACTIVE_ALIASES,
+    };
     use crate::share::parse;
+    use std::collections::HashSet;
     use std::time::{Duration, UNIX_EPOCH};
 
     fn provider() -> Provider {
@@ -1069,5 +1242,74 @@ mod tests {
         // Free-form values are Base64, so a name with a space cannot break the
         // line format.
         assert!(!text.contains("HK 01"));
+    }
+
+    #[test]
+    fn subscription_alias_exclusion_only_hides_one_identical_link() {
+        let mut providers = [provider()];
+        let duplicate = providers[0].nodes[0].clone();
+        providers[0].nodes.push(duplicate);
+        allocate_aliases(&mut providers, &[]);
+        let first = active_nodes(&providers[0]).next().unwrap().1;
+        providers[0].excluded_aliases.insert(first.clone());
+        let visible = collect_nodes(&providers, &[]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "HK 01 #2");
+        assert!(render(&providers).contains(&format!("xa {first}\n")));
+
+        providers[0].excluded.insert(first);
+        assert!(collect_nodes(&providers, &[]).is_empty());
+    }
+
+    #[test]
+    fn regression_keeps_subscription_aliases_when_same_name_nodes_reorder_or_disappear() {
+        let mut provider = provider();
+        let first = provider.nodes[0].clone();
+        let second = parse("vless://11111111-2222-3333-4444-555555555555@other:443#HK 01").unwrap();
+        provider.nodes.push(second.clone());
+        let mut providers = [provider];
+        allocate_aliases(&mut providers, &[]);
+        providers[0].nodes.reverse();
+        allocate_aliases(&mut providers, &[]);
+        let nodes = collect_nodes(&providers, &[]);
+        assert_eq!(
+            (nodes[0].name.as_str(), nodes[0].host.as_str()),
+            ("HK 01", "h")
+        );
+        assert_eq!(
+            (nodes[1].name.as_str(), nodes[1].host.as_str()),
+            ("HK 01 #2", "other")
+        );
+
+        providers[0].nodes = vec![
+            second,
+            parse("vless://11111111-2222-3333-4444-555555555555@new:443#HK 01").unwrap(),
+        ];
+        allocate_aliases(&mut providers, &[]);
+        assert_eq!(collect_nodes(&providers, &[])[1].name, "HK 01 #3");
+        providers[0].nodes.push(first);
+        assert_eq!(collect_nodes(&providers, &[])[0].name, "HK 01");
+    }
+
+    #[test]
+    fn trims_old_aliases_without_losing_active_or_referenced_names() {
+        let mut providers = [provider()];
+        allocate_aliases(&mut providers, &[]);
+        let provider = &mut providers[0];
+        let key = |order: usize| format!("{order:064x}");
+        for order in 1..=MAX_INACTIVE_ALIASES + 6 {
+            provider.aliases.insert(
+                key(order),
+                NodeAlias { name: format!("old-{order}"), order },
+            );
+        }
+        provider.excluded_aliases.insert(key(2));
+        assert!(trim_aliases(provider, &HashSet::from(["old-1".to_owned()])));
+        assert_eq!(provider.aliases.len(), MAX_INACTIVE_ALIASES + 3);
+        assert!(provider.aliases.contains_key(&key(1)));
+        assert!(provider.aliases.contains_key(&key(2)));
+        assert!(!provider.aliases.contains_key(&key(3)));
+        assert!(provider.aliases.contains_key(&key(MAX_INACTIVE_ALIASES + 6)));
+        assert_eq!(active_nodes(provider).next().unwrap().2.name, "HK 01");
     }
 }
