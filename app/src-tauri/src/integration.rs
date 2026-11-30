@@ -311,10 +311,17 @@ pub fn service_action(resources: &Path, install: bool) -> Result<Status, String>
         let mut child = std::process::Command::new("osascript")
             .arg("-e")
             .arg(&script)
-            .stdout(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|err| format!("无法调用管理员授权：{err}"))?;
+        let stderr_reader = child.stderr.take().map(|stderr| {
+            std::thread::spawn(move || {
+                let mut reason = String::new();
+                let _ = stderr.take(64 * 1024).read_to_string(&mut reason);
+                reason
+            })
+        });
         let deadline = Instant::now() + Duration::from_secs(120);
         let outcome = loop {
             match child.try_wait() {
@@ -325,16 +332,23 @@ pub fn service_action(resources: &Path, install: bool) -> Result<Status, String>
                 Ok(None) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
                     return Err("管理员授权超时，请重试并在弹窗内确认".into());
                 }
-                Err(err) => return Err(format!("管理员授权失败：{err}")),
+                Err(err) => {
+                    if let Some(handle) = stderr_reader {
+                        let _ = handle.join();
+                    }
+                    return Err(format!("管理员授权失败：{err}"));
+                }
             }
         };
+        let reason = stderr_reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
         if !outcome.success() {
-            let mut reason = String::new();
-            if let Some(stderr) = child.stderr.as_mut() {
-                let _ = stderr.read_to_string(&mut reason);
-            }
             let reason = reason.trim();
             return Err(format!(
                 "TUN 服务操作失败（{}）",

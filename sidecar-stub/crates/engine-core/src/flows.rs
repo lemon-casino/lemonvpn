@@ -86,7 +86,7 @@ fn new_flow(
     }
 }
 
-fn prune_records(flows: &mut VecDeque<Flow>, reserve: usize) {
+fn prune_records(flows: &mut VecDeque<Flow>, reserve: usize) -> bool {
     let maximum = crate::control::runtime_limit("flows.max_flows", MAX_FLOWS);
     let retention = Duration::from_secs(crate::control::runtime_limit(
         "flows.retention_seconds",
@@ -96,19 +96,33 @@ fn prune_records(flows: &mut VecDeque<Flow>, reserve: usize) {
         .checked_sub(retention)
         .unwrap_or(SystemTime::UNIX_EPOCH);
     flows.retain(|flow| flow.ended_at.is_none_or(|ended| ended >= cutoff));
-    while flows.len().saturating_add(reserve) > maximum {
-        flows.pop_front();
+    prune_to_capacity(flows, maximum.saturating_sub(reserve))
+        && flows.len().saturating_add(reserve) <= maximum
+}
+
+fn prune_to_capacity(flows: &mut VecDeque<Flow>, capacity: usize) -> bool {
+    while flows.len() > capacity {
+        let Some(index) = flows.iter().position(|flow| flow.ended_at.is_some()) else {
+            return false;
+        };
+        flows.remove(index);
         DROPPED.fetch_add(1, Ordering::Relaxed);
     }
+    true
 }
 
 pub(crate) fn apply_runtime_limits() {
     prune_records(&mut store(), 0);
 }
-fn push(flow: Flow) {
+fn push(flow: Flow) -> bool {
     let mut flows = store();
-    prune_records(&mut flows, 1);
-    flows.push_back(flow);
+    if prune_records(&mut flows, 1) {
+        flows.push_back(flow);
+        true
+    } else {
+        DROPPED.fetch_add(1, Ordering::Relaxed);
+        false
+    }
 }
 
 /// Records an active flow; dropping the guard marks it closed.
@@ -128,10 +142,10 @@ pub fn begin(
     }
     let flow = new_flow(src, host, port, domain, domain_source, decision);
     let id = flow.id.clone();
-    push(flow);
-    Guard {
-        id,
-        finished: false,
+    if push(flow) {
+        Guard { id, finished: false }
+    } else {
+        Guard { id: String::new(), finished: true }
     }
 }
 
@@ -195,6 +209,7 @@ pub(crate) fn blocked_udp(src: SocketAddr, host: &str, port: u16, decision: &Dec
 }
 
 impl Guard {
+    pub(crate) fn id(&self)->&str{&self.id}
     pub(crate) fn link_connection(&self, id: &str) -> Option<(String, Option<&'static str>)> {
         let mut flows = store();
         let flow = flows
@@ -272,6 +287,8 @@ pub(crate) fn list_page(
         "{network}|{state_filter}|{}",
         connection_id.unwrap_or_default()
     );
+    let instance = state::instance_id();
+    let cursor_prefix = format!("fp-{instance}.");
     let mut snapshots = SNAPSHOTS
         .get_or_init(|| Mutex::new(VecDeque::new()))
         .lock()
@@ -279,8 +296,8 @@ pub(crate) fn list_page(
     snapshots.retain(|snapshot| snapshot.at.elapsed() < Duration::from_secs(30));
     let (snapshot, offset) = if let Some(cursor) = cursor {
         let (id, offset) = cursor
-            .strip_prefix("fp-")
-            .and_then(|value| value.split_once('-'))
+            .strip_prefix(&cursor_prefix)
+            .and_then(|value| value.split_once('.'))
             .ok_or("cursor_expired")?;
         let id: u64 = id.parse().map_err(|_| "cursor_expired")?;
         let offset: usize = offset.parse().map_err(|_| "cursor_expired")?;
@@ -320,10 +337,10 @@ pub(crate) fn list_page(
         (snapshots.back().unwrap(), 0)
     };
     let end = offset.saturating_add(limit).min(snapshot.rows.len());
-    let next = (end < snapshot.rows.len()).then(|| format!("fp-{}-{end}", snapshot.id));
+    let next = (end < snapshot.rows.len()).then(|| format!("{cursor_prefix}{}.{end}", snapshot.id));
     Ok(format!(
         r#"{{"instance_id":"{}","observed_at":"{}","coverage":{{"userspace_tcp":"full","userspace_udp":"full","kernel_direct":"none","kernel_block":"none","dns_intercept":"none","kernel_bypass":"none"}},"dropped_records":"{}","flows":[{}],"next_cursor":{}}}"#,
-        state::instance_id(),
+        instance,
         snapshot.observed,
         snapshot.dropped,
         snapshot.rows[offset..end].join(","),
@@ -376,10 +393,16 @@ mod tests {
     use super::{begin, blocked, detail, list, Guard};
     use crate::config::Decision;
     use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::MutexGuard;
+
+    fn serial() -> MutexGuard<'static, ()> {
+        crate::control::test_settings_lock()
+    }
 
     fn decision(outbound: &'static str) -> Decision {
         Decision {
             epoch: crate::connections::route_epoch(outbound, "tcp"),
+            answer_ips: Default::default(),
             process: None,
             outbound: outbound.to_owned(),
             chain: Vec::new(),
@@ -397,6 +420,7 @@ mod tests {
 
     #[test]
     fn closes_a_flow_when_its_guard_drops() {
+        let _guard = serial();
         let guard: Guard = begin(
             src(),
             "example.com",
@@ -405,6 +429,9 @@ mod tests {
             Some("http_host"),
             &decision("direct"),
         );
+        let dialing = list("tcp", "dialing", None, 100).unwrap();
+        assert!(dialing.contains(r#""state":"dialing""#), "{dialing}");
+        assert!(guard.link_connection("test-connection").is_some());
         let active = list("tcp", "active", None, 100).unwrap();
         assert!(active.contains(r#""state":"active""#), "{active}");
         assert!(
@@ -417,7 +444,22 @@ mod tests {
     }
 
     #[test]
+    fn regression_flow_capacity_reclaims_finished_records_before_live_ones() {
+        let _guard = serial();
+        let active = super::new_flow(src(), "example.com", 443, None, None, &decision("direct"));
+        let mut finished = super::new_flow(src(), "example.org", 443, None, None, &decision("direct"));
+        finished.ended_at = Some(std::time::SystemTime::now());
+        let active_id = active.id.clone();
+        let mut flows = std::collections::VecDeque::from([active, finished]);
+        assert!(super::prune_to_capacity(&mut flows, 1));
+        assert_eq!(flows[0].id, active_id);
+        assert!(!super::prune_to_capacity(&mut flows, 0));
+        assert_eq!(flows[0].id, active_id);
+    }
+
+    #[test]
     fn records_blocked_flows_and_their_detail() {
+        let _guard = serial();
         blocked(
             src(),
             "blocked.example",
@@ -443,6 +485,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_filters() {
+        let _guard = serial();
         assert!(list("sctp", "all", None, 10).is_err());
         assert!(list("tcp", "bogus", None, 10).is_err());
     }

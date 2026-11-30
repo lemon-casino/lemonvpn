@@ -79,7 +79,9 @@ pub struct Record {
     pub fields: Option<String>,
 }
 
-pub struct Subscription {
+pub struct Subscription<'a> {
+    id: u64,
+    store: &'a LogStore,
     /// Retained matching records strictly after the supplied cursor, oldest
     /// first. Empty for a connection without a cursor.
     pub replay: Vec<Record>,
@@ -88,6 +90,12 @@ pub struct Subscription {
     /// replay; otherwise it is the newest retained sequence.
     pub ready_id: String,
     pub instance: String,
+}
+
+impl Drop for Subscription<'_> {
+    fn drop(&mut self) {
+        self.store.lock().subscribers.retain(|subscriber| subscriber.id != self.id);
+    }
 }
 
 #[derive(Debug)]
@@ -107,12 +115,14 @@ struct Inner {
     ring: VecDeque<Record>,
     subscribers: Vec<Subscriber>,
     next_seq: u64,
+    next_subscriber: u64,
     /// Highest sequence dropped from the ring. A cursor at this sequence is
     /// still complete: every record after it is retained.
     expired_before: u64,
 }
 
 struct Subscriber {
+    id: u64,
     level: Level,
     sender: SyncSender<Record>,
 }
@@ -127,6 +137,7 @@ impl LogStore {
                 ring: VecDeque::with_capacity(capacity),
                 subscribers: Vec::new(),
                 next_seq: 1,
+                next_subscriber: 1,
                 expired_before: 0,
             }),
         }
@@ -176,7 +187,7 @@ impl LogStore {
         minimum: Level,
         filter: &str,
         after: Option<&str>,
-    ) -> Result<Subscription, CursorError> {
+    ) -> Result<Subscription<'_>, CursorError> {
         let mut inner = self.lock();
         inner.prune(self.capacity, self.retention, SystemTime::now());
         let latest = inner.next_seq - 1;
@@ -216,11 +227,16 @@ impl LogStore {
         };
 
         let (sender, receiver) = sync_channel(QUEUE_DEPTH);
+        let id = inner.next_subscriber;
+        inner.next_subscriber += 1;
         inner.subscribers.push(Subscriber {
+            id,
             level: minimum,
             sender,
         });
         Ok(Subscription {
+            id,
+            store: self,
             replay,
             receiver,
             ready_id,
@@ -263,6 +279,9 @@ impl Inner {
 }
 
 static STORE: OnceLock<LogStore> = OnceLock::new();
+static JOURNAL:OnceLock<Option<crate::platform::diagnostics::Journal>>=OnceLock::new();
+pub(crate) fn start_journal(){let _=JOURNAL.set(crate::platform::diagnostics::Journal::new(crate::config::data_dir().join("logs"),"engine").ok());}
+pub(crate) fn journal_status()->serde_json::Value{let journal=JOURNAL.get().and_then(Option::as_ref);serde_json::json!({"enabled":journal.is_some(),"scope":"warn/error","max_bytes":8388608,"dropped_records":journal.map_or(0,|j|j.dropped())})}
 
 pub fn store() -> &'static LogStore {
     STORE.get_or_init(|| {
@@ -279,6 +298,7 @@ pub fn emit(level: Level, target: &'static str, message: &'static str, fields: O
         return;
     }
     if crate::control::settings_log_level().accepts(level) {
+        if level>=Level::Warn {if let Some(journal)=JOURNAL.get().and_then(Option::as_ref){journal.append(serde_json::json!({"ts":state::iso8601(SystemTime::now()),"level":level.as_str(),"target":target,"message":message,"fields":fields.as_ref().and_then(|s|serde_json::from_str::<serde_json::Value>(s).ok())}));}}
         store().emit(level, target, message, fields);
     }
 }

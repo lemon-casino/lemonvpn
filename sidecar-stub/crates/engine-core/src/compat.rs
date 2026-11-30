@@ -7,6 +7,9 @@ use crate::{
         tun_bridge::TunBridge,
     },
 };
+#[path = "compat_endpoint_dns.rs"]
+mod endpoint_dns;
+use endpoint_dns::{tls_endpoint, EndpointDns, Endpoints};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -14,13 +17,14 @@ use std::{
     net::{SocketAddr, TcpStream, UdpSocket},
     sync::{
         atomic::{AtomicBool, AtomicU16, Ordering},
-        Mutex,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 
 static ROUTER: AtomicU16 = AtomicU16::new(0);
 static DNS_PORT: AtomicU16 = AtomicU16::new(0);
+static PROTOCOL_HEALTH_REQUESTED: AtomicBool = AtomicBool::new(false);
 static BACKEND: Mutex<Option<Backend>> = Mutex::new(None);
 static BACKEND_V6: Mutex<Option<Backend>> = Mutex::new(None);
 static UDP_LEASES:Mutex<BTreeMap<u16,usize>>=Mutex::new(BTreeMap::new());
@@ -48,14 +52,18 @@ pub(crate) fn hot_apply_json() -> String {
 }
 
 struct Backend {
-    process: CoreProcess,
+    process: Option<CoreProcess>,
+    endpoint_dns: EndpointDns,
+    password: Arc<str>,
+    health_check: Instant,
+    failures: u8,
+    verified: BTreeMap<String, Instant>,
     entries: BTreeMap<String, (Value, u16)>,
     used: BTreeMap<String, Instant>,
     collected: Instant,
     direct_port: u16,
     uplink: Option<String>,
     ipv6: bool,
-    checked: Instant,
 }
 
 pub(crate) fn random_secret() -> io::Result<String> {
@@ -96,7 +104,7 @@ pub(crate) fn dns_endpoint() -> io::Result<SocketAddr> {
 }
 pub(crate) fn flush_tun_dns()->io::Result<()> {
     let mut errors=Vec::new();
-    for slot in [&BACKEND,&BACKEND_V6] {if let Some(backend)=slot.lock().unwrap().as_ref(){if let Err(e)=backend.process.request("POST","/cache/dns/flush",None){errors.push(e.to_string());}}}
+    for slot in [&BACKEND,&BACKEND_V6] {if let Some(backend)=slot.lock().unwrap().as_ref(){if let Err(e)=backend.process().and_then(|process| process.request("POST","/cache/dns/flush",None)){errors.push(e.to_string());}}}
     if let Some(bridge)=TUN.lock().unwrap().as_ref(){if let Err(e)=bridge.flush_dns(){errors.push(e.to_string());}}
     if errors.is_empty(){Ok(())}else{Err(io::Error::other(errors.join("；")))}
 }
@@ -106,6 +114,8 @@ fn base_config(
     direct_port: u16,
     uplink: &Option<String>,
     ipv6: bool,
+    endpoint_dns_port: u16,
+    password: &str,
 ) -> Value {
     let mut listeners = vec![
         json!({"name":"lemonvpn-direct","type":"socks","listen":"127.0.0.1","port":direct_port,"udp":true,"proxy":"DIRECT"}),
@@ -141,6 +151,9 @@ fn base_config(
         }
         listeners.push(json!({"name":name,"type":"socks","listen":"127.0.0.1","port":port,"udp":true,"proxy":format!("node-{key}")}));
     }
+    for listener in &mut listeners {
+        listener["users"] = json!([{"username":managed::SOCKS_USER,"password":password}]);
+    }
     let mut config = json!({"ipv6":true,"allow-lan":false,"mode":"rule","log-level":"warning","find-process-mode":"off","listeners":listeners,"proxies":proxies,"rules":["MATCH,REJECT"],"tun":{"enable":false},"profile":{"store-selected":false,"store-fake-ip":false},"dns":{"enable":true,"ipv6":true,"enhanced-mode":"redir-host","default-nameserver":["223.5.5.5","1.1.1.1"],"nameserver":["223.5.5.5","1.1.1.1"]}});
     config["tcp-concurrent"]=true.into();
     config["hosts"]=Value::Object(hosts);
@@ -154,17 +167,31 @@ fn base_config(
             DNS_PORT.load(Ordering::Relaxed)
         )]);
     }
+    let server = format!("udp://127.0.0.1:{endpoint_dns_port}");
+    let policies: serde_json::Map<String, Value> = entries.values()
+        .filter_map(|(node, _)| tls_endpoint(node))
+        .map(|(name, _)| (name, Value::String(server.clone())))
+        .collect();
+    if !policies.is_empty() {
+        config["dns"]["proxy-server-nameserver"] = config["dns"]["nameserver"].clone();
+        config["dns"]["proxy-server-nameserver-policy"] = Value::Object(policies);
+    }
     config
 }
 
-fn listener(node: Option<&config::Node>, address: Option<&str>) -> io::Result<u16> {
+struct LocalListener {
+    port: u16,
+    password: Arc<str>,
+}
+
+fn listener(node: Option<&config::Node>, address: Option<&str>) -> io::Result<LocalListener> {
     if crate::runtime::stopping() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "引擎正在停止"));
     }
     // Render outside the backend lock; parsing config/providers must never invert locks.
     let rendered = node.map(|node| {
-        let addresses=endpoint_addresses(address.unwrap_or(&node.host))?;
-        render_endpoints(node,addresses)
+        let addresses = node_endpoint_addresses(node, address)?;
+        render_endpoints(node, addresses)
     }).transpose()?;
     listener_rendered(rendered)
 }
@@ -175,17 +202,28 @@ fn render_endpoints(node:&config::Node,mut addresses:Vec<String>)->io::Result<Va
     let first=addresses.first().ok_or_else(||io::Error::other("节点没有可用地址"))?.clone();
     if managed::egress_families().is_some(){let ipv6=first.parse::<std::net::IpAddr>().unwrap().is_ipv6();addresses.retain(|a|a.parse::<std::net::IpAddr>().is_ok_and(|ip|ip.is_ipv6()==ipv6));}
     let mut value=render_node(node,Some(&first))?;
-    if addresses.len()>1{value["_lemonvpn_addresses"]=json!(addresses);}
+    if tls_socks(&value) && value["server"].as_str().is_some_and(|name| name.parse::<std::net::IpAddr>().is_err()) {
+        value["_lemonvpn_tls_addresses"] = json!(addresses);
+    } else if addresses.len() > 1 {
+        value["_lemonvpn_addresses"] = json!(addresses);
+    }
     Ok(value)
 }
+fn tls_socks(value: &Value) -> bool {
+    value["type"].as_str() == Some("socks5") && value["tls"].as_bool() == Some(true)
+}
+
 fn register_endpoint(value:&mut Value,hosts:&mut serde_json::Map<String,Value>){
+    if let Some(object) = value.as_object_mut() {
+        object.remove("_lemonvpn_tls_addresses");
+    }
     if let Some(addresses)=value.as_object_mut().and_then(|v|v.remove("_lemonvpn_addresses")){
         let alias=format!("endpoint-{}.invalid",crate::sha256::hex(addresses.to_string().as_bytes()));
         hosts.insert(alias.clone(),addresses);value["server"]=alias.into();
     }
 }
 
-fn listener_rendered(rendered: Option<Value>) -> io::Result<u16> {
+fn listener_rendered(rendered: Option<Value>) -> io::Result<LocalListener> {
     if crate::runtime::stopping() {
         return Err(io::Error::new(io::ErrorKind::Interrupted, "引擎正在停止"));
     }
@@ -194,81 +232,196 @@ fn listener_rendered(rendered: Option<Value>) -> io::Result<u16> {
         .map(|n| crate::sha256::hex(n.to_string().as_bytes()));
     let ipv6 = if managed::egress_families().is_some() {
         let first = rendered.as_ref().and_then(|v|v.as_array().and_then(|a|a.first()).or(Some(v)));
-        first.and_then(|v|v.get("server")).and_then(Value::as_str)
+        first.and_then(|value| value["_lemonvpn_tls_addresses"].get(0).or_else(|| value.get("server"))).and_then(Value::as_str)
             .and_then(|v|v.parse::<std::net::IpAddr>().ok()).map(|ip|ip.is_ipv6())
             .unwrap_or_else(||managed::egress_families()==Some([false,true]))
     } else { false };
     let uplink = if managed::egress_families().is_some() { managed::uplink_for(ipv6)? } else { managed::uplink_name() };
     let mut guard = backend_slot(ipv6).lock().unwrap();
-    if guard.as_mut().is_some_and(|b|b.uplink!=uplink) { guard.take(); }
-    if guard.as_mut().is_some_and(|b| !b.process.alive()) {
-        *guard = None;
+    if guard.as_ref().is_some_and(|backend| backend.uplink != uplink) {
+        guard.take();
     }
     if guard.is_none() {
-        let direct_port = managed::free_port()?;
-        let entries = BTreeMap::new();
-        let directory = config::data_dir()
-            .join("compat")
-            .join(format!("protocols-{}-{}", std::process::id(), if ipv6 {6}else{4}));
-        let process = CoreProcess::start(
-            &managed::core_path()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "缺少协议兼容内核"))?,
-            directory,
-            base_config(&entries, direct_port, &uplink, ipv6),
-            random_secret()?,
-        )?;
-        *guard = Some(Backend {
-            process,
-            entries,
+        let removed = crate::platform::protocol_cleanup::collect(&config::data_dir().join("compat"));
+        if removed > 0 {
+            crate::logs::info("engine::protocols", "已清理旧进程的临时配置。", Some(crate::logs::fields(&[("released", &removed.to_string())])));
+        }
+        let mut backend = Backend {
+            process: None,
+            endpoint_dns: EndpointDns::bind()?,
+            password: random_secret()?.into(),
+            health_check: Instant::now(),
+            failures: 0,
+            verified: BTreeMap::new(),
+            entries: BTreeMap::new(),
             used: BTreeMap::new(),
             collected: Instant::now(),
-            direct_port,
+            direct_port: managed::free_datagram_port()?,
             uplink,
             ipv6,
-            checked: Instant::now(),
-        });
-    }
-    let backend = guard.as_mut().unwrap();
-    if managed::egress_families().is_none() && backend.checked.elapsed() >= Duration::from_secs(1) {
-        if let Some(name) = managed::uplink_name() {
-            if backend.uplink.as_ref() != Some(&name) {
-                backend.process.request(
-                    "PATCH",
-                    "/configs",
-                    Some(&json!({"interface-name":name})),
-                )?;
-                backend.uplink = Some(name);
+        };
+        let mut last = None;
+        for _ in 0..3 {
+            match backend.restart() {
+                Ok(()) => {
+                    last = None;
+                    break;
+                }
+                Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
+                    last = Some(error);
+                    backend.direct_port = managed::free_datagram_port()?;
+                }
+                Err(error) => return Err(error),
             }
         }
-        backend.checked = Instant::now();
+        if let Some(error) = last {
+            return Err(error);
+        }
+        *guard = Some(backend);
     }
+    let backend = guard.as_mut().unwrap();
+    if backend.process.as_mut().is_some_and(|process| !process.alive()) {
+        backend.process.take();
+        backend.health_check = Instant::now() - Duration::from_secs(2);
+    }
+    backend.process()?;
     let Some(key) = key else {
-        return Ok(backend.direct_port);
+        return Ok(backend.listener(backend.direct_port));
     };
     if let Some((_, port)) = backend.entries.get(&key) {
-        backend.used.insert(key.clone(),Instant::now());
-        return Ok(*port);
+        let port = *port;
+        if backend.verified.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
+            backend.used.insert(key, Instant::now());
+            return Ok(backend.listener(port));
+        }
+        if backend.process()?.probe_socks_listener(port, &backend.password).is_ok() {
+            backend.verified.insert(key.clone(), Instant::now());
+            backend.used.insert(key, Instant::now());
+            return Ok(backend.listener(port));
+        }
     }
-    if let Err(error)=collect_entries(backend,backend.entries.len()>=1024){
-        if backend.entries.len()>=1024{return Err(error)}
+    let at_capacity = backend.entries.len() >= 1024 && !backend.entries.contains_key(&key);
+    if let Err(error) = collect_entries(backend, at_capacity) {
+        if at_capacity { return Err(error); }
         crate::logs::warn("engine::protocols","空闲配置回收暂未完成，保留原配置。",None);
     }
-    if backend.entries.len() >= 1024 {
+    if backend.entries.len() >= 1024 && !backend.entries.contains_key(&key) {
         return Err(io::Error::other(
             "同时使用的协议配置已达 1024 项，请稍后重试",
         ));
     }
-    let port = managed::free_port()?;
-    backend
-        .entries
-        .insert(key.clone(), (rendered.unwrap(), port));
-    let payload = base_config(&backend.entries, backend.direct_port, &backend.uplink, backend.ipv6);
-    if let Err(error) = backend.process.configure_incremental(payload) {
-        backend.entries.remove(&key);
-        return Err(error);
+    let rendered = rendered.unwrap();
+    let mut last = None;
+    for _ in 0..3 {
+        let port = managed::free_datagram_port()?;
+        let mut pending = backend.entries.clone();
+        pending.insert(key.clone(), (rendered.clone(), port));
+        let payload = backend.configuration(&pending);
+        let requested = backend.process()?.configure_incremental(payload);
+        let applied = requested.is_ok();
+        match requested.and_then(|()| backend.process()?.probe_socks_listener(port, &backend.password)) {
+            Ok(()) => {
+                backend.endpoint_dns.publish(roster_endpoints(&pending), Some(&rendered));
+                backend.entries = pending;
+                backend.verified.insert(key.clone(), Instant::now());
+                backend.used.insert(key, Instant::now());
+                return Ok(backend.listener(port));
+            }
+            Err(error) => {
+                if let Err(rollback) = backend.restore_roster() {
+                    return Err(io::Error::other(format!("内核监听配置失败：{error}，恢复失败：{rollback}")));
+                }
+                if !applied {
+                    return Err(error);
+                }
+                last = Some(error);
+            }
+        }
     }
-    backend.used.insert(key,Instant::now());
-    Ok(port)
+    Err(last.unwrap_or_else(|| io::Error::other("内核监听器未就绪")))
+}
+
+fn roster_endpoints(entries: &BTreeMap<String, (Value, u16)>) -> Endpoints {
+    entries.values().filter_map(|(node, _)| tls_endpoint(node)).collect()
+}
+
+impl Backend {
+    fn configuration(&self, entries: &BTreeMap<String, (Value, u16)>) -> Value {
+        base_config(entries, self.direct_port, &self.uplink, self.ipv6, self.endpoint_dns.port(), &self.password)
+    }
+
+    fn listener(&self, port: u16) -> LocalListener {
+        LocalListener { port, password: Arc::clone(&self.password) }
+    }
+
+    fn process(&self) -> io::Result<&CoreProcess> {
+        self.process.as_ref().ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "协议内核恢复中"))
+    }
+
+    fn restore_roster(&mut self) -> io::Result<()> {
+        let payload = self.configuration(&self.entries);
+        if let Err(error) = self.process()?.configure_incremental(payload) {
+            self.process.take();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn restart(&mut self) -> io::Result<()> {
+        self.process.take();
+        let directory = config::data_dir().join("compat")
+            .join(format!("protocols-{}-{}", std::process::id(), if self.ipv6 { 6 } else { 4 }));
+        let process = CoreProcess::start(
+            &managed::core_path()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "缺少协议兼容内核"))?,
+            directory,
+            self.configuration(&self.entries),
+            random_secret()?,
+        )?;
+        process.probe_socks_listener(self.direct_port, &self.password)
+            .map_err(|error| io::Error::new(io::ErrorKind::AddrInUse, format!("内核直连监听未就绪：{error}")))?;
+        // Reopening cached ports is best-effort. A later use revalidates them
+        // and assigns a new port if a different process obtained one.
+        self.verified.clear();
+        self.process = Some(process);
+        self.failures = 0;
+        Ok(())
+    }
+
+    fn maintain(&mut self) {
+        if self.health_check.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.health_check = Instant::now();
+        let responsive = self.process.as_mut().is_some_and(|process| {
+            process.alive()
+                && process.probe_controller(Duration::from_millis(500)).is_ok()
+                && process.probe_socks_listener(self.direct_port, &self.password).is_ok()
+        });
+        if responsive {
+            self.failures = 0;
+            let _ = collect_entries(self, false);
+            return;
+        }
+        self.failures = self.failures.saturating_add(1);
+        if self.process.is_some() && self.failures < 3 {
+            return;
+        }
+        let mut result = self.restart();
+        if result.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::AddrInUse) {
+            result = managed::free_datagram_port().and_then(|port| {
+                self.direct_port = port;
+                self.restart()
+            });
+        }
+        match result {
+            Ok(()) => crate::logs::info("engine::protocols", "协议内核已恢复。", None),
+            Err(error) => {
+                crate::logs::warn("engine::protocols", "协议内核恢复失败，将重试。", Some(crate::logs::fields(&[("error", &error.to_string())])));
+                self.health_check = Instant::now() + Duration::from_secs(3);
+            }
+        }
+    }
 }
 
 /// Only retire idle listeners absent from the core's TCP/UDP tracker snapshot.
@@ -276,7 +429,7 @@ fn listener_rendered(rendered: Option<Value>) -> io::Result<u16> {
 fn collect_entries(backend:&mut Backend,force:bool)->io::Result<()> {
     if backend.entries.is_empty() || (!force && backend.collected.elapsed()<Duration::from_secs(60)){return Ok(())}
     backend.collected=Instant::now();
-    let text=backend.process.request("GET","/connections",None)?;
+    let text=backend.process()?.request("GET","/connections",None)?;
     let snapshot:Value=serde_json::from_str(&text).map_err(io::Error::other)?;
     let rows=snapshot["connections"].as_array().ok_or_else(||io::Error::other("内核连接快照无效，保留协议配置"))?;
     let active=rows.iter().filter_map(|v|v["chains"].as_array()).flatten().filter_map(Value::as_str).collect::<std::collections::HashSet<_>>();
@@ -284,16 +437,24 @@ fn collect_entries(backend:&mut Backend,force:bool)->io::Result<()> {
     let remove=backend.entries.keys().filter(|key|!leases.contains_key(&backend.entries[*key].1) && backend.used.get(*key).is_some_and(|at|at.elapsed()>Duration::from_secs(120)) && !active.contains(format!("node-{key}").as_str()) && !active.iter().any(|name|name.starts_with(&format!("hop-{key}-")))).cloned().collect::<Vec<_>>();
     drop(leases);
     if remove.is_empty(){return Ok(())}
-    let old=backend.entries.clone();
-    for key in &remove{backend.entries.remove(key);}
-    if let Err(error)=backend.process.configure_incremental(base_config(&backend.entries,backend.direct_port,&backend.uplink,backend.ipv6)){backend.entries=old;return Err(error)}
-    for key in &remove{backend.used.remove(key);}
+    let mut pending = backend.entries.clone();
+    for key in &remove { pending.remove(key); }
+    if let Err(error) = backend.process()?.configure_incremental(backend.configuration(&pending)) {
+        backend.restore_roster()?;
+        return Err(error);
+    }
+    backend.endpoint_dns.publish(roster_endpoints(&pending), None);
+    backend.entries = pending;
+    for key in &remove {
+        backend.used.remove(key);
+        backend.verified.remove(key);
+    }
     crate::logs::info("engine::protocols","已回收空闲协议配置。",Some(crate::logs::fields(&[("released",&remove.len().to_string())])));
     Ok(())
 }
 
 fn control(
-    port: u16,
+    listener: LocalListener,
     command: u8,
     host: &str,
     target_port: u16,
@@ -301,16 +462,11 @@ fn control(
     let budget=crate::io_budget::Budget::new(Duration::from_secs(12));
     let _scope=budget.enter();
     let stream = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
+        &SocketAddr::from(([127, 0, 0, 1], listener.port)),
         crate::io_budget::remaining(Duration::from_secs(3))?,
     )?;
     let mut stream=crate::io_budget::Stream(stream);
-    stream.write_all(&[5, 1, 0])?;
-    let mut method = [0; 2];
-    stream.read_exact(&mut method)?;
-    if method != [5, 0] {
-        return Err(io::Error::other("协议内核拒绝 SOCKS 握手"));
-    }
+    managed::socks_handshake(&mut stream, &listener.password)?;
     let mut request = vec![5, command, 0];
     write_address(&mut request, host, target_port)?;
     stream.write_all(&request)?;
@@ -338,6 +494,25 @@ fn endpoint_addresses(host: &str) -> io::Result<Vec<String>> {
     Ok(result)
 }
 
+fn node_endpoint_addresses(node: &config::Node, address: Option<&str>) -> io::Result<Vec<String>> {
+    let endpoint = address.unwrap_or(&node.host);
+    if let Ok(ip) = endpoint.parse::<std::net::IpAddr>() {
+        if node.host.parse::<std::net::IpAddr>().is_err() && tls_socks(&render_node(node, None)?) {
+            // The pinned SOCKS adapter selects addresses by TLS name. Keep
+            // the full bootstrap answer for concurrent connections, while
+            // selecting the backend matching the requested address family.
+            let mut addresses = endpoint_addresses(&node.host)?;
+            addresses.retain(|address| address.parse::<std::net::IpAddr>()
+                .is_ok_and(|candidate| candidate.is_ipv6() == ip.is_ipv6()));
+            if !addresses.iter().any(|address| address == endpoint) {
+                return Err(io::Error::other("待探测地址已离开节点的引导 DNS 答案"));
+            }
+            return Ok(addresses);
+        }
+    }
+    endpoint_addresses(endpoint)
+}
+
 pub(crate) fn connect(
     node: Option<&config::Node>,
     address: Option<&str>,
@@ -347,11 +522,22 @@ pub(crate) fn connect(
     if managed::egress_families().is_some() {
         if let Some(node) = node {
             let mut last = io::Error::other("节点没有可用地址");
-            for endpoint in endpoint_addresses(address.unwrap_or(&node.host))? {
-                let mut endpoints=endpoint_addresses(address.unwrap_or(&node.host))?;
-                endpoints.retain(|a|a!=&endpoint);endpoints.insert(0,endpoint);
-                let result = render_endpoints(node,endpoints).and_then(|v|listener_rendered(Some(v))).and_then(|p|control(p,1,host,port));
-                match result { Ok((stream,_))=>return Ok(stream),Err(e)=>last=e }
+            let addresses = node_endpoint_addresses(node, address)?;
+            let mut tried = [false; 2];
+            for (index, endpoint) in addresses.iter().enumerate() {
+                let family = usize::from(endpoint.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv6()));
+                if std::mem::replace(&mut tried[family], true) {
+                    continue;
+                }
+                let mut endpoints = addresses.clone();
+                endpoints.swap(0, index);
+                let result = render_endpoints(node, endpoints)
+                    .and_then(|rendered| listener_rendered(Some(rendered)))
+                    .and_then(|listener| control(listener, 1, host, port));
+                match result {
+                    Ok((stream, _)) => return Ok(stream),
+                    Err(error) => last = error,
+                }
             }
             return Err(last);
         }
@@ -361,14 +547,22 @@ pub(crate) fn connect(
     control(listener(node, address)?, 1, host, port).map(|(stream, _)| stream)
 }
 
-fn chain_listener(nodes: &[config::Node], network: &str) -> io::Result<u16> {
+fn chain_listener(nodes: &[config::Node], network: &str) -> io::Result<LocalListener> {
     chain_listener_at(nodes,network,None)
 }
-fn chain_listener_at(nodes: &[config::Node], network: &str, endpoint:Option<&str>) -> io::Result<u16> {
+fn chain_listener_at(nodes: &[config::Node], network: &str, endpoint:Option<&str>) -> io::Result<LocalListener> {
     if let Some(error) = chain_error(nodes, network) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, error));
     }
     let proxies: Vec<_> = nodes.iter().enumerate().map(|(index,node)|{
+        if index > 0 {
+            let proxy = render_node(node, None)?;
+            if tls_socks(&proxy) {
+                // The preceding proxy resolves the original name while Mihomo
+                // uses the same name for SNI and certificate verification.
+                return Ok(proxy);
+            }
+        }
         let mut addresses=endpoint_addresses(&node.host)?;
         if index==0 {if let Some(endpoint)=endpoint {addresses.retain(|a|a!=endpoint);addresses.insert(0,endpoint.into());}}
         // Only the first hop is physically dialed here. Later hops must use a
@@ -501,11 +695,12 @@ impl Datagram {
     }
 
     fn open_port(
-        listener: u16,
+        listener: LocalListener,
         node: Option<&config::Node>,
         host: &str,
         port: u16,
     ) -> io::Result<Self> {
+        let listener_port = listener.port;
         let (control, mut relay) = control(listener, 3, "0.0.0.0", 0)?;
         if relay.ip().is_unspecified() {
             relay.set_ip("127.0.0.1".parse().unwrap());
@@ -518,7 +713,7 @@ impl Datagram {
         socket.set_nonblocking(true)?;
         control.set_nonblocking(true)?;
         Ok(Self {
-            _lease:UdpLease::new(listener),
+            _lease:UdpLease::new(listener_port),
             control,
             socket,
             host: host.to_owned(),
@@ -669,22 +864,24 @@ pub(crate) fn bridge_process(
 pub(crate) fn refresh_tun_processes() {
     // Query accepted configuration before acquiring the bridge lock (fixed lock order).
     let names = remember_process_names();
-    for slot in [&BACKEND,&BACKEND_V6] {if let Ok(mut guard)=slot.try_lock(){if let Some(backend)=guard.as_mut(){let _=collect_entries(backend,false);}}}
     if !HOT_PENDING.swap(false, Ordering::AcqRel) {
         return;
     }
-    let result = (|| {
-        for slot in [&BACKEND,&BACKEND_V6] {
-            if let Some(backend) = slot.lock().unwrap().as_ref() {
-                backend.process.request("POST", "/cache/dns/flush", None)?;
-            }
-        }
+    // Both owners get a chance to synchronize even if one kernel is down.
+    let tun = (|| {
         if let Some(bridge) = TUN.lock().unwrap().as_mut() {
             bridge.update_processes(names)?;
             bridge.flush_dns()?;
         }
         Ok::<(), io::Error>(())
     })();
+    let mut result = tun;
+    for slot in [&BACKEND, &BACKEND_V6] {
+        if let Some(backend) = slot.lock().unwrap().as_ref() {
+            let flush = backend.process().and_then(|process| process.request("POST", "/cache/dns/flush", None));
+            result = result.and(flush.map(|_| ()));
+        }
+    }
     let mut last = HOT_ERROR.lock().unwrap();
     if let Err(error) = result {
         HOT_PENDING.store(true, Ordering::Release);
@@ -705,8 +902,10 @@ pub(crate) fn refresh_tun_processes() {
 pub(crate) fn refresh_network() {
     use std::sync::atomic::AtomicU64;
     static REVISION: AtomicU64 = AtomicU64::new(0);
+    if let Ok(mut guard) = TUN.try_lock() {
+        if let Some(bridge) = guard.as_mut() { bridge.alive(); }
+    }
     let Some(revision)=managed::network_revision() else {return};
-    if let Some(bridge)=TUN.lock().unwrap().as_mut() { bridge.alive(); }
     let previous=REVISION.swap(revision,Ordering::AcqRel);
     if previous==0 || previous==revision {return}
     // Only POSIX hosts report revisions. Do not alter Windows recovery paths.
@@ -718,9 +917,41 @@ pub(crate) fn refresh_network() {
     crate::logs::info("engine::network","Network changed or resumed; stale connections and resolver state released.",None);
 }
 
+pub(crate) fn maintain_protocol_backend() {
+    if PROTOCOL_HEALTH_REQUESTED.load(Ordering::Acquire)
+        && [&BACKEND, &BACKEND_V6].iter().all(|slot| slot.try_lock().is_ok_and(|guard| guard.is_none()))
+    {
+        let _ = listener_rendered(None);
+    }
+    for slot in [&BACKEND, &BACKEND_V6] {
+        if let Ok(mut guard) = slot.try_lock() {
+            if let Some(backend) = guard.as_mut() {
+                backend.maintain();
+            }
+        }
+    }
+}
+
+pub(crate) fn protocol_health() -> io::Result<()> {
+    PROTOCOL_HEALTH_REQUESTED.store(true, Ordering::Release);
+    let mut running = false;
+    for slot in [&BACKEND, &BACKEND_V6] {
+        let guard = slot.try_lock().map_err(|_| io::Error::other("协议内核正在更新"))?;
+        if let Some(backend) = guard.as_ref() {
+            if backend.process.is_none() || backend.failures != 0 {
+                return Err(io::Error::other("协议内核正在恢复"));
+            }
+            running = true;
+        }
+    }
+    if running { Ok(()) } else { Err(io::Error::other("协议内核正在启动")) }
+}
+
 pub(crate) fn enable_tun() -> io::Result<()> {
-    // Read preferences before the bridge mutex: settings writes take settings -> TUN.
+    // Read preferences and process names before the bridge mutex:
+    // config/settings writes take config/settings -> TUN.
     let dns_settings = crate::dns_settings::effective().map_err(io::Error::other)?;
+    let process_names = remember_process_names();
     if !crate::platform::current().tun_supported() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -746,7 +977,7 @@ pub(crate) fn enable_tun() -> io::Result<()> {
         DNS_PORT.load(Ordering::Relaxed),
         password,
         config::data_dir().join("compat"),
-        remember_process_names(),
+        process_names,
         dns_settings,
     ) {
         Ok(bridge) => bridge,
@@ -768,6 +999,7 @@ pub(crate) fn disable_tun() -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn shutdown() {
+    PROTOCOL_HEALTH_REQUESTED.store(false, Ordering::Release);
     let _ = disable_tun();
     BACKEND.lock().unwrap().take();
     BACKEND_V6.lock().unwrap().take();
@@ -814,9 +1046,12 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
     if !result.is_object() {
         return Err(io::Error::other("节点必须为对象"));
     }
+    crate::share::validate_native_dialer(&result).map_err(io::Error::other)?;
     result.as_object_mut().unwrap().remove("dialer-proxy");
     result.as_object_mut().unwrap().remove("interface-name");
     result.as_object_mut().unwrap().remove("routing-mark");
+    result.as_object_mut().unwrap().remove("_lemonvpn_addresses");
+    result.as_object_mut().unwrap().remove("_lemonvpn_tls_addresses");
     if result.get("tls").and_then(Value::as_bool) == Some(true)
         || matches!(node.protocol.as_str(), "trojan" | "hysteria" | "hysteria2" | "tuic")
     {
@@ -834,7 +1069,10 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
         }
     }
     if let Some(address) = address {
-        result["server"] = address.into();
+        // This Mihomo adapter derives its TLS server name from server itself.
+        if !tls_socks(&result) || node.host.parse::<std::net::IpAddr>().is_ok() {
+            result["server"] = address.into();
+        }
     }
     result["name"] = node.name.clone().into();
     result["port"] = node.port.into();

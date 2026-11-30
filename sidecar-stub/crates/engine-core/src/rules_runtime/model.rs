@@ -24,6 +24,7 @@ impl Default for Document {
             cache: CacheSettings::default(),
             bootstrap: vec![
                 "udp://223.5.5.5:53".into(),
+                "udp://119.29.29.29:53".into(),
                 "udp://[2400:3200::1]:53".into(),
             ],
         }

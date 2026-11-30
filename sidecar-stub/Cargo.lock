@@ -537,6 +537,7 @@ name = "lemonvpn-engine-stub"
 version = "0.1.0"
 dependencies = [
  "lemonvpn-engine-core",
+ "serde_json",
 ]
 
 [[package]]

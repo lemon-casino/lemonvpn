@@ -184,6 +184,11 @@ fn status(state: &mut State) -> io::Result<String> {
     };
     Ok(json!({"settings": settings, "revision": revision(&settings), "active": state.listener.is_some(), "error": state.error, "addresses": addresses, "address_error": address_error, "protocols": ["http", "socks5"], "ipv4_only": true}).to_string())
 }
+pub(crate) fn healthy() -> bool {
+    let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
+    read(&mut state).is_ok_and(|settings| !settings.enabled || state.listener.is_some() && state.error.is_none())
+}
+
 pub(crate) fn status_json() -> io::Result<String> {
     status(&mut STATE.lock().unwrap_or_else(|p| p.into_inner()))
 }

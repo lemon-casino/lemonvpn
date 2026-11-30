@@ -88,12 +88,24 @@ pub fn handle(value: &Value) -> Option<io::Result<Value>> {
         Ok(json!({"ok":true,"artifact":id}))
     })())
 }
+pub fn clear() {
+    *TRANSFER.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
 pub fn read(id: &str) -> io::Result<crate::dns_settings::DnsSettings> {
-    let state = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
-    let transfer = state
+    let mut state = TRANSFER.lock().unwrap_or_else(|p| p.into_inner());
+    if state
         .as_ref()
-        .filter(|t| t.complete && t.id == id && t.at.elapsed() < Duration::from_secs(120))
-        .ok_or_else(error)?;
+        .is_some_and(|t| t.at.elapsed() >= Duration::from_secs(120))
+    {
+        *state = None;
+    }
+    let matches = state
+        .as_ref()
+        .is_some_and(|t| t.complete && t.id == id && t.at.elapsed() < Duration::from_secs(120));
+    if !matches {
+        return Err(error());
+    }
+    let transfer = state.take().unwrap();
     serde_json::from_slice(&transfer.bytes).map_err(|_| error())
 }
 

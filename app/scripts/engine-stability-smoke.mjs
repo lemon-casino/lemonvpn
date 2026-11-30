@@ -29,6 +29,7 @@ const artifactSha256 = attached?.engineSha256 ?? createHash('sha256').update(awa
 const startedAt = new Date().toISOString();
 const processSamples = [];
 const engine = attached ? null : spawn(snapshot, [], {
+  stdio: ['ignore', 'ignore', 'pipe'],
   windowsHide: true,
   env: {...process.env, LEMONVPN_ENGINE_PORT: '0', LEMONVPN_DATA_DIR: folder, LEMONVPN_PARENT_PID: String(process.pid)}
 });

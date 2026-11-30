@@ -11,6 +11,7 @@ use std::{
 };
 
 const MAX_ASSET: usize = 64 * 1024 * 1024;
+pub(crate) const SETTINGS_FILE: &str = "geodata-settings.json";
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Sources {
@@ -96,7 +97,8 @@ struct State {
     load_error: Option<String>,
 }
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
-static WRITE: Mutex<()> = Mutex::new(());
+// Acquire this before rules_runtime::APPLY when committing settings and sources together.
+pub(crate) static WRITE: Mutex<()> = Mutex::new(());
 static JOB: Mutex<Option<String>> = Mutex::new(None);
 fn now() -> u64 {
     SystemTime::now()
@@ -125,7 +127,7 @@ fn read_json<T: serde::de::DeserializeOwned>(name: &str) -> Result<Option<T>, St
 fn stored() -> std::sync::MutexGuard<'static, State> {
     STATE
         .get_or_init(|| {
-            let (stored, load_error) = match read_json::<Stored>("geodata-settings.json") {
+            let (stored, load_error) = match read_json::<Stored>(SETTINGS_FILE) {
                 Ok(Some(stored)) => match validate(&stored.settings, false) {
                     Ok(()) => (stored, None),
                     Err(e) => (default_stored(), Some(e)),
@@ -198,6 +200,46 @@ pub fn settings_json() -> Value {
     });
     value
 }
+
+pub(crate) struct DownloadRetarget {
+    pub(crate) contents: String,
+    next: Stored,
+}
+
+impl DownloadRetarget {
+    pub(crate) fn publish(self) {
+        stored().stored = self.next;
+        crate::events::runtime_changed();
+    }
+}
+
+/// The caller holds WRITE and has checked that a group replacement exists.
+pub(crate) fn retarget_download_group(
+    name: &str,
+    replacement: Option<&str>,
+) -> Result<Option<DownloadRetarget>, String> {
+    let mut next = stored().stored.clone();
+    let download = &mut next.settings.download;
+    if download
+        .group_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix("group-"))
+        != Some(name)
+    {
+        return Ok(None);
+    }
+    match replacement {
+        Some("direct") => {
+            download.route = "direct".into();
+            download.group_id = None;
+        }
+        Some(group) => download.group_id = Some(format!("group-{group}")),
+        None => return Err("地理数据仍使用此下载组，请选择替代策略组或直连".into()),
+    }
+    let contents = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+    Ok(Some(DownloadRetarget { contents, next }))
+}
+
 pub fn patch(value: &Value) -> Result<(), String> {
     let _write = WRITE.lock().unwrap_or_else(|p| p.into_inner());
     let mut candidate = stored().stored.clone();
@@ -250,7 +292,7 @@ pub fn patch(value: &Value) -> Result<(), String> {
     }
     validate(&candidate.settings, true)?;
     crate::storage::write_atomic(
-        &config::data_dir().join("geodata-settings.json"),
+        &config::data_dir().join(SETTINGS_FILE),
         &serde_json::to_vec(&candidate).map_err(|e| e.to_string())?,
     )
     .map_err(|e| format!("保存地理数据设置失败：{e}"))?;

@@ -227,7 +227,18 @@ pub fn query(
     use_cache: bool,
     network: impl FnOnce() -> io::Result<Packet>,
 ) -> io::Result<Reply> {
-    query_inner(query, pool, generation, use_cache, false, network)
+    query_inner(query, pool, generation, use_cache, false, None, network)
+}
+pub(crate) fn query_local(
+    query: &[u8],
+    generation: &str,
+    use_cache: bool,
+    resolver_revision: u64,
+    network: impl FnOnce() -> io::Result<Packet>,
+) -> io::Result<Reply> {
+    query_inner(
+        query, crate::dns_local::POOL, generation, use_cache, false, Some(resolver_revision), network,
+    )
 }
 fn query_inner(
     query: &[u8],
@@ -235,6 +246,7 @@ fn query_inner(
     generation: &str,
     use_cache: bool,
     force: bool,
+    local_revision: Option<u64>,
     network: impl FnOnce() -> io::Result<Packet>,
 ) -> io::Result<Reply> {
     let options = crate::rules_runtime::current().document.cache.clone();
@@ -246,14 +258,14 @@ fn query_inner(
             prefetch: false,
         });
     };
-    let key = format!(
-        "{}|{}|{}|{}|{}",
-        generation,
-        crate::dns_transport::epoch(),
-        crate::dns_transport::route_key(pool),
-        pool,
-        qkey
-    );
+    let transport_epoch = crate::dns_transport::epoch();
+    let key = match local_revision {
+        Some(revision) => format!("local|{generation}|{transport_epoch}|{revision}|{qkey}"),
+        None => format!(
+            "{generation}|{transport_epoch}|{}|{pool}|{qkey}",
+            crate::dns_transport::route_key(pool)
+        ),
+    };
     let epoch = EPOCH.load(Ordering::Acquire);
     let pending;
     let owner;
@@ -267,7 +279,7 @@ fn query_inner(
                     entry.hits += 1;
                     entry.touched = clock;
                     HITS.fetch_add(1, Ordering::Relaxed);
-                    let prefetch = options.prefetch
+                    let prefetch = local_revision.is_none() && options.prefetch
                         && !entry.prefetch
                         && entry.hits >= 3
                         && entry.ttl > 10
@@ -316,11 +328,13 @@ fn query_inner(
         let mut wire = packet.wire;
         let (_, end) = question(query).unwrap();
         if let Ok((_, after)) = crate::dns::read_name(&wire, 12) {
-            if end == after + 4 {
+            if end == after + 4 && wire.len() >= end && query.len() >= end {
                 wire[12..end].copy_from_slice(&query[12..end]);
             }
         }
-        wire[..2].copy_from_slice(&query[..2]);
+        if wire.len() >= 2 && query.len() >= 2 {
+            wire[..2].copy_from_slice(&query[..2]);
+        }
         return Ok(Reply {
             wire,
             upstream: packet.upstream,
@@ -328,6 +342,40 @@ fn query_inner(
             prefetch: false,
         });
     }
+    struct PendingGuard {
+        key: String,
+        pending: ResultCell,
+        armed: bool,
+    }
+    impl Drop for PendingGuard {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            {
+                let mut state = store();
+                if state
+                    .pending
+                    .get(&self.key)
+                    .is_some_and(|p| Arc::ptr_eq(p, &self.pending))
+                {
+                    state.pending.remove(&self.key);
+                    state.pending_names.remove(&self.key);
+                }
+            }
+            let (lock, wake) = &*self.pending;
+            let mut cell = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if cell.is_none() {
+                *cell = Some(Err("DNS 查询异常中止".into()));
+            }
+            wake.notify_all();
+        }
+    }
+    let mut pending_guard = PendingGuard {
+        key: key.clone(),
+        pending: pending.clone(),
+        armed: true,
+    };
     let mut result = network();
     let mut source = "upstream";
     if result.is_err() && options.stale_seconds > 0 {
@@ -424,6 +472,7 @@ fn query_inner(
     }
     wake.notify_all();
     drop(cell);
+    pending_guard.armed = false;
     result.map(|packet| Reply {
         wire: packet.wire,
         upstream: packet.upstream,
@@ -473,7 +522,7 @@ pub fn prefetch(
     let _=std::thread::Builder::new().name("dns-prefetch".into()).spawn(move || {
         let _reset=reset;
         let _permit = permit;
-        let _ = query_inner(&query, &pool, &generation, true, true, network);
+        let _ = query_inner(&query, &pool, &generation, true, true, None, network);
     });
 }
 

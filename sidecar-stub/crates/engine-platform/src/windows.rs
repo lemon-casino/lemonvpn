@@ -111,7 +111,8 @@ fn probe_physical_index() -> io::Result<u32> {
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(rc as i32));
         }
-        let mut best: Option<(u32, u32)> = None;
+        let mut best_v4: Option<(u32, u32)> = None;
+        let mut best_v6: Option<(u32, u32)> = None;
         let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !current.is_null() {
             let adapter = unsafe { &*current };
@@ -120,22 +121,29 @@ fn probe_physical_index() -> io::Result<u32> {
             let tunnel = adapter.IfType == IF_TYPE_TUNNEL
                 || description.to_ascii_lowercase().contains("wintun")
                 || friendly.eq_ignore_ascii_case(ADAPTER_NAME);
-            let index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
-            let index = if index==0 {adapter.Ipv6IfIndex} else {index};
+            let v4_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+            let v6_index = adapter.Ipv6IfIndex;
             if adapter.OperStatus == IfOperStatusUp
                 && !tunnel
                 // Wintun adapters carry no MAC; this keeps other VPNs' TUNs
                 // out even when their description does not name the driver.
                 && adapter.PhysicalAddressLength > 0
                 && !adapter.FirstGatewayAddress.is_null()
-                && index != 0
-                && best.map_or(true, |(metric, _)| adapter.Ipv4Metric < metric)
             {
-                best = Some((adapter.Ipv4Metric, index));
+                if v4_index != 0 {
+                    if best_v4.map_or(true, |(metric, _)| adapter.Ipv4Metric < metric) {
+                        best_v4 = Some((adapter.Ipv4Metric, v4_index));
+                    }
+                } else if v6_index != 0 {
+                    if best_v6.map_or(true, |(metric, _)| adapter.Ipv6Metric < metric) {
+                        best_v6 = Some((adapter.Ipv6Metric, v6_index));
+                    }
+                }
             }
             current = adapter.Next;
         }
-        return best
+        return best_v4
+            .or(best_v6)
             .map(|(_, index)| index)
             .ok_or_else(|| io::Error::other("没有可用的物理网卡"));
     }
@@ -292,8 +300,8 @@ impl Drop for Routes {
 }
 
 /// A core killed inside the service's job object never runs its own teardown.
-/// Remove the shadow default routes and interface DNS that belong to the stale
-/// adapter, otherwise traffic stays trapped while TUN reports off. The adapter
+/// Remove the shadow default routes from the stale adapter so traffic can leave
+/// through the physical routes after TUN reports off. The adapter
 /// is left in place: the next core reuses it, and the driver has no delete API.
 pub(crate) fn cleanup_stale() {
     let Ok(wintun) = (unsafe { wintun::load() }) else {
@@ -305,24 +313,12 @@ pub(crate) fn cleanup_stale() {
     let Ok(index) = adapter.get_adapter_index() else {
         return;
     };
+    let index = index.to_string();
     for (network, mask) in [("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")] {
-        let _ = Command::new("route")
-            .args(["delete", network, "mask", mask, "if", &index.to_string()])
-            .creation_flags(HIDE_WINDOW)
-            .output();
+        let _ = run_route(&["delete", network, "mask", mask, "if", &index]);
     }
-    for family in ["ipv4", "ipv6"] {
-        let _ = Command::new("netsh")
-            .args([
-                "interface",
-                family,
-                "set",
-                "dnsservers",
-                &format!("name={ADAPTER_NAME}"),
-                "source=dhcp",
-            ])
-            .creation_flags(HIDE_WINDOW)
-            .output();
+    for prefix in ["::/1", "8000::/1"] {
+        let _ = run_route(&["-6", "delete", prefix, "if", &index]);
     }
 }
 
@@ -461,7 +457,7 @@ pub(crate) fn open_tun(config: &TunConfig) -> io::Result<OpenedTun> {
 }
 
 fn run_route(args: &[&str]) -> io::Result<std::process::Output> {
-    Command::new("route")
+    Command::new(crate::managed::system_tool("route.exe")?)
         .args(args)
         .creation_flags(HIDE_WINDOW)
         .output()

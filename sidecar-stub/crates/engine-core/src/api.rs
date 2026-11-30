@@ -370,7 +370,7 @@ pub fn handle(
             };
         }
         ("POST", "/api/v1/tun/set") => {
-            return match tun_set(&body) {
+            return match tun_set(&body, headers) {
                 Ok(body) => {
                     http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}"))
                 }
@@ -821,7 +821,7 @@ fn tun_capability() -> String {
 }
 
 /// 应一次 TUN 开关请求,返回响应体或 (status, code, message)。
-fn tun_set(body: &str) -> Result<String, (u16, &'static str, String)> {
+fn tun_set(body: &str, headers: &str) -> Result<String, (u16, &'static str, String)> {
     if !crate::tun::supported() {
         return Err((
             501,
@@ -834,6 +834,14 @@ fn tun_set(body: &str) -> Result<String, (u16, &'static str, String)> {
         Ok(None) => return Err((400, "invalid_request", "缺少 enabled 布尔字段".to_owned())),
         Err(message) => return Err((400, "invalid_request", message)),
     };
+    if !enabled && std::env::var("LEMONVPN_DOCKER_TUN_REQUIRED").as_deref() == Ok("1") {
+        let allowed = std::env::var("LEMONVPN_DOCKER_TUN_STOP_TOKEN")
+            .is_ok_and(|token| !token.is_empty()
+                && http::header_value(headers, "X-LemonVPN-Container-Stop") == Some(token.as_str()));
+        if !allowed {
+            return Err((409, "tun_required", "Docker 严格模式要求 TUN 常开。请通过容器配置停用。".into()));
+        }
+    }
     let result = if enabled {
         crate::tun::enable()
     } else if crate::tun::active() {
@@ -954,9 +962,10 @@ fn runtime() -> String {
             r#""connections":{{"tcp":{tcp},"udp":{udp},"total":{active}}},"#,
             r#""bytes":{{"upload":"{upload}","download":"{download}"}},"#,
             r#""rates":{rates}}},"#,
-            r#""process":{{"pid":{pid},"cpu_percent":null}},"#,
+            r#""process":{{"pid":{pid},"cpu_percent":{cpu}}},"#,
             r#""last_reload":null}}"#
         ),
+        cpu = state::cpu_percent().map_or_else(||"null".into(),|v|format!("{v:.2}")),
         observed = state::iso8601(now),
         instance = state::instance_id(),
         lifecycle = control::runtime_state(),
@@ -1342,6 +1351,9 @@ fn param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 /// always `stream.ready`. Cursor and level errors are decided before any
 /// stream headers are written.
 fn stream_logs(mut client: TcpStream, query: &str, headers: &str, cors: &str) -> io::Result<()> {
+    let Some(_permit) = crate::admission::log_stream() else {
+        return unavailable(&mut client, "the log stream has its maximum clients", cors);
+    };
     let level = match param(query, "level") {
         Some(value) => match Level::parse(value) {
             Some(level) if level.advertised() => Some(level),
@@ -1540,7 +1552,7 @@ fn stream_events(mut client: TcpStream, query: &str, headers: &str, cors: &str) 
             return Ok(());
         }
         match subscription.next(Duration::from_millis(250)) {
-            Some(event) => {
+            Ok(Some(event)) => {
                 let frame = format!(
                     "id: {}\nevent: {}\ndata: {}\n\n",
                     events::event_id(event.seq),
@@ -1551,13 +1563,17 @@ fn stream_events(mut client: TcpStream, query: &str, headers: &str, cors: &str) 
                 client.flush()?;
                 last_frame = Instant::now();
             }
-            None => {
+            Ok(None) => {
                 if last_frame.elapsed() >= Duration::from_secs(events::HEARTBEAT_SECONDS) {
                     client.write_all(logs::HEARTBEAT.as_bytes())?;
                     client.flush()?;
                     last_frame = Instant::now();
                 }
             }
+            // The client can resume from its last delivered id and receive the
+            // normal expired-cursor response before establishing a new baseline.
+            Err(events::SubscribeError::Expired) => return Ok(()),
+            Err(events::SubscribeError::TooMany) => unreachable!("checked at subscription"),
         }
     }
 }
@@ -1565,7 +1581,8 @@ fn stream_events(mut client: TcpStream, query: &str, headers: &str, cors: &str) 
 /// A 503 needs `Retry-After`, which `respond_with`'s fixed header block lacks.
 fn unavailable(client: &mut TcpStream, message: &str, cors: &str) -> io::Result<()> {
     let body = format!(
-        r#"{{"error":{{"code":"temporarily_unavailable","message":"{message}"}},"request_id":null}}"#
+        r#"{{"error":{{"code":"temporarily_unavailable","message":"{}"}},"request_id":null}}"#,
+        crate::json::escape(message)
     );
     let response = format!(
         "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n{CACHE_HEADERS}{cors}Retry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1582,8 +1599,11 @@ fn error(
     message: &str,
     cors: &str,
 ) -> io::Result<()> {
-    let body =
-        format!(r#"{{"error":{{"code":"{code}","message":"{message}"}},"request_id":null}}"#);
+    let body = format!(
+        r#"{{"error":{{"code":"{}","message":"{}"}},"request_id":null}}"#,
+        crate::json::escape(code),
+        crate::json::escape(message)
+    );
     http::respond_with(client, status, &body, &format!("{CACHE_HEADERS}{cors}"))
 }
 

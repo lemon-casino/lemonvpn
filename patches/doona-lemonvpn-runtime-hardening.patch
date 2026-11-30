@@ -1,0 +1,701 @@
+diff --git a/src/dae/groups.ts b/src/dae/groups.ts
+--- a/src/dae/groups.ts
++++ b/src/dae/groups.ts
+@@ -1,3 +1,4 @@
++import {ipLiteral} from '../api/selectors';
+ import {blockFields, isBareName, isFragment, isQuotable, quote, scanConfig, unquote, type TextBlock, type TextField, type TextToken} from './text';
+ 
+ export type GroupEntry = {
+@@ -386,6 +387,10 @@
+   response: [...dnsRequestKinds, 'upstream', 'answerIp', 'answerGeoip']
+ };
+ export type RuleConditionKind = ConditionKind | DnsConditionKind;
++export function ipRuleValue(value: string): string | null {
++  const ip = ipLiteral(value);
++  return ip ? `${ip}/${ip.includes(':') ? 128 : 32}` : null;
++}
+ // Null when the values cannot be written as one condition, such as `a) # x` or an apostrophe that needs quoting.
+ export function ruleCondition(kind: RuleConditionKind, value: string): string | null {
+   if (kind === 'ruleset' || kind === 'qnameRuleset') return /^[A-Za-z0-9_-]{1,80}$/.test(value.trim()) ? `ruleset('${value.trim()}')` : null;
+@@ -394,6 +399,11 @@
+     .map(v => v.trim())
+     .filter(Boolean);
+   if (values.some(v => syntax.test(v) || (v.includes(':') && !isQuotable(v)))) return null;
++  if (kind === 'domain' || kind === 'domainSuffix') {
++    const ips = values.flatMap(value => ipRuleValue(value) ?? []);
++    if (ips.length) return ips.length === values.length ? conditionText('dip', ips) : null;
++  }
++  if ((kind === 'qnameFull' || kind === 'qnameSuffix') && values.some(v => ipRuleValue(v) !== null)) return null;
+   const condition = conditionText(kind, values);
+   return isFragment(condition) && !condition.includes('->') ? condition : null;
+ }
+diff --git a/src/features/rules/view.ts b/src/features/rules/view.ts
+--- a/src/features/rules/view.ts
++++ b/src/features/rules/view.ts
+@@ -24,7 +24,7 @@
+ import {isFragment, scanConfig, unquote} from '../../dae/text';
+ import {localTime, formatLatency} from '../../i18n/format';
+ import {outboundLabel, preferredHealth, simulatedAddress} from '../../api/selectors';
+-import {conditionKinds, type RuleConditionKind} from '../../dae/groups';
++import {conditionKinds, ipRuleValue, type RuleConditionKind} from '../../dae/groups';
+ import {fileName} from '../../dae/sources';
+ import {coverageView, type CoverageView} from '../shared/coverageView';
+ import {word} from '../../api/labels';
+@@ -395,7 +395,9 @@
+   return {
+     choices: kinds.map(id => ({id, label: t(ruleKindLabels[id])})),
+     hint: kindHints[kind],
+-    help: ['domain', 'qnameFull'].includes(kind)
++    help: ['domain', 'domainSuffix'].includes(kind) && (tokens => tokens.length > 0 && tokens.every(v => ipRuleValue(v) !== null))(value.split(/[,\s]+/).filter(Boolean))
++      ? t('rule.ipAutoDetected')
++      : ['domain', 'qnameFull'].includes(kind)
+       ? t('rule.fullDomainScope')
+       : ['domainSuffix', 'qnameSuffix'].includes(kind)
+         ? t('rule.suffixDomainScope')
+diff --git a/src/features/activity/view.ts b/src/features/activity/view.ts
+--- a/src/features/activity/view.ts
++++ b/src/features/activity/view.ts
+@@ -156,7 +156,7 @@
+   return {
+     since: outbounds ? t('act.since', {time: localTime(outbounds.counter_since, locale)}) : '',
+     total: formatBytes(usage.total, locale),
+-    rows: usage.rows.map((row, i) => ({
++    rows: usage.rows.filter(row => row.bytes !== null && row.bytes > 0n).slice(0, 10).map((row, i) => ({
+       name: outboundLabel(row.name, t),
+       value: row.percent === null ? null : Math.round(row.percent),
+       text: formatBytes(row.bytes, locale),
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -44,8 +44,8 @@
+   "act.modeInterleaved": "routing 区段有普通规则排在 must 规则前面。请先把 must 规则移到 routing 区段最前面，再切换出站模式。",
+   "act.modeNoRouting": "主配置未包含 routing 区段",
+   "act.modeReadOnly": "只读",
+-  "act.modeReadOnlyAction": "请确认 honk 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
+-  "act.modeReadOnlyReason": "honk 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
++  "act.modeReadOnlyAction": "请确认 引擎 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
++  "act.modeReadOnlyReason": "引擎 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
+   "act.modeUnavailable": "此后端不提供",
+   "act.modeWhyReadOnly": "查看只读原因",
+   "act.noConnections": "此后端不提供连接",
+@@ -206,7 +206,7 @@
+   "config.discard": "放弃修改",
+   "config.discardHelp": "离开后，以下项目的未保存修改将丢失：{drafts}。",
+   "config.discardTitle": "放弃未应用的修改？",
+-  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 honk 以应用该文件；若文件更改了需重启的设置，请重启 honk",
++  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 引擎 以应用该文件；若文件更改了需重启的设置，请重启 引擎",
+   "config.draftBackend": "后端配置",
+   "config.draftConfig": "配置文件",
+   "config.draftDiagnostics": "当前草稿的诊断",
+@@ -325,7 +325,7 @@
+   "config.openSourceAt": "打开配置文件：{where}",
+   "config.readOnly": "只读",
+   "config.readOnlyAttempt": "此文件只读",
+-  "config.readOnlyHelp": "后端未开放写入配置。honk 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
++  "config.readOnlyHelp": "后端未开放写入配置。引擎 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
+   "config.readOnlyNote": "后端未开放写入配置，只能在此查看。启用方法见上方说明。",
+   "config.recordingModule": "日志与记录",
+   "config.recordingModuleHelp": "在设置中调整日志级别、流量与 DNS 记录，在对应页面查看日志和事件。",
+@@ -338,7 +338,7 @@
+   "config.restart.copyFailed": "无法复制命令，请选中文本后手动复制",
+   "config.restart.docs": "重新加载与重启",
+   "config.restart.effect": "需重启才会生效",
+-  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 honk。此命令适用于 systemd，其他 init 系统见安装指南。",
++  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 引擎。此命令适用于 systemd，其他 init 系统见安装指南。",
+   "config.restart.planned": "预计下个版本支持直接写入，并提示重启。",
+   "config.restart.title": "{n} 项设置需重启",
+   "config.revisionHelp": "当前生效的配置内容的版本标识，内容变更并生效后会改变。",
+@@ -388,7 +388,7 @@
+   "config.validateNoMain": "后端未返回完整的主配置，因此无法校验",
+   "config.validateOther": "校验只涵盖主配置及其引入文件，不含此文件",
+   "config.warnings": "{n} 个警告",
+-  "config.writeHelp": "若加载后磁盘上的文件已更改，honk 会拒绝写入。",
++  "config.writeHelp": "若加载后磁盘上的文件已更改，引擎 会拒绝写入。",
+   "config.writeRestart": "{n} 项设置需重启才会生效，未写入",
+   "conn.activeCount": "{n} 条进行中",
+   "conn.addRuleFor": "为 {target} 添加路由规则",
+@@ -1009,8 +1009,8 @@
+   "login.invalidCredentials": "用户名或密码错误。",
+   "login.mismatch": "两次输入的密码不一致。",
+   "login.needsSetup": "后端尚未设置管理员，请先创建账号。",
+-  "login.noApiNote": "请使用提供原生 API 的 honk 构建。",
+-  "login.noApiTitle": "此 honk 构建未提供原生 API",
++  "login.noApiNote": "请使用提供原生 API 的 引擎 构建。",
++  "login.noApiTitle": "此 引擎 构建未提供原生 API",
+   "login.note": "{backend} 要求提供 Bearer Token；Token 仅保存在此浏览器中，并随每个请求的 Authorization 请求头发送。",
+   "login.password": "密码",
+   "login.passwordLong": "密码超过 128 个字符。",
+@@ -1160,7 +1160,7 @@
+   "nodes.leaveAllGroups": "移出所有可修改组",
+   "nodes.link": "节点链接",
+   "nodes.linkInvalid": "节点链接须为 协议://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
+-  "nodes.linkRejected": "honk 无法读取此链接：{reason}",
++  "nodes.linkRejected": "引擎 无法读取此链接：{reason}",
+   "nodes.linkTooLong": "添加节点的链接最多 {n} 个字符；更长的链接请在配置编辑器中写入",
+   "nodes.manageGroups": "管理所属组",
+   "nodes.manageGroupsHelp": "勾选加入，取消勾选移除；改选其他组即可更换。通过订阅或地区自动匹配的节点也可单独移出。移出时同步清除该节点在组内的默认或固定选择。",
+@@ -1239,7 +1239,7 @@
+   "nodes.xhttp.headerDuplicate": "Header 名称不能重复（不区分大小写）。",
+   "nodes.xhttp.headerName": "Header {n} 名称",
+   "nodes.xhttp.headerValue": "Header {n} 值",
+-  "nodes.xhttp.help": "留空使用所示默认值。honk 保存时校验，修改选项会改变节点 ID。",
++  "nodes.xhttp.help": "留空使用所示默认值。引擎 保存时校验，修改选项会改变节点 ID。",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "模式",
+   "nodes.xhttp.noGrpcHeader": "省略 gRPC 内容类型（noGRPCHeader）",
+@@ -1299,8 +1299,8 @@
+   "ov.kind.other": "其他",
+   "ov.lastReload": "上次重载",
+   "ov.lim.close": "关闭连接",
+-  "ov.lim.configMissing": "honk 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
+-  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 honk。honk 加载配置期间或存储阻止写入时，仍无法写入。",
++  "ov.lim.configMissing": "引擎 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
++  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 引擎。引擎 加载配置期间或存储阻止写入时，仍无法写入。",
+   "ov.lim.create": "配置文件创建",
+   "ov.lim.dnsCacheDelete": "DNS 缓存条目删除",
+   "ov.lim.dnsCacheFlush": "DNS 缓存清空",
+@@ -1314,7 +1314,7 @@
+   "ov.lim.docsVersion": "版本要求",
+   "ov.lim.export": "导出",
+   "ov.lim.geoNoAssets": "配置未加载任何 geosite 或 geoip 文件。",
+-  "ov.lim.geoNoStateDb": "honk 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
++  "ov.lim.geoNoStateDb": "引擎 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
+   "ov.lim.geoNoUrl": "有加载的文件没有下载网址或磁盘路径。",
+   "ov.lim.geoUnreadable": "路由与 DNS 加载了同一类型但不同的文件。",
+   "ov.lim.geodataSettings": "地理数据来源与更新计划",
+@@ -1329,7 +1329,7 @@
+   "ov.lim.h.geodataUnreadable": "地理数据无法使用",
+   "ov.lim.h.geodataUpdate": "无法更新地理数据",
+   "ov.lim.h.mainReadOnly": "无法编辑节点与节点来源",
+-  "ov.lim.h.notProvided": "当前的 honk 版本没有 {n} 项功能",
++  "ov.lim.h.notProvided": "当前的 引擎 版本没有 {n} 项功能",
+   "ov.lim.h.notProvidedOther": "后端未提供 {n} 项功能",
+   "ov.lim.h.notRunning": "{n} 项服务暂时无法使用",
+   "ov.lim.h.probes": "延迟探测暂时未运行",
+@@ -1340,17 +1340,17 @@
+   "ov.lim.h.subscriptions": "订阅暂时无法更新",
+   "ov.lim.howTo": "开启方法",
+   "ov.lim.import": "导入",
+-  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，honk 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
++  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，引擎 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
+   "ov.lim.manage": "节点与节点来源",
+   "ov.lim.mode": "出站模式",
+-  "ov.lim.notRunningReason": "honk 正在启动或停止。",
+-  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 honk。",
++  "ov.lim.notRunningReason": "引擎 正在启动或停止。",
++  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 引擎。",
+   "ov.lim.restore": "修订恢复",
+   "ov.lim.revisions": "修订历史",
+   "ov.lim.ruleEdit": "规则编辑",
+   "ov.lim.selection": "组成员选择",
+-  "ov.lim.startFlag": "请以 {flag} 重启 honk。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
+-  "ov.lim.stateDbClosed": "honk 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 honk。修改地理数据来源与更新计划无需开启 {key}。",
++  "ov.lim.startFlag": "请以 {flag} 重启 引擎。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
++  "ov.lim.stateDbClosed": "引擎 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 引擎。修改地理数据来源与更新计划无需开启 {key}。",
+   "ov.lim.subscriptions": "订阅",
+   "ov.lim.title": "未开启的功能",
+   "ov.lim.traceLive": "追踪中的实时解析",
+@@ -1392,8 +1392,8 @@
+   "ov.status.datapathFailed": "{status}，数据路径故障",
+   "ov.succeeded": "已完成",
+   "ov.suspend": "暂停",
+-  "ov.suspendHelp": "代理会停止，直到恢复 honk。",
+-  "ov.suspendTitle": "暂停 honk",
++  "ov.suspendHelp": "代理会停止，直到恢复 引擎。",
++  "ov.suspendTitle": "暂停 引擎",
+   "ov.unavailable": "此后端不提供该项数据",
+   "ov.unknown": "未知",
+   "ov.unknownHelp": "后端未确认此项状态。",
+@@ -2252,7 +2252,7 @@
+   "settings.probeWarmth": "连接",
+   "settings.probeWarmthHelp": "冷探测建立新连接，结果包含建立连接的时间。",
+   "settings.probes": "延迟探测",
+-  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 honk 配置。",
++  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 引擎 配置。",
+   "settings.probesConfig": "在配置中编辑健康检查",
+   "settings.probesNote": "保存在此浏览器。探测按钮使用这些设置，探测选项对话框也以此为初始值。",
+   "settings.probesUnavailable": "此后端不提供延迟探测",
+@@ -2364,9 +2364,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "此后端不提供该页面",
+   "shell.rateLimited": "已达请求次数上限：{n} 秒后重试",
+-  "shell.reloadEngine": "重载 honk",
+-  "shell.reloadHelp": "honk 会重新读取配置文件并重载。暂存的规则不会写入。",
+-  "shell.reloadTitle": "重载 honk？",
++  "shell.reloadEngine": "重载 引擎",
++  "shell.reloadHelp": "引擎 会重新读取配置文件并重载。暂存的规则不会写入。",
++  "shell.reloadTitle": "重载 引擎？",
+   "shell.report": "报告问题",
+   "shell.search": "搜索页面、连接、节点、组、节点来源和配置文件",
+   "shell.searchUnavailable": "无法打开搜索：搜索功能加载失败。",
+@@ -2561,15 +2561,15 @@
+   "ui.refresh": "刷新",
+   "ui.refreshFailed": "无法刷新数据",
+   "ui.refreshed": "数据已刷新。",
+-  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 honk 的配置和服务状态，然后重试。",
+-  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 honk，然后重试。",
+-  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 honk，然后重试导入。",
+-  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 honk 并重新登录。",
++  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 引擎 的配置和服务状态，然后重试。",
++  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 引擎，然后重试。",
++  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 引擎，然后重试导入。",
++  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 引擎 并重新登录。",
+   "ui.refusal.listenerSecretSource": "此文件声明了监听器密钥，或此次写入会新增此类声明。请在磁盘上编辑此文件。",
+   "ui.refusal.listenerSettingsChanged": "此更改会修改受保护的监听器设置或数据库目录。在此写入时，请保持 experimental.native_api、clash_api.secret 和 global.data_dir 不变。",
+   "ui.refusal.storeBlocked": "失败的配置修订阻止写入。请激活最新修订后重试。",
+   "ui.refusal.unsafePath": "配置存储拒绝了目标路径。请使用允许的配置目录中的常规文件，然后重试。",
+-  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 honk 并重新登录。",
++  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 引擎 并重新登录。",
+   "ui.reloadPage": "重新加载",
+   "ui.requestNote": "（request_id：{requestId}）",
+   "ui.required": "（必填）",
+@@ -2590,7 +2590,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "主题",
+   "ui.time": "时间",
+-  "ui.trafficUncounted": "只计入经过 honk 转发的流量；由内核直接转发的直连连接不计入。",
++  "ui.trafficUncounted": "只计入经过 引擎 转发的流量；由内核直接转发的直连连接不计入。",
+   "ui.type": "类型",
+   "ui.udp": "UDP",
+   "ui.unavailable": "不可用",
+@@ -2604,7 +2604,7 @@
+   "ui.wordmark": "字标",
+   "ui.writeFailed": "无法写入配置",
+   "ui.writeInvalid": "校验发现 {n} 个错误，未写入",
+-  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 honk",
++  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 引擎",
+   "ui.writtenNotRead": "变更已保存，但无法重新读取配置。请重试以显示最新内容",
+   "ui.yes": "是",
+   "unit.byte": "{n} B",
+@@ -2713,5 +2713,6 @@
+   "lan.advertisedHelp": "Docker bridge 请填写宿主机局域网 IP，并发布同端口 UDP。",
+   "rr.poolFailover": "故障回退",
+   "rr.poolFailoverNone": "不使用备用池",
+-  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。"
++  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。",
++  "rule.ipAutoDetected": "已识别为 IP，按目标 IP 匹配。"
+ }
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -38,8 +38,8 @@
+   "act.modeInterleaved": "routing 區段有一般規則排在 must 規則前面。請先把 must 規則移到 routing 區段最前面，再切換出站模式。",
+   "act.modeNoRouting": "主組態未包含 routing 區段",
+   "act.modeReadOnly": "唯讀",
+-  "act.modeReadOnlyAction": "請確認 honk 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
+-  "act.modeReadOnlyReason": "honk 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
++  "act.modeReadOnlyAction": "請確認 引擎 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
++  "act.modeReadOnlyReason": "引擎 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
+   "act.modeUnavailable": "此後端不提供",
+   "act.modeWhyReadOnly": "檢視唯讀原因",
+   "act.noConnections": "此後端不提供連線",
+@@ -200,7 +200,7 @@
+   "config.discard": "放棄修改",
+   "config.discardHelp": "離開後，以下項目的未儲存修改將遺失：{drafts}。",
+   "config.discardTitle": "放棄未套用的修改？",
+-  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 honk 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 honk",
++  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 引擎 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 引擎",
+   "config.draftBackend": "後端設定檔",
+   "config.draftConfig": "設定檔",
+   "config.draftDiagnostics": "目前草稿的診斷",
+@@ -319,7 +319,7 @@
+   "config.openSourceAt": "開啟設定檔：{where}",
+   "config.readOnly": "唯讀",
+   "config.readOnlyAttempt": "此檔案唯讀",
+-  "config.readOnlyHelp": "後端未開放寫入組態。honk 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
++  "config.readOnlyHelp": "後端未開放寫入組態。引擎 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
+   "config.readOnlyNote": "後端未開放寫入組態，只能在此檢視。啟用方式見上方說明。",
+   "config.recordingModule": "日誌與記錄",
+   "config.recordingModuleHelp": "在設定中調整日誌等級、流量與 DNS 記錄，在對應頁面查看日誌與事件。",
+@@ -332,7 +332,7 @@
+   "config.restart.copyFailed": "無法複製指令，請選取文字後自行複製",
+   "config.restart.docs": "重新載入與重新啟動",
+   "config.restart.effect": "需重新啟動才會生效",
+-  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 honk。此指令適用於 systemd，其他 init 系統見安裝指南。",
++  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 引擎。此指令適用於 systemd，其他 init 系統見安裝指南。",
+   "config.restart.planned": "預計下個版本支援直接寫入，並提示重新啟動。",
+   "config.restart.title": "{n} 項設定需重新啟動",
+   "config.revisionHelp": "目前生效的組態內容的版本識別碼，內容變更並生效後會改變。",
+@@ -382,7 +382,7 @@
+   "config.validateNoMain": "後端未回傳完整的主組態，因此無法驗證",
+   "config.validateOther": "驗證只涵蓋主組態與其引入檔，不含此檔案",
+   "config.warnings": "{n} 個警告",
+-  "config.writeHelp": "若載入後磁碟上的檔案已變更，honk 會拒絕寫入。",
++  "config.writeHelp": "若載入後磁碟上的檔案已變更，引擎 會拒絕寫入。",
+   "config.writeRestart": "{n} 項設定需重新啟動才會生效，未寫入",
+   "conn.activeCount": "{n} 條進行中",
+   "conn.addRuleFor": "為 {target} 新增路由規則",
+@@ -1003,8 +1003,8 @@
+   "login.invalidCredentials": "使用者名稱或密碼錯誤。",
+   "login.mismatch": "兩次輸入的密碼不一致。",
+   "login.needsSetup": "後端尚未設定管理員，請先建立帳號。",
+-  "login.noApiNote": "請使用提供原生 API 的 honk 建置。",
+-  "login.noApiTitle": "此 honk 建置沒有提供原生 API",
++  "login.noApiNote": "請使用提供原生 API 的 引擎 建置。",
++  "login.noApiTitle": "此 引擎 建置沒有提供原生 API",
+   "login.note": "{backend} 要求提供 Bearer Token；Token 僅儲存於此瀏覽器，並隨每個請求的 Authorization 標頭送出。",
+   "login.password": "密碼",
+   "login.passwordLong": "密碼超過 128 個字元。",
+@@ -1151,7 +1151,7 @@
+   "nodes.leaveAllGroups": "移出所有可修改群組",
+   "nodes.link": "節點連結",
+   "nodes.linkInvalid": "節點連結須為 協定://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
+-  "nodes.linkRejected": "honk 無法讀取此連結：{reason}",
++  "nodes.linkRejected": "引擎 無法讀取此連結：{reason}",
+   "nodes.linkTooLong": "新增節點的連結最多 {n} 個字元；更長的連結請在組態編輯器中寫入",
+   "nodes.manageGroups": "管理所屬群組",
+   "nodes.manageGroupsHelp": "勾選加入，取消勾選移除；改選其他群組即可更換。透過訂閱或地區自動匹配的節點也可單獨移出。移出時同步清除該節點在群組內的預設或固定選擇。",
+@@ -1230,7 +1230,7 @@
+   "nodes.xhttp.headerDuplicate": "Header 名稱不能重複（不區分大小寫）。",
+   "nodes.xhttp.headerName": "Header {n} 名稱",
+   "nodes.xhttp.headerValue": "Header {n} 值",
+-  "nodes.xhttp.help": "留空使用所示預設值。honk 儲存時驗證，變更選項會改變節點 ID。",
++  "nodes.xhttp.help": "留空使用所示預設值。引擎 儲存時驗證，變更選項會改變節點 ID。",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "模式",
+   "nodes.xhttp.noGrpcHeader": "省略 gRPC 內容類型（noGRPCHeader）",
+@@ -1290,8 +1290,8 @@
+   "ov.kind.other": "其他",
+   "ov.lastReload": "上次重載",
+   "ov.lim.close": "關閉連線",
+-  "ov.lim.configMissing": "honk 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
+-  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 honk。honk 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
++  "ov.lim.configMissing": "引擎 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
++  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 引擎。引擎 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
+   "ov.lim.create": "設定檔建立",
+   "ov.lim.dnsCacheDelete": "DNS 快取項目刪除",
+   "ov.lim.dnsCacheFlush": "DNS 快取清除",
+@@ -1305,7 +1305,7 @@
+   "ov.lim.docsVersion": "版本需求",
+   "ov.lim.export": "匯出",
+   "ov.lim.geoNoAssets": "組態未載入任何 geosite 或 geoip 檔案。",
+-  "ov.lim.geoNoStateDb": "honk 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
++  "ov.lim.geoNoStateDb": "引擎 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
+   "ov.lim.geoNoUrl": "有載入的檔案沒有下載網址或磁碟路徑。",
+   "ov.lim.geoUnreadable": "路由與 DNS 載入了同一類型但不同的檔案。",
+   "ov.lim.geodataSettings": "地理資料來源與更新排程",
+@@ -1320,7 +1320,7 @@
+   "ov.lim.h.geodataUnreadable": "地理資料無法使用",
+   "ov.lim.h.geodataUpdate": "無法更新地理資料",
+   "ov.lim.h.mainReadOnly": "無法編輯節點與節點來源",
+-  "ov.lim.h.notProvided": "目前的 honk 版本沒有 {n} 項功能",
++  "ov.lim.h.notProvided": "目前的 引擎 版本沒有 {n} 項功能",
+   "ov.lim.h.notProvidedOther": "後端未提供 {n} 項功能",
+   "ov.lim.h.notRunning": "{n} 項服務暫時無法使用",
+   "ov.lim.h.probes": "延遲探測暫時未運作",
+@@ -1331,17 +1331,17 @@
+   "ov.lim.h.subscriptions": "訂閱暫時無法更新",
+   "ov.lim.howTo": "開啟方法",
+   "ov.lim.import": "匯入",
+-  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，honk 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
++  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，引擎 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
+   "ov.lim.manage": "節點與節點來源",
+   "ov.lim.mode": "出站模式",
+-  "ov.lim.notRunningReason": "honk 正在啟動或停止。",
+-  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 honk。",
++  "ov.lim.notRunningReason": "引擎 正在啟動或停止。",
++  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 引擎。",
+   "ov.lim.restore": "修訂還原",
+   "ov.lim.revisions": "修訂歷史",
+   "ov.lim.ruleEdit": "規則編輯",
+   "ov.lim.selection": "群組成員選擇",
+-  "ov.lim.startFlag": "請以 {flag} 重新啟動 honk。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
+-  "ov.lim.stateDbClosed": "honk 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 honk。修改地理資料來源與更新排程不需要開啟 {key}。",
++  "ov.lim.startFlag": "請以 {flag} 重新啟動 引擎。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
++  "ov.lim.stateDbClosed": "引擎 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 引擎。修改地理資料來源與更新排程不需要開啟 {key}。",
+   "ov.lim.subscriptions": "訂閱",
+   "ov.lim.title": "未開啟的功能",
+   "ov.lim.traceLive": "追蹤中的即時解析",
+@@ -1383,8 +1383,8 @@
+   "ov.status.datapathFailed": "{status}，資料路徑故障",
+   "ov.succeeded": "已完成",
+   "ov.suspend": "暫停",
+-  "ov.suspendHelp": "代理會停止，直到恢復 honk。",
+-  "ov.suspendTitle": "暫停 honk",
++  "ov.suspendHelp": "代理會停止，直到恢復 引擎。",
++  "ov.suspendTitle": "暫停 引擎",
+   "ov.unavailable": "此後端不提供該項資料",
+   "ov.unknown": "未知",
+   "ov.unknownHelp": "後端未確認此項狀態。",
+@@ -2236,7 +2236,7 @@
+   "settings.probeWarmth": "連線",
+   "settings.probeWarmthHelp": "冷探測建立新連線，結果包含建立連線的時間。",
+   "settings.probes": "延遲探測",
+-  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 honk 組態。",
++  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 引擎 組態。",
+   "settings.probesConfig": "在組態中編輯健康檢查",
+   "settings.probesNote": "儲存在此瀏覽器。探測按鈕使用這些設定，探測選項對話框也以此為初始值。",
+   "settings.probesUnavailable": "此後端不提供延遲探測",
+@@ -2348,9 +2348,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "此後端不提供該頁面",
+   "shell.rateLimited": "已達請求次數上限：{n} 秒後重試",
+-  "shell.reloadEngine": "重載 honk",
+-  "shell.reloadHelp": "honk 會重新讀取設定檔並重載。暫存的規則不會寫入。",
+-  "shell.reloadTitle": "重載 honk？",
++  "shell.reloadEngine": "重載 引擎",
++  "shell.reloadHelp": "引擎 會重新讀取設定檔並重載。暫存的規則不會寫入。",
++  "shell.reloadTitle": "重載 引擎？",
+   "shell.report": "回報問題",
+   "shell.search": "搜尋頁面、連線、節點、群組、節點來源與設定檔",
+   "shell.searchUnavailable": "無法開啟搜尋：搜尋功能載入失敗。",
+@@ -2545,15 +2545,15 @@
+   "ui.refresh": "重新整理",
+   "ui.refreshFailed": "無法重新整理資料",
+   "ui.refreshed": "資料已重新整理。",
+-  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 honk 的設定和服務狀態，然後重試。",
+-  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 honk，然後重試。",
+-  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 honk，然後重試匯入。",
+-  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 honk 並重新登入。",
++  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 引擎 的設定和服務狀態，然後重試。",
++  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 引擎，然後重試。",
++  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 引擎，然後重試匯入。",
++  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 引擎 並重新登入。",
+   "ui.refusal.listenerSecretSource": "此檔案宣告了監聽器金鑰，或此次寫入會新增此類宣告。請在磁碟上編輯此檔案。",
+   "ui.refusal.listenerSettingsChanged": "此變更會修改受保護的監聽器設定或資料庫目錄。在此寫入時，請保持 experimental.native_api、clash_api.secret 和 global.data_dir 不變。",
+   "ui.refusal.storeBlocked": "失敗的組態修訂阻止寫入。請啟用最新修訂後重試。",
+   "ui.refusal.unsafePath": "設定儲存拒絕了目標路徑。請使用允許的設定目錄中的一般檔案，然後重試。",
+-  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 honk 並重新登入。",
++  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 引擎 並重新登入。",
+   "ui.reloadPage": "重新載入",
+   "ui.requestNote": "（request_id：{requestId}）",
+   "ui.required": "（必填）",
+@@ -2574,7 +2574,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "主題",
+   "ui.time": "時間",
+-  "ui.trafficUncounted": "只計入經過 honk 轉發的流量；由核心直接轉發的直連連線不計入。",
++  "ui.trafficUncounted": "只計入經過 引擎 轉發的流量；由核心直接轉發的直連連線不計入。",
+   "ui.type": "類型",
+   "ui.udp": "UDP",
+   "ui.unavailable": "無法使用",
+@@ -2588,7 +2588,7 @@
+   "ui.wordmark": "字標",
+   "ui.writeFailed": "無法寫入組態",
+   "ui.writeInvalid": "驗證發現 {n} 個錯誤，未寫入",
+-  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 honk",
++  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 引擎",
+   "ui.writtenNotRead": "變更已儲存，但無法重新讀取設定。請重試以顯示最新內容",
+   "ui.yes": "是",
+   "unit.byte": "{n} B",
+@@ -2680,5 +2680,6 @@
+   "widgets.unpin": "取消固定面板",
+   "widgets.up": "上移",
+   "wordmark.gradient": "漸層",
+-  "wordmark.plain": "純色"
++  "wordmark.plain": "純色",
++  "rule.ipAutoDetected": "已辨識為 IP，按目標 IP 匹配。"
+ }
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -47,8 +47,8 @@
+   "act.modeInterleaved": "An ordinary rule comes before a must rule in the routing block. Move the must rules to the top of the routing block, then change the outbound mode.",
+   "act.modeNoRouting": "The main configuration has no routing section",
+   "act.modeReadOnly": "Read-only",
+-  "act.modeReadOnlyAction": "Make the main file writable by honk and keep native_api in its own include file.",
+-  "act.modeReadOnlyReason": "honk requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
++  "act.modeReadOnlyAction": "Make the main file writable by engine and keep native_api in its own include file.",
++  "act.modeReadOnlyReason": "Engine requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
+   "act.modeUnavailable": "Not provided by this backend",
+   "act.modeWhyReadOnly": "Why is the mode read-only?",
+   "act.noConnections": "This backend does not provide connections",
+@@ -212,7 +212,7 @@
+   "config.discard": "Discard changes",
+   "config.discardHelp": "Leaving discards these unsaved changes: {drafts}.",
+   "config.discardTitle": "Discard changes not applied?",
+-  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload honk to apply the file, or restart honk if it changes a setting that needs a restart",
++  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload engine to apply the file, or restart engine if it changes a setting that needs a restart",
+   "config.draftBackend": "Backend profile",
+   "config.draftConfig": "Config file",
+   "config.draftDiagnostics": "Current draft diagnostics",
+@@ -361,7 +361,7 @@
+   "config.openSourceAt": "Open config file: {where}",
+   "config.readOnly": "Read-only",
+   "config.readOnlyAttempt": "This file is read-only",
+-  "config.readOnlyHelp": "The backend does not allow configuration writes. On honk, enable experimental.native_api.config_write and set a secret or password sign-in.",
++  "config.readOnlyHelp": "The backend does not allow configuration writes. On engine, enable experimental.native_api.config_write and set a secret or password sign-in.",
+   "config.readOnlyNote": "The backend does not allow configuration writes, so this file can only be viewed. The help above explains how to turn writes on.",
+   "config.recordingModule": "Logs and recording",
+   "config.recordingModuleHelp": "Manage log level, traffic and DNS recording in Settings; inspect logs and events on their pages.",
+@@ -374,7 +374,7 @@
+   "config.restart.copyFailed": "Could not copy the command; select its text and copy it.",
+   "config.restart.docs": "Reload and restart",
+   "config.restart.effect": "takes effect only after a restart",
+-  "config.restart.next": "To apply it, edit the config file on the host, then restart honk there. The command is for systemd; the install guide covers other init systems.",
++  "config.restart.next": "To apply it, edit the config file on the host, then restart engine there. The command is for systemd; the install guide covers other init systems.",
+   "config.restart.planned": "Writing such a change directly, with a prompt to restart, is planned for the next version.",
+   "config.restart.title": {
+     "one": "{n} setting needs a restart",
+@@ -433,7 +433,7 @@
+     "one": "{n} warning",
+     "other": "{n} warnings"
+   },
+-  "config.writeHelp": "If the file changed on disk since loading, honk refuses the write.",
++  "config.writeHelp": "If the file changed on disk since loading, engine refuses the write.",
+   "config.writeRestart": {
+     "one": "{n} setting takes effect only after a restart; nothing written",
+     "other": "{n} settings take effect only after a restart; nothing written"
+@@ -1138,8 +1138,8 @@
+   "login.invalidCredentials": "The username or password is incorrect.",
+   "login.mismatch": "The passwords do not match.",
+   "login.needsSetup": "The backend has no administrator yet; create one first.",
+-  "login.noApiNote": "Use a honk build that provides the native API.",
+-  "login.noApiTitle": "This honk build has no native API",
++  "login.noApiNote": "Use an engine build that provides the native API.",
++  "login.noApiTitle": "This engine build has no native API",
+   "login.note": "{backend} requires a Bearer token; it is stored only in this browser and sent in the Authorization header of every request.",
+   "login.password": "Password",
+   "login.passwordLong": "The password is longer than 128 characters.",
+@@ -1307,7 +1307,7 @@
+   "nodes.leaveAllGroups": "Leave all editable groups",
+   "nodes.link": "Node link",
+   "nodes.linkInvalid": "The node link must be a protocol://… link, such as ss://, vmess://, vless://, trojan:// or hysteria2://",
+-  "nodes.linkRejected": "honk cannot read this link: {reason}",
++  "nodes.linkRejected": "Engine cannot read this link: {reason}",
+   "nodes.linkTooLong": "Adding a node takes a link of at most {n} characters; put a longer one in the configuration editor",
+   "nodes.manageGroups": "Manage groups",
+   "nodes.manageGroupsHelp": "Select groups to join; uncheck to leave or choose other groups to move. Nodes matched by a subscription or region can be excluded individually. Leaving also clears this node’s default or pinned selection in that group.",
+@@ -1392,7 +1392,7 @@
+   "nodes.xhttp.headerDuplicate": "Header names must be unique (case-insensitive).",
+   "nodes.xhttp.headerName": "Header {n} name",
+   "nodes.xhttp.headerValue": "Header {n} value",
+-  "nodes.xhttp.help": "Blank fields use the shown defaults. honk validates on save; changed options give the node a new ID.",
++  "nodes.xhttp.help": "Blank fields use the shown defaults. Engine validates on save; changed options give the node a new ID.",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "Mode",
+   "nodes.xhttp.noGrpcHeader": "Omit the gRPC content type (noGRPCHeader)",
+@@ -1452,8 +1452,8 @@
+   "ov.kind.other": "Other",
+   "ov.lastReload": "Last reload",
+   "ov.lim.close": "Closing connections",
+-  "ov.lim.configMissing": "honk is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
+-  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart honk. Writes are still refused while honk loads the configuration or its store blocks writes.",
++  "ov.lim.configMissing": "Engine is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
++  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart engine. Writes are still refused while engine loads the configuration or its store blocks writes.",
+   "ov.lim.create": "Creating config files",
+   "ov.lim.dnsCacheDelete": "Deleting DNS cache entries",
+   "ov.lim.dnsCacheFlush": "Flushing the DNS cache",
+@@ -1467,7 +1467,7 @@
+   "ov.lim.docsVersion": "Version requirements",
+   "ov.lim.export": "Export",
+   "ov.lim.geoNoAssets": "The configuration loads no geosite or geoip file.",
+-  "ov.lim.geoNoStateDb": "honk's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart honk. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
++  "ov.lim.geoNoStateDb": "Engine's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart engine. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
+   "ov.lim.geoNoUrl": "A loaded file has no download URL or no path on disk.",
+   "ov.lim.geoUnreadable": "Routing and DNS loaded different files of the same kind.",
+   "ov.lim.geodataSettings": "Geodata sources and schedule",
+@@ -1483,8 +1483,8 @@
+   "ov.lim.h.geodataUpdate": "Geodata cannot be updated",
+   "ov.lim.h.mainReadOnly": "Nodes and node sources cannot be edited",
+   "ov.lim.h.notProvided": {
+-    "one": "This honk build lacks {n} feature",
+-    "other": "This honk build lacks {n} features"
++    "one": "This engine build lacks {n} feature",
++    "other": "This engine build lacks {n} features"
+   },
+   "ov.lim.h.notProvidedOther": {
+     "one": "The backend does not provide {n} feature",
+@@ -1508,17 +1508,17 @@
+   "ov.lim.h.subscriptions": "Subscriptions cannot be updated for now",
+   "ov.lim.howTo": "How to turn on",
+   "ov.lim.import": "Import",
+-  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and honk does not write back a file with secrets. Move the secrets into their own include file.",
++  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and engine does not write back a file with secrets. Move the secrets into their own include file.",
+   "ov.lim.manage": "Nodes and node sources",
+   "ov.lim.mode": "Outbound mode",
+-  "ov.lim.notRunningReason": "honk is starting or stopping.",
+-  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart honk.",
++  "ov.lim.notRunningReason": "Engine is starting or stopping.",
++  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart engine.",
+   "ov.lim.restore": "Restoring a revision",
+   "ov.lim.revisions": "Revision history",
+   "ov.lim.ruleEdit": "Editing rules",
+   "ov.lim.selection": "Selecting group members",
+-  "ov.lim.startFlag": "Restart honk with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
+-  "ov.lim.stateDbClosed": "honk could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart honk. Changing geodata sources and the update schedule does not require {key}.",
++  "ov.lim.startFlag": "Restart engine with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
++  "ov.lim.stateDbClosed": "Engine could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart engine. Changing geodata sources and the update schedule does not require {key}.",
+   "ov.lim.subscriptions": "Subscriptions",
+   "ov.lim.title": "Features that are off",
+   "ov.lim.traceLive": "Live resolution in traces",
+@@ -1560,8 +1560,8 @@
+   "ov.status.datapathFailed": "{status}, datapath failed",
+   "ov.succeeded": "Completed",
+   "ov.suspend": "Suspend",
+-  "ov.suspendHelp": "Proxying stops until honk is resumed.",
+-  "ov.suspendTitle": "Suspend honk",
++  "ov.suspendHelp": "Proxying stops until engine is resumed.",
++  "ov.suspendTitle": "Suspend engine",
+   "ov.unavailable": "This backend does not provide this data",
+   "ov.unknown": "Unknown",
+   "ov.unknownHelp": "The backend has not confirmed this state.",
+@@ -2459,7 +2459,7 @@
+   "settings.probeWarmth": "Measurement",
+   "settings.probeWarmthHelp": "A cold probe opens a new connection, so its result includes connection setup.",
+   "settings.probes": "Latency probes",
+-  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the honk configuration.",
++  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the engine configuration.",
+   "settings.probesConfig": "Edit health checks in Configuration",
+   "settings.probesNote": "Saved in this browser. Probe buttons use these settings, and the probe options dialog starts from them.",
+   "settings.probesUnavailable": "This backend does not provide latency probes",
+@@ -2574,9 +2574,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "This backend does not provide this page",
+   "shell.rateLimited": "Rate limit reached: retrying in {n} s",
+-  "shell.reloadEngine": "Reload honk",
+-  "shell.reloadHelp": "honk reads its config files again and reloads. Held rules are not written.",
+-  "shell.reloadTitle": "Reload honk?",
++  "shell.reloadEngine": "Reload engine",
++  "shell.reloadHelp": "Engine reads its config files again and reloads. Held rules are not written.",
++  "shell.reloadTitle": "Reload engine?",
+   "shell.report": "Report a problem",
+   "shell.search": "Search pages, connections, nodes, groups, node sources and config files",
+   "shell.searchUnavailable": "Could not open search: it did not load.",
+@@ -2774,15 +2774,15 @@
+   "ui.refresh": "Refresh",
+   "ui.refreshFailed": "Could not refresh data",
+   "ui.refreshed": "Data refreshed.",
+-  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check honk’s configuration and service status, then retry.",
+-  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload honk and retry.",
+-  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start honk with -c pointing to the active entry, then retry the import.",
+-  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart honk and sign in again.",
++  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check engine’s configuration and service status, then retry.",
++  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload engine and retry.",
++  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start engine with -c pointing to the active entry, then retry the import.",
++  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart engine and sign in again.",
+   "ui.refusal.listenerSecretSource": "This file declares a listener secret, or this write would add one. Edit the file on disk.",
+   "ui.refusal.listenerSettingsChanged": "This change alters protected listener settings or the database directory. Keep experimental.native_api, clash_api.secret and global.data_dir unchanged when writing here.",
+   "ui.refusal.storeBlocked": "A failed configuration revision blocks writes. Activate the head revision, then retry.",
+   "ui.refusal.unsafePath": "The configuration store refused the target path. Use a regular file within an allowed configuration directory and retry.",
+-  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart honk and sign in again.",
++  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart engine and sign in again.",
+   "ui.reloadPage": "Reload",
+   "ui.requestNote": " (request_id: {requestId})",
+   "ui.required": " (required)",
+@@ -2803,7 +2803,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "Theme",
+   "ui.time": "Time",
+-  "ui.trafficUncounted": "Only traffic that passes through honk is counted. Direct connections that the kernel forwards on its own are not counted.",
++  "ui.trafficUncounted": "Only traffic that passes through engine is counted. Direct connections that the kernel forwards on its own are not counted.",
+   "ui.type": "Type",
+   "ui.udp": "UDP",
+   "ui.unavailable": "Unavailable",
+@@ -2820,7 +2820,7 @@
+     "one": "Validation found {n} error; nothing written",
+     "other": "Validation found {n} errors; nothing written"
+   },
+-  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart honk",
++  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart engine",
+   "ui.writtenNotRead": "The change was saved, but the configuration could not be read back. Retry to show it",
+   "ui.yes": "Yes",
+   "unit.byte": "{n} B",
+@@ -2932,5 +2932,6 @@
+   "lan.advertisedHelp": "For Docker bridge, enter the host LAN IP and publish the same UDP port.",
+   "rr.poolFailover": "Failover pool",
+   "rr.poolFailoverNone": "No failover",
+-  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover."
++  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover.",
++  "rule.ipAutoDetected": "IP detected; matches the destination IP."
+ }

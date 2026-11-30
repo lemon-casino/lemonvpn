@@ -23,6 +23,15 @@ static UPLOAD: AtomicU64 = AtomicU64::new(0);
 static DOWNLOAD: AtomicU64 = AtomicU64::new(0);
 static STARTED: OnceLock<SystemTime> = OnceLock::new();
 static SAMPLES: OnceLock<Mutex<VecDeque<Sample>>> = OnceLock::new();
+static CPU:Mutex<(Option<(std::time::Instant,Duration)>,Option<f64>)>=Mutex::new((None,None));
+pub(crate) fn cpu_percent()->Option<f64>{CPU.lock().unwrap_or_else(|p|p.into_inner()).1}
+fn sample_cpu(){
+    let mut state=CPU.lock().unwrap_or_else(|p|p.into_inner());
+    let Some(total)=crate::platform::cpu::total_time()else{state.1=None;return};
+    let now=std::time::Instant::now();
+    if let Some((before,used))=state.0 {let wall=now.duration_since(before).as_secs_f64();if wall>0.0 {let cores=std::thread::available_parallelism().map_or(1,usize::from) as f64;state.1=Some((total.saturating_sub(used).as_secs_f64()/wall/cores*100.0).clamp(0.0,100.0));}}
+    state.0=Some((now,total));
+}
 
 #[derive(Clone, Copy)]
 pub struct Sample {
@@ -110,6 +119,7 @@ pub fn latest_rates() -> Option<(SystemTime, f64, u64, u64)> {
 
 /// Starts the recorder. Called once, after the listener is bound.
 pub fn start_recorder(shutdown: crate::runtime::Shutdown) -> std::thread::JoinHandle<()> {
+    sample_cpu();
     SAMPLES.get_or_init(|| Mutex::new(VecDeque::new()));
     std::thread::spawn(move || {
         while !shutdown.wait(SAMPLE_INTERVAL) {
@@ -119,6 +129,7 @@ pub fn start_recorder(shutdown: crate::runtime::Shutdown) -> std::thread::JoinHa
 }
 
 fn record() {
+    sample_cpu();
     let at = SystemTime::now();
     let sample = Sample {
         at,

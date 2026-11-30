@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1.7
 ARG NODE_IMAGE=node:24-bookworm-slim
 ARG RUST_IMAGE=rust:1-bookworm
 ARG RUNTIME_IMAGE=debian:bookworm-slim
@@ -117,7 +116,7 @@ ENV LEMONVPN_DATA_DIR=/data \
 VOLUME ["/data"]
 EXPOSE 8080 18081/tcp 18081/udp 1053/tcp 1053/udp
 STOPSIGNAL SIGTERM
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=13s --start-period=30s --retries=3 \
   CMD ["/usr/local/bin/lemonvpn-healthcheck"]
 
 # The entrypoint starts as root so it can launch the standalone TUN broker; the

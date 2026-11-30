@@ -1,6 +1,7 @@
 //! macOS TUN broker: root LaunchDaemon, a root-owned Unix domain socket,
 //! peer-euid validation, fixed config and an owned process group that ends
 //! when the engine exits. The wire protocol matches the Windows pipe broker.
+use crate::service_install::{lock_installation, StagedFiles};
 use serde_json::{json, Value};
 use std::{
     fs,
@@ -29,11 +30,17 @@ static STOP: AtomicBool = AtomicBool::new(false);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 struct Session {
     pid: u32,
-    process: crate::managed::CoreProcess,
+    process: Option<crate::managed::CoreProcess>,
     config: Value,
     // Drop capture before its egress routes.
-    egress: crate::egress::Egress,
+    egress: Option<crate::egress::Egress>,
+    retry_at: Instant,
     recovering: Option<String>,
+}
+impl Session {
+    fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
+        self.process.as_ref().ok_or_else(|| err("TUN 内核恢复中"))
+    }
 }
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
@@ -207,6 +214,17 @@ pub fn request(value: &Value) -> io::Result<Value> {
             Err(e) => return Err(e),
         }
     };
+    let mut uid = u32::MAX;
+    let mut gid = u32::MAX;
+    if unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if uid != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "TUN 服务端身份异常",
+        ));
+    }
     send(&mut stream, value, deadline)?;
     let response = receive(&mut stream, deadline)?;
     let mut ack = [1];
@@ -263,8 +281,12 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
         }
         match value.get("action").and_then(Value::as_str).unwrap_or("") {
             "start" => {
-                if session.is_some() {
-                    return Ok(json!({"ok":true,"enabled":true}));
+                if let Some(session) = session.as_mut() {
+                    return if session.process.as_mut().is_some_and(|process| process.alive()) {
+                        Ok(json!({"ok":true,"enabled":true}))
+                    } else {
+                        Err(err("TUN 内核恢复中"))
+                    };
                 }
                 let port = value
                     .get("router_port")
@@ -297,12 +319,13 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                     .ok_or_else(|| err("无效服务目录"))?
                     .join("runtime");
                 let process =
-                    crate::managed::CoreProcess::start(&binary, directory, config.clone(), crate::managed::random_secret()?)?;
+                    crate::tun_bridge::start_tun_core(&binary, directory, &mut config)?;
                 *session = Some(Session {
                     pid,
-                    process,
+                    process: Some(process),
                     config,
-                    egress,
+                    egress: Some(egress),
+                    retry_at: Instant::now(),
                     recovering: None,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
@@ -313,7 +336,7 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                 let session = session.as_mut().ok_or_else(||err("TUN 未运行"))?;
                 let mut next = session.config.clone();
                 settings.apply(&mut next);
-                crate::dns_settings::hot_apply(&session.process,&session.config,&next)?;
+                crate::dns_settings::hot_apply(session.process()?,&session.config,&next)?;
                 session.config = next;
                 Ok(json!({"ok":true,"enabled":true,"dns_settings_version":3,"dns_settings_sha256":crate::dns_artifact::settings_digest(&settings)?}))
             }
@@ -322,33 +345,39 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                 let session = session.as_mut().ok_or_else(|| err("TUN 未运行"))?;
                 let mut next = session.config.clone();
                 crate::tun_bridge::apply_processes(&mut next, &names)?;
-                session.process.configure(next.clone())?;
+                session.process()?.configure(next.clone())?;
                 session.config = next;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "flush_fakeip" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process.request("POST", "/cache/fakeip/flush", None)?;
+                session.process()?.request("POST", "/cache/fakeip/flush", None)?;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "dns_endpoint" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
+                session.process()?;
                 Ok(json!({"ok":true,"address":session.config["dns"]["listen"]}))
             }
             "flush_dns" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process.request("POST", "/cache/dns/flush", None)?;
+                session.process()?.request("POST", "/cache/dns/flush", None)?;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "stop" => {
                 session.take();
+                crate::dns_artifact::clear();
                 Ok(json!({"ok":true,"enabled":false}))
             }
             "status" => {
                 if session.as_ref().is_some_and(|s|!process_alive(s.pid)) {session.take();}
                 let enabled=session.is_some();
                 let recovering=session.as_mut().and_then(|s| {
-                    if !s.process.alive() {Some("协议内核恢复中".to_owned())}else{s.recovering.clone()}
+                    if !s.process.as_mut().is_some_and(|p| p.alive()) {
+                        Some(s.recovering.clone().unwrap_or_else(|| "协议内核恢复中".to_owned()))
+                    } else {
+                        s.recovering.clone()
+                    }
                 });
                 Ok(json!({"ok":true,"enabled":enabled,"recovering":recovering,"dns_settings_version":3}))
             }
@@ -363,8 +392,12 @@ fn run(owner: u32) -> io::Result<()> {
     // A previous daemon may have been hard-killed with a session still up;
     // only this service ever spawns the core from the protected directory.
     let _ = Command::new("/usr/bin/pkill")
-        .arg("-f")
-        .arg(format!("{SERVICE_DIR}/{}", crate::managed::CORE_BINARY_NAME))
+        .args([
+            "-u",
+            "0",
+            "-f",
+            &format!("{SERVICE_DIR}/{}", crate::managed::CORE_BINARY_NAME),
+        ])
         .status();
     for signum in [1, 2, 15] {
         unsafe { signal(signum, stop_requested as extern "C" fn(i32) as usize) };
@@ -374,36 +407,152 @@ fn run(owner: u32) -> io::Result<()> {
     let listener = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666))?;
     let watcher = thread::spawn(|| {
+        enum CoreAction {
+            Restart {
+                pid: u32,
+                config: Value,
+            },
+            Reconfigure {
+                pid: u32,
+                process: crate::managed::CoreProcess,
+                config: Value,
+                changed: bool,
+            },
+        }
         while !STOP.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(250));
-            let mut session = SESSION.lock().unwrap();
-            if session.as_ref().is_some_and(|s| !process_alive(s.pid)) {
-                session.take();
-            } else if let Some(session) = session.as_mut() {
-                let result = (|| {
-                    let mut changed=session.egress.refresh()?;
-                    if !session.process.alive() && session.egress.routes.any() {
-                        let executable=std::env::current_exe()?;
-                        let directory=executable.parent().ok_or_else(||err("无效服务目录"))?;
-                        let next=crate::managed::CoreProcess::start(
+            let refresh_work = {
+                let mut session = SESSION.lock().unwrap();
+                if session.as_ref().is_some_and(|s| !process_alive(s.pid)) {
+                    session.take();
+                    None
+                } else if let Some(s) = session.as_mut() {
+                    s.egress.take().map(|egress| (s.pid, egress))
+                } else {
+                    None
+                }
+            };
+            let Some((pid, mut egress)) = refresh_work else {
+                continue;
+            };
+            let refresh_result = egress.refresh();
+            let has_routes = egress.routes.any();
+            let action = {
+                let mut session = SESSION.lock().unwrap();
+                let Some(s) = session
+                    .as_mut()
+                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
+                else {
+                    drop(session);
+                    drop(egress);
+                    continue;
+                };
+                s.egress = Some(egress);
+                let changed = match refresh_result {
+                    Ok(changed) => changed,
+                    Err(error) => {
+                        s.recovering = Some(error.to_string());
+                        continue;
+                    }
+                };
+                if !has_routes {
+                    s.recovering = Some(
+                        io::Error::new(io::ErrorKind::NotConnected, "等待网络恢复").to_string(),
+                    );
+                    continue;
+                }
+                let alive = s.process.as_mut().is_some_and(|p| p.alive());
+                if !alive {
+                    if s.retry_at > Instant::now() {
+                        s.recovering
+                            .get_or_insert_with(|| "协议内核恢复中".to_owned());
+                        None
+                    } else {
+                        s.process.take();
+                        s.retry_at = Instant::now() + Duration::from_secs(3);
+                        Some(CoreAction::Restart {
+                            pid,
+                            config: s.config.clone(),
+                        })
+                    }
+                } else if changed || s.recovering.is_some() {
+                    s.process.take().map(|process| CoreAction::Reconfigure {
+                        pid,
+                        process,
+                        config: s.config.clone(),
+                        changed,
+                    })
+                } else {
+                    None
+                }
+            };
+            match action {
+                Some(CoreAction::Restart { pid, mut config }) => {
+                    let result = (|| {
+                        let executable = std::env::current_exe()?;
+                        let directory = executable
+                            .parent()
+                            .ok_or_else(|| err("无效服务目录"))?;
+                        let next = crate::tun_bridge::start_tun_core(
                             &directory.join(crate::managed::CORE_BINARY_NAME),
                             directory.join("runtime"),
-                            session.config.clone(),crate::managed::random_secret()?,
+                            &mut config,
                         )?;
-                        session.process=next;
-                        changed=true;
-                    }
-                    if changed { session.process.request("DELETE", "/connections", None)?; }
-                    if session.egress.routes.any() && (changed || session.recovering.is_some()) {
-                        session.process.configure(session.config.clone())?;
-                        session.process.request("POST", "/cache/dns/flush", None)?;
-                    }
-                    if !session.egress.routes.any() {
-                        return Err(io::Error::new(io::ErrorKind::NotConnected,"等待网络恢复"));
-                    }
-                    Ok::<(),io::Error>(())
-                })();
-                session.recovering = result.err().map(|e| e.to_string());
+                        next.request("DELETE", "/connections", None)?;
+                        next.configure(config.clone())?;
+                        next.request("POST", "/cache/dns/flush", None)?;
+                        Ok::<_, io::Error>(next)
+                    })();
+                    let orphaned = {
+                        let mut session = SESSION.lock().unwrap();
+                        if let Some(s) = session.as_mut().filter(|s| {
+                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
+                        }) {
+                            match result {
+                                Ok(process) => {
+                                    s.process = Some(process);
+                                    s.config = config;
+                                    s.recovering = None;
+                                }
+                                Err(error) => s.recovering = Some(error.to_string()),
+                            }
+                            s.retry_at = Instant::now() + Duration::from_secs(3);
+                            None
+                        } else {
+                            result.ok()
+                        }
+                    };
+                    drop(orphaned);
+                }
+                Some(CoreAction::Reconfigure {
+                    pid,
+                    process,
+                    config,
+                    changed,
+                }) => {
+                    let result = (|| {
+                        if changed {
+                            process.request("DELETE", "/connections", None)?;
+                        }
+                        process.configure(config)?;
+                        process.request("POST", "/cache/dns/flush", None)?;
+                        Ok::<(), io::Error>(())
+                    })();
+                    let orphaned = {
+                        let mut session = SESSION.lock().unwrap();
+                        if let Some(s) = session.as_mut().filter(|s| {
+                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
+                        }) {
+                            s.process = Some(process);
+                            s.recovering = result.err().map(|e| e.to_string());
+                            None
+                        } else {
+                            Some(process)
+                        }
+                    };
+                    drop(orphaned);
+                }
+                None => {}
             }
         }
         SESSION.lock().unwrap().take();
@@ -452,10 +601,12 @@ fn run(owner: u32) -> io::Result<()> {
 }
 
 fn reject_symlink(path: &Path) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.file_type().is_symlink() {
-        return Err(err("服务目录不允许使用符号链接"));
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(err("服务目录不允许使用符号链接")),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
-    Ok(())
 }
 
 /// `fs::copy` inherits the source's owner through fcopyfile, which would leave
@@ -516,7 +667,12 @@ fn launchctl(args: &[&str]) -> io::Result<bool> {
 /// during that window would lose the only record of routes still installed.
 fn daemon_alive() -> bool {
     Command::new("/usr/bin/pgrep")
-        .args(["-f", &format!("{SERVICE_DIR}/lemonvpn-service --run")])
+        .args([
+            "-u",
+            "0",
+            "-f",
+            &format!("{SERVICE_DIR}/lemonvpn-service --run"),
+        ])
         .output()
         .is_ok_and(|output| output.status.success() && !output.stdout.is_empty())
 }
@@ -547,60 +703,112 @@ fn install(owner: u32) -> io::Result<()> {
     if actual != include_str!("../assets/mihomo-darwin.sha256").trim() {
         return Err(err("协议内核校验失败，拒绝安装提权服务"));
     }
-    let names = [
+    let product = Path::new(PRODUCT);
+    let directory = Path::new(SERVICE_DIR);
+    for path in [product, directory] {
+        reject_symlink(path)?;
+        fs::create_dir_all(path)?;
+        root_own(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+    }
+    let _lock = lock_installation(product)?;
+
+    let mut files = StagedFiles::new(product)?;
+    fs::set_permissions(files.directory(), fs::Permissions::from_mode(0o700))?;
+    root_own(files.directory())?;
+    for name in [
         "lemonvpn-service",
         crate::managed::CORE_BINARY_NAME,
         "mihomo.LICENSE.txt",
-    ];
-    let product = Path::new(PRODUCT);
-    if product.exists() {
-        reject_symlink(product)?;
-    }
-    let directory = Path::new(SERVICE_DIR);
-    if directory.exists() {
-        reject_symlink(directory)?;
-    }
-    // The old daemon must release the binaries and its routes before they are
-    // replaced; a hard-killed daemon leaves the journal for us to clean.
-    let _ = launchctl(&["bootout", &format!("system/{NAME}")]);
-    wait_for_daemon_exit(Duration::from_secs(10))?;
-    crate::egress::cleanup_stale()?;
-    fs::create_dir_all(product)?;
-    fs::set_permissions(product, fs::Permissions::from_mode(0o755))?;
-    root_own(product)?;
-    // World-readable but root-writable, like the Windows service directory:
-    // the unprivileged client must stat and hash the installed binaries.
-    fs::create_dir_all(directory)?;
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o755))?;
-    root_own(directory)?;
-    let executable = directory.join("lemonvpn-service");
-    for name in names {
-        let file = source.join(name);
-        if !file.is_file() {
-            return Err(err(format!("安装包缺少 {name}")));
-        }
+    ] {
         let target = directory.join(name);
-        if target.exists() {
-            reject_symlink(&target)?;
+        reject_symlink(&target)?;
+        let staged = files.stage(target);
+        if name == crate::managed::CORE_BINARY_NAME {
+            fs::write(&staged, &core_bytes)?;
+        } else {
+            fs::copy(source.join(name), &staged)
+                .map_err(|error| err(format!("无法暂存 {name}：{error}")))?;
         }
-        fs::copy(&file, &target)?;
-        // Binaries stay executable by everyone yet writable by root only.
         let mode = if name.ends_with(".txt") { 0o644 } else { 0o755 };
-        fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
-        root_own(&target)?;
+        root_own(&staged)?;
+        fs::set_permissions(&staged, fs::Permissions::from_mode(mode))?;
     }
-    if !executable.is_file() {
-        return Err(err("服务程序安装失败"));
+    let plist = Path::new(PLIST);
+    reject_symlink(plist)?;
+    let staged = files.stage(plist.to_path_buf());
+    let executable = directory.join("lemonvpn-service");
+    fs::write(
+        &staged,
+        plist_content(&executable.display().to_string(), owner),
+    )?;
+    root_own(&staged)?;
+    fs::set_permissions(&staged, fs::Permissions::from_mode(0o644))?;
+
+    let job = format!("system/{NAME}");
+    let was_loaded = launchd_registered(&job)?;
+    if was_loaded && !plist.is_file() {
+        return Err(err("现有 TUN 服务缺少可用于恢复注册的设置文件"));
     }
-    fs::write(PLIST, plist_content(&executable.display().to_string(), owner))?;
-    fs::set_permissions(PLIST, fs::Permissions::from_mode(0o644))?;
-    root_own(Path::new(PLIST))?;
-    let bootstrapped = launchctl(&["bootstrap", "system", PLIST])?;
-    if !bootstrapped {
-        let _ = fs::remove_file(PLIST);
+    let mut bootstrapped = false;
+    let install_result = (|| {
+        stop_launchd_broker(&job)?;
+        crate::egress::cleanup_stale()?;
+        files.replace()?;
+        bootstrapped = true;
+        start_launchd_broker()
+    })();
+    if let Err(error) = install_result {
+        let rollback = (|| {
+            if bootstrapped {
+                stop_launchd_broker(&job)?;
+            }
+            files.rollback()?;
+            if was_loaded && !launchd_registered(&job)? {
+                wait_for_daemon_exit(Duration::from_secs(10))?;
+                start_launchd_broker()?;
+            }
+            Ok::<(), io::Error>(())
+        })();
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(err(format!(
+                "{error}。回滚失败：{rollback}（暂存目录 {}）",
+                files.directory().display()
+            ))),
+        };
+    }
+    files.commit();
+    Ok(())
+}
+
+fn launchd_registered(job: &str) -> io::Result<bool> {
+    Command::new("/bin/launchctl")
+        .args(["print", job])
+        .output()
+        .map(|output| output.status.success())
+}
+
+fn stop_launchd_broker(job: &str) -> io::Result<()> {
+    if launchd_registered(job)? && !launchctl(&["bootout", job])? && launchd_registered(job)? {
+        return Err(err("无法停止 TUN 服务（launchctl bootout）"));
+    }
+    wait_for_daemon_exit(Duration::from_secs(10))
+}
+
+fn start_launchd_broker() -> io::Result<()> {
+    if !launchctl(&["bootstrap", "system", PLIST])? {
         return Err(err("无法注册 TUN 服务（launchctl bootstrap）"));
     }
-    Ok(())
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        if daemon_alive() && UnixStream::connect(SOCKET).is_ok() {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    Err(err("TUN 服务启动后未能提供 IPC"))
 }
 
 fn uninstall() -> io::Result<()> {
@@ -610,6 +818,13 @@ fn uninstall() -> io::Result<()> {
     if !installed() {
         return Err(err("TUN 服务尚未安装"));
     }
+    let product = Path::new(PRODUCT);
+    let _lock = if product.exists() {
+        reject_symlink(product)?;
+        Some(lock_installation(product)?)
+    } else {
+        None
+    };
     let _ = launchctl(&["bootout", &format!("system/{NAME}")]);
     wait_for_daemon_exit(Duration::from_secs(10))?;
     // Remove routes recorded by a daemon that was killed before it could take

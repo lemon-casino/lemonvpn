@@ -1,5 +1,6 @@
 //! Windows TUN broker: owner-SID pipe ACL, peer PID validation, fixed config,
 //! bounded IPC and an owned process/job that ends when the engine exits.
+use crate::service_install::{lock_installation, StagedFiles};
 use serde_json::{json, Value};
 use std::{
     ffi::OsString,
@@ -19,8 +20,8 @@ use std::{
 };
 use windows_service::{
     service::{
-        ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-        ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
+        Service, ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+        ServiceExitCode, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
     },
     service_control_handler::{self, ServiceControlHandlerResult},
     service_dispatcher,
@@ -30,7 +31,7 @@ use windows_support::Win32::{
     Foundation::*,
     Security::Authorization::*,
     Security::*,
-    System::{Pipes::*, Threading::*},
+    System::{Pipes::*, Services as Scm, Threading::*},
 };
 
 const NAME: &str = "LemonVPN.Tun";
@@ -51,16 +52,26 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 struct Session {
     pid: u32,
     parent: usize,
-    process: crate::managed::CoreProcess,
+    process: Option<crate::managed::CoreProcess>,
+    binary: PathBuf,
+    directory: PathBuf,
     config: Value,
+    retry_at: Instant,
+    recovery: Option<String>,
+}
+impl Session {
+    fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
+        self.process.as_ref().ok_or_else(|| err("TUN 内核恢复中"))
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.process.take();
         unsafe {
             CloseHandle(self.parent as HANDLE);
         }
         // The core is killed by its job object when this session ends, so its
-        // own route/DNS cleanup may not run. Restore the physical path here.
+        // own route cleanup may not run. Restore the physical path here.
         crate::windows::cleanup_stale();
     }
 }
@@ -148,10 +159,7 @@ pub fn update_required() -> bool {
         return false;
     }
     let expected = EXPECTED.get_or_init(|| {
-        let file = std::env::current_exe()
-            .ok()?
-            .parent()?
-            .join("lemonvpn-service.exe");
+        let file = crate::managed::resource_path("lemonvpn-service.exe")?;
         Some(Sha256::digest(fs::read(file).ok()?).into())
     });
     let Some(expected) = expected else {
@@ -206,6 +214,22 @@ fn receive(file: &mut File, deadline: Instant) -> io::Result<Value> {
     serde_json::from_slice(&bytes).map_err(|_| err("服务消息无效"))
 }
 
+fn open_broker_pipe() -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(windows_support::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
+        .open(PIPE)
+}
+
+fn broker_pipe_pid(file: &File) -> io::Result<u32> {
+    let mut pid = 0;
+    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pid)
+}
+
 pub fn request(value: &Value) -> io::Result<Value> {
     if update_required() {
         return Err(io::Error::new(
@@ -219,24 +243,33 @@ pub fn request(value: &Value) -> io::Result<Value> {
         .open_service(NAME, ServiceAccess::QUERY_STATUS)
         .map_err(err)?;
     if service.query_status().map_err(err)?.current_state == ServiceState::Stopped {
-        if value.get("action").and_then(Value::as_str) == Some("start") {
-            manager
-                .open_service(NAME, ServiceAccess::START)
-                .map_err(err)?
-                .start::<&str>(&[])
-                .map_err(err)?;
-        } else {
-            return Ok(json!({"ok":true,"enabled":false,"dns_settings_version":3}));
+        match value.get("action").and_then(Value::as_str) {
+            Some("start" | "dns_artifact_begin" | "dns_artifact_part" | "dns_artifact_commit") => {
+                match manager
+                    .open_service(NAME, ServiceAccess::START)
+                    .map_err(err)?
+                    .start::<&str>(&[])
+                {
+                    Ok(()) => {}
+                    Err(windows_service::Error::Winapi(error))
+                        if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
+                    Err(error) => return Err(err(error)),
+                }
+            }
+            Some("status" | "stop") => {
+                return Ok(json!({"ok":true,"enabled":false,"dns_settings_version":3}));
+            }
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "TUN 服务未运行",
+                ));
+            }
         }
     }
     let deadline = Instant::now() + Duration::from_secs(18);
     let mut file = loop {
-        match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(windows_support::Win32::Storage::FileSystem::FILE_FLAG_OVERLAPPED)
-            .open(PIPE)
-        {
+        match open_broker_pipe() {
             Ok(f) => break f,
             Err(e) if matches!(e.raw_os_error(), Some(2 | 231)) && Instant::now() < deadline => {
                 thread::sleep(Duration::from_millis(30))
@@ -245,10 +278,7 @@ pub fn request(value: &Value) -> io::Result<Value> {
         }
     };
     // Only accept the registered service as the server (prevents pipe squatting).
-    let mut pid = 0;
-    if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let pid = broker_pipe_pid(&file)?;
     let manager =
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(err)?;
     let status = manager
@@ -297,8 +327,12 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
         }
         match value.get("action").and_then(Value::as_str).unwrap_or("") {
             "start" => {
-                if session.is_some() {
-                    return Ok(json!({"ok":true,"enabled":true}));
+                if let Some(session) = session.as_mut() {
+                    return if session.process.as_mut().is_some_and(|process| process.alive()) {
+                        Ok(json!({"ok":true,"enabled":true}))
+                    } else {
+                        Err(err("TUN 内核恢复中"))
+                    };
                 }
                 let port = value
                     .get("router_port")
@@ -328,21 +362,7 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                     .parent()
                     .ok_or_else(|| err("无效服务目录"))?
                     .join("runtime");
-                let mut random = [0u8; 32];
-                if unsafe {
-                    windows_support::Win32::Security::Cryptography::BCryptGenRandom(
-                        std::ptr::null_mut(),
-                        random.as_mut_ptr(),
-                        32,
-                        2,
-                    )
-                } < 0
-                {
-                    return Err(err("无法生成服务凭证"));
-                }
-                let secret = random.iter().map(|b| format!("{b:02x}")).collect();
-                let process =
-                    crate::managed::CoreProcess::start(&binary, directory, config.clone(), secret)?;
+                let process = crate::tun_bridge::start_tun_core(&binary, directory.clone(), &mut config)?;
                 let owned = unsafe { OpenProcess(0x00100000, 0, pid) };
                 if owned.is_null() {
                     return Err(io::Error::last_os_error());
@@ -350,8 +370,12 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                 *session = Some(Session {
                     pid,
                     parent: owned as usize,
-                    process,
+                    process: Some(process),
+                    binary,
+                    directory,
                     config,
+                    retry_at: Instant::now(),
+                    recovery: None,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
             }
@@ -361,7 +385,7 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                 let session = session.as_mut().ok_or_else(||err("TUN 未运行"))?;
                 let mut next = session.config.clone();
                 settings.apply(&mut next);
-                crate::dns_settings::hot_apply(&session.process,&session.config,&next)?;
+                crate::dns_settings::hot_apply(session.process()?,&session.config,&next)?;
                 session.config = next;
                 Ok(json!({"ok":true,"enabled":true,"dns_settings_version":3,"dns_settings_sha256":crate::dns_artifact::settings_digest(&settings)?}))
             }
@@ -370,34 +394,40 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                 let session = session.as_mut().ok_or_else(|| err("TUN 未运行"))?;
                 let mut next = session.config.clone();
                 crate::tun_bridge::apply_processes(&mut next, &names)?;
-                session.process.configure(next.clone())?;
+                session.process()?.configure(next.clone())?;
                 session.config = next;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "flush_fakeip" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process.request("POST", "/cache/fakeip/flush", None)?;
+                session.process()?.request("POST", "/cache/fakeip/flush", None)?;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "dns_endpoint" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
+                session.process()?;
                 Ok(json!({"ok":true,"address":session.config["dns"]["listen"]}))
             }
             "flush_dns" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process.request("POST", "/cache/dns/flush", None)?;
+                session.process()?.request("POST", "/cache/dns/flush", None)?;
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "stop" => {
                 session.take();
+                crate::dns_artifact::clear();
                 Ok(json!({"ok":true,"enabled":false}))
             }
             "status" => {
-                let enabled = session.as_mut().is_some_and(|s| s.process.alive());
-                if !enabled {
-                    session.take();
+                let mut enabled = false;
+                let mut recovery = None;
+                if let Some(session) = session.as_mut() {
+                    enabled = session.process.as_mut().is_some_and(|process| process.alive());
+                    if !enabled {
+                        recovery = Some(session.recovery.as_deref().unwrap_or("TUN 内核恢复中"));
+                    }
                 }
-                Ok(json!({"ok":true,"enabled":enabled,"dns_settings_version":3}))
+                Ok(json!({"ok":true,"enabled":enabled,"recovering":recovery,"dns_settings_version":3}))
             }
             _ => Err(err("未知服务操作")),
         }
@@ -441,11 +471,61 @@ fn run() -> io::Result<()> {
     let watcher = thread::spawn(|| {
         while !STOP.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(250));
-            let mut session = SESSION.lock().unwrap();
-            if session.as_ref().is_some_and(
-                |s| unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } != WAIT_TIMEOUT,
-            ) {
-                session.take();
+            let restart = {
+                let mut session = SESSION.lock().unwrap();
+                if session.as_ref().is_some_and(
+                    |s| unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } != WAIT_TIMEOUT,
+                ) {
+                    session.take();
+                    None
+                } else if let Some(s) = session.as_mut() {
+                    if s.process.as_mut().is_some_and(|process| process.alive())
+                        || s.retry_at > Instant::now()
+                        || STOP.load(Ordering::Relaxed)
+                    {
+                        None
+                    } else {
+                        s.process.take();
+                        s.retry_at = Instant::now() + Duration::from_secs(3);
+                        Some((
+                            s.pid,
+                            s.binary.clone(),
+                            s.directory.clone(),
+                            s.config.clone(),
+                        ))
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((pid, binary, directory, mut config)) = restart {
+                crate::windows::cleanup_stale();
+                let result = crate::tun_bridge::start_tun_core(&binary, directory, &mut config);
+                let mut cleanup_orphaned = false;
+                {
+                    let mut session = SESSION.lock().unwrap();
+                    if let Some(s) = session.as_mut().filter(|s| {
+                        s.pid == pid
+                            && unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } == WAIT_TIMEOUT
+                            && !STOP.load(Ordering::Relaxed)
+                    }) {
+                        match result {
+                            Ok(process) => {
+                                s.process = Some(process);
+                                s.config = config;
+                                s.recovery = None;
+                            }
+                            Err(error) => s.recovery = Some(error.to_string()),
+                        }
+                        s.retry_at = Instant::now() + Duration::from_secs(3);
+                    } else if result.is_ok() {
+                        drop(result);
+                        cleanup_orphaned = true;
+                    }
+                }
+                if cleanup_orphaned {
+                    crate::windows::cleanup_stale();
+                }
             }
         }
         SESSION.lock().unwrap().take();
@@ -671,27 +751,9 @@ fn install(owner: &str) -> io::Result<()> {
     // The owner must also be protected: a filtered administrator token must
     // not retain file-owner WRITE_DAC through the original per-user SID.
     protect_program(&directory)?;
-    use std::os::windows::process::CommandExt;
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )
-    .map_err(err)?;
-    if let Ok(service) = manager.open_service(
-        NAME,
-        ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
-    ) {
-        let _ = service.stop();
-        for _ in 0..100 {
-            if service.query_status().map_err(err)?.current_state == ServiceState::Stopped {
-                break;
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        service.delete().map_err(err)?;
-        drop(service);
-        thread::sleep(Duration::from_millis(200));
-    }
+    let _lock = lock_installation(&product)?;
+    let mut files = StagedFiles::new(&product)?;
+    protect_program(files.directory())?;
     for name in [
         "lemonvpn-service.exe",
         crate::managed::CORE_BINARY_NAME,
@@ -699,73 +761,343 @@ fn install(owner: &str) -> io::Result<()> {
         "mihomo.LICENSE.txt",
         "wintun.LICENSE.txt",
     ] {
-        let file = source.join(name);
-        if !file.is_file() {
-            return Err(err(format!("安装包缺少 {name}")));
-        }
         let target = directory.join(name);
-        if target.exists() {
+        if fs::symlink_metadata(&target).is_ok() {
             reject_reparse(&target)?;
-            protect_program(&target)?;
         }
+        let staged = files.stage(target);
         match name {
-            crate::managed::CORE_BINARY_NAME => fs::write(&target, &core_bytes)?,
-            "wintun.dll" => fs::write(&target, &driver_bytes)?,
+            crate::managed::CORE_BINARY_NAME => fs::write(&staged, &core_bytes)?,
+            "wintun.dll" => fs::write(&staged, &driver_bytes)?,
             _ => {
-                fs::copy(file, &target)?;
+                fs::copy(source.join(name), &staged)
+                    .map_err(|error| err(format!("无法暂存 {name}：{error}")))?;
             }
         }
-        protect_program(&target)?;
+        protect_program(&staged)?;
     }
-    let service = manager
-        .create_service(
-            &ServiceInfo {
-                name: NAME.into(),
-                display_name: "LemonVPN TUN 服务".into(),
-                service_type: ServiceType::OWN_PROCESS,
-                start_type: ServiceStartType::OnDemand,
-                error_control: ServiceErrorControl::Normal,
-                executable_path: directory.join("lemonvpn-service.exe"),
-                launch_arguments: vec!["--run".into(), "--owner-sid".into(), owner.into()],
-                dependencies: vec![],
-                account_name: None,
-                account_password: None,
-            },
-            ServiceAccess::START | ServiceAccess::QUERY_STATUS | ServiceAccess::DELETE,
-        )
-        .map_err(err)?;
-    let dacl=format!("D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLORC;;;{owner})");
-    let output = std::process::Command::new(crate::managed::system_tool("sc.exe")?)
-        .args(["sdset", NAME, &dacl])
-        .creation_flags(0x0800_0000)
-        .output()?;
-    if !output.status.success() {
-        let _ = service.delete();
-        return Err(err("无法设置 TUN 服务启动权限"));
+
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )
+    .map_err(err)?;
+    let access = ServiceAccess::START
+        | ServiceAccess::STOP
+        | ServiceAccess::QUERY_STATUS
+        | ServiceAccess::CHANGE_CONFIG;
+    let existing = match manager.open_service(
+        NAME,
+        access
+            | ServiceAccess::QUERY_CONFIG
+            | ServiceAccess::READ_CONTROL
+            | ServiceAccess::WRITE_DAC,
+    ) {
+        Ok(service) => Some(service),
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32) =>
+        {
+            None
+        }
+        Err(error) => return Err(err(error)),
+    };
+    let executable = directory.join("lemonvpn-service.exe");
+    let command = format!("\"{}\" --run --owner-sid {owner}", executable.display());
+    let dacl = format!("D:(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLORC;;;{owner})");
+    let descriptor = ServiceDacl::from_sddl(&dacl)?;
+    let previous = if let Some(service) = &existing {
+        let config = service.query_config().map_err(err)?;
+        let old_dacl = service_dacl(service)?;
+        let state = service.query_status().map_err(err)?.current_state;
+        let was_running = !matches!(state, ServiceState::Stopped | ServiceState::StopPending);
+        Some((config, old_dacl, was_running))
+    } else {
+        None
+    };
+
+    let mut created = None;
+    let mut stopped = false;
+    let install_result = (|| {
+        if let Some(service) = &existing {
+            // Block an on-demand start while the broker files are being replaced.
+            change_broker_config(service, None, Scm::SERVICE_DISABLED)?;
+            stop_broker(service)?;
+            stopped = true;
+        }
+        files.replace()?;
+        let service = if let (Some(service), Some((config, _, _))) = (&existing, &previous) {
+            set_service_dacl(service, descriptor.0)?;
+            let start_type = if config.start_type == ServiceStartType::Disabled {
+                ServiceStartType::OnDemand
+            } else {
+                config.start_type
+            };
+            change_broker_config(
+                service,
+                Some(std::ffi::OsStr::new(&command)),
+                start_type as u32,
+            )?;
+            service
+        } else {
+            let service = created.insert(
+                manager
+                    .create_service(
+                        &ServiceInfo {
+                            name: NAME.into(),
+                            display_name: "LemonVPN TUN 服务".into(),
+                            service_type: ServiceType::OWN_PROCESS,
+                            start_type: ServiceStartType::OnDemand,
+                            error_control: ServiceErrorControl::Normal,
+                            executable_path: executable,
+                            launch_arguments: vec![
+                                "--run".into(),
+                                "--owner-sid".into(),
+                                owner.into(),
+                            ],
+                            dependencies: vec![],
+                            account_name: None,
+                            account_password: None,
+                        },
+                        access | ServiceAccess::DELETE | ServiceAccess::WRITE_DAC,
+                    )
+                    .map_err(err)?,
+            );
+            set_service_dacl(service, descriptor.0)?;
+            service
+        };
+        start_broker(service)
+    })();
+
+    if let Err(error) = install_result {
+        let rollback = (|| {
+            if let Some(service) = existing.as_ref().filter(|_| stopped).or(created.as_ref()) {
+                change_broker_config(service, None, Scm::SERVICE_DISABLED)?;
+                stop_broker(service)?;
+            }
+            files.rollback()?;
+            if let (Some(service), Some((config, old_dacl, was_running))) = (&existing, previous) {
+                set_service_dacl(service, old_dacl.as_ptr() as PSECURITY_DESCRIPTOR)?;
+                change_broker_config(
+                    service,
+                    Some(config.executable_path.as_os_str()),
+                    config.start_type as u32,
+                )?;
+                if was_running
+                    && (stopped
+                        || service.query_status().map_err(err)?.current_state
+                            == ServiceState::Stopped)
+                {
+                    start_broker(service)?;
+                }
+            }
+            if let Some(service) = &created {
+                service.delete().map_err(err)?;
+            }
+            Ok::<(), io::Error>(())
+        })();
+        return match rollback {
+            Ok(()) => Err(error),
+            Err(rollback) => Err(err(format!(
+                "{error}。回滚失败：{rollback}（暂存目录 {}）",
+                files.directory().display()
+            ))),
+        };
     }
-    // SCM recovery is the desktop equivalent of systemd Restart=on-failure and
-    // launchd KeepAlive: a crashed broker must not leave TUN silently dead.
-    let recovery = std::process::Command::new(crate::managed::system_tool("sc.exe")?)
-        .args([
-            "failure",
-            NAME,
-            "reset=",
-            "86400",
-            "actions=",
-            "restart/2000/restart/5000/restart/10000",
-        ])
-        .creation_flags(0x0800_0000)
-        .output()?;
-    if !recovery.status.success() {
-        eprintln!(
-            "lemonvpn-service: 无法设置服务自动恢复策略: {}",
-            String::from_utf8_lossy(&recovery.stderr).trim()
-        );
+
+    files.commit();
+    // Keep recovery settings on upgrades. A newly registered broker needs a
+    // recovery policy in case it exits after the installer has completed.
+    if let Some(service) = created {
+        use windows_service::service::{
+            ServiceAction, ServiceActionType, ServiceFailureActions, ServiceFailureResetPeriod,
+        };
+        let actions = [2, 5, 10]
+            .into_iter()
+            .map(|seconds| ServiceAction {
+                action_type: ServiceActionType::Restart,
+                delay: Duration::from_secs(seconds),
+            })
+            .collect();
+        if let Err(error) = service.update_failure_actions(ServiceFailureActions {
+            reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86400)),
+            reboot_msg: None,
+            command: None,
+            actions: Some(actions),
+        }) {
+            eprintln!("lemonvpn-service: 无法设置服务自动恢复策略：{error}");
+        }
     }
-    service.start::<&str>(&[]).map_err(err)?;
     Ok(())
 }
+
+fn stop_broker(service: &Service) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stop_sent = false;
+    loop {
+        match service.query_status().map_err(err)?.current_state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::StartPending | ServiceState::StopPending => {}
+            _ if !stop_sent => match service.stop() {
+                Ok(_) => stop_sent = true,
+                Err(windows_service::Error::Winapi(error))
+                    if error.raw_os_error() == Some(ERROR_SERVICE_NOT_ACTIVE as i32) =>
+                {
+                    return Ok(())
+                }
+                Err(error) => return Err(err(error)),
+            },
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(err("TUN 服务未能停止"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn start_broker(service: &Service) -> io::Result<()> {
+    match service.start::<&str>(&[]) {
+        Ok(()) => {}
+        Err(windows_service::Error::Winapi(error))
+            if error.raw_os_error() == Some(ERROR_SERVICE_ALREADY_RUNNING as i32) => {}
+        Err(error) => return Err(err(error)),
+    }
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let status = service.query_status().map_err(err)?;
+        match status.current_state {
+            ServiceState::Running => {
+                if let Ok(pid) = open_broker_pipe().and_then(|file| broker_pipe_pid(&file)) {
+                    if status.process_id == Some(pid) {
+                        return Ok(());
+                    }
+                }
+            }
+            ServiceState::Stopped => {
+                return Err(err(format!("TUN 服务启动后退出（{:?}）", status.exit_code)))
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err(err("TUN 服务启动后未能提供 IPC"));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn change_broker_config(
+    service: &Service,
+    command: Option<&std::ffi::OsStr>,
+    start_type: u32,
+) -> io::Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    let command = command.map(|value| value.encode_wide().chain([0]).collect::<Vec<u16>>());
+    let ok = unsafe {
+        Scm::ChangeServiceConfigW(
+            service.raw_handle().cast(),
+            Scm::SERVICE_NO_CHANGE,
+            start_type,
+            Scm::SERVICE_NO_CHANGE,
+            command.as_ref().map_or(null(), |value| value.as_ptr()),
+            null(),
+            std::ptr::null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+struct ServiceDacl(PSECURITY_DESCRIPTOR);
+
+impl ServiceDacl {
+    fn from_sddl(value: &str) -> io::Result<Self> {
+        let mut descriptor = std::ptr::null_mut();
+        if unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide(value).as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(descriptor))
+    }
+}
+
+impl Drop for ServiceDacl {
+    fn drop(&mut self) {
+        unsafe { LocalFree(self.0) };
+    }
+}
+
+fn service_dacl(service: &Service) -> io::Result<Vec<u32>> {
+    let mut size = 0;
+    let ok = unsafe {
+        Scm::QueryServiceObjectSecurity(
+            service.raw_handle().cast(),
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            0,
+            &mut size,
+        )
+    };
+    if ok == 0
+        && io::Error::last_os_error().raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32)
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buffer = vec![0u32; (size as usize).div_ceil(4)];
+    let ok = unsafe {
+        Scm::QueryServiceObjectSecurity(
+            service.raw_handle().cast(),
+            DACL_SECURITY_INFORMATION,
+            buffer.as_mut_ptr().cast(),
+            size,
+            &mut size,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(buffer)
+}
+
+fn set_service_dacl(service: &Service, descriptor: PSECURITY_DESCRIPTOR) -> io::Result<()> {
+    if unsafe {
+        Scm::SetServiceObjectSecurity(
+            service.raw_handle().cast(),
+            DACL_SECURITY_INFORMATION,
+            descriptor,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn uninstall() -> io::Result<()> {
+    if !is_elevated() {
+        return Err(err("卸载 TUN 服务需要管理员权限"));
+    }
+    let program_files = program_files_dir()?;
+    reject_reparse(&program_files)?;
+    let product = program_files.join("LemonVPN");
+    let _lock = if product.exists() {
+        reject_reparse(&product)?;
+        Some(lock_installation(&product)?)
+    } else {
+        None
+    };
     let manager =
         ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT).map_err(err)?;
     let service = manager
@@ -774,15 +1106,16 @@ fn uninstall() -> io::Result<()> {
             ServiceAccess::STOP | ServiceAccess::DELETE | ServiceAccess::QUERY_STATUS,
         )
         .map_err(err)?;
-    let _ = service.stop();
-    for _ in 0..100 {
-        if service.query_status().map_err(err)?.current_state == ServiceState::Stopped {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    stop_broker(&service)?;
     service.delete().map_err(err)?;
     // The service is gone, so no session can own these routes any more.
     crate::windows::cleanup_stale();
+    let directory = product.join("Service");
+    if fs::symlink_metadata(&directory).is_ok() {
+        reject_reparse(&directory)?;
+        if let Err(error) = fs::remove_dir_all(&directory) {
+            eprintln!("lemonvpn-service: 无法清理服务目录：{error}");
+        }
+    }
     Ok(())
 }

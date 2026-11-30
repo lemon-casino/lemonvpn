@@ -1,4 +1,5 @@
 //! systemd, OpenRC, runit and an on-demand supervised-by-client fallback.
+use crate::service_install::StagedFiles;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -12,7 +13,7 @@ const NAME: &str = "org.lemonvpn.tun.service";
 const UNIT: &str = "/etc/systemd/system/org.lemonvpn.tun.service";
 const RC: &str = "/etc/init.d/lemonvpn-tun";
 const RUNIT: &str = "/etc/sv/lemonvpn-tun";
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 enum Manager {
     Systemd,
     Openrc,
@@ -20,7 +21,7 @@ enum Manager {
     Standalone,
 }
 #[derive(Serialize, Deserialize)]
-struct Registration {
+pub(crate) struct Registration {
     manager: Manager,
     owner: u32,
 }
@@ -141,8 +142,8 @@ pub fn stop() -> io::Result<()> {
     crate::egress::cleanup_stale()?;
     Ok(())
 }
-pub fn install(owner: u32) -> io::Result<()> {
-    let manager = if Path::new("/run/systemd/system").is_dir() && tool("systemctl").is_some() {
+fn detect_manager() -> Manager {
+    if Path::new("/run/systemd/system").is_dir() && tool("systemctl").is_some() {
         Manager::Systemd
     } else if tool("rc-service").is_some() && tool("rc-update").is_some() {
         Manager::Openrc
@@ -156,42 +157,130 @@ pub fn install(owner: u32) -> io::Result<()> {
             .unwrap_or(Manager::Standalone)
     } else {
         Manager::Standalone
-    };
-    let registration = Registration {
-        manager: manager.clone(),
+    }
+}
+
+pub(crate) fn previous() -> io::Result<Option<Registration>> {
+    if let Some(registration) = registered()? {
+        return Ok(Some(registration));
+    }
+    // Versions before service.json used a systemd unit with an embedded owner.
+    if !installed() {
+        return Ok(None);
+    }
+    let unit = fs::read_to_string(UNIT)?;
+    let owner = unit
+        .lines()
+        .filter(|line| line.starts_with("ExecStart="))
+        .find_map(|line| {
+            line.split_once("--owner-uid ")
+                .and_then(|(_, tail)| tail.split_whitespace().next()?.parse().ok())
+        })
+        .ok_or_else(|| io::Error::other("无法识别已安装 TUN 服务的所属用户"))?;
+    Ok(Some(Registration {
         owner,
-    };
-    write(state(), serde_json::to_vec(&registration)?, 0o600)?;
+        manager: Manager::Systemd,
+    }))
+}
+
+pub(crate) struct PreparedRegistration {
+    registration: Registration,
+    files: Vec<StagedFiles>,
+}
+
+impl PreparedRegistration {
+    pub(crate) fn stage(
+        owner: u32,
+        previous: Option<&Registration>,
+        files: &mut StagedFiles,
+    ) -> io::Result<Self> {
+        let manager = previous.map_or_else(detect_manager, |old| old.manager.clone());
+        let registration = Registration { manager, owner };
+        write(
+            files.stage(state()),
+            serde_json::to_vec(&registration)?,
+            0o600,
+        )?;
+        let executable = binary();
+        let specification = match &registration.manager {
+            Manager::Systemd => Some((PathBuf::from(UNIT), format!("[Unit]\nDescription=LemonVPN TUN broker\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=simple\nExecStart={} --run --owner-uid {owner}\nKillMode=mixed\nLimitNOFILE=10240\nRestart=on-failure\nRestartSec=2\n[Install]\nWantedBy=multi-user.target\n", executable.display()), 0o644)),
+            Manager::Openrc => Some((PathBuf::from(RC), format!("#!/sbin/openrc-run\nname=\"LemonVPN TUN broker\"\ncommand=\"{}\"\ncommand_args=\"--run --owner-uid {owner}\"\ncommand_background=true\npidfile=\"/run/lemonvpn-tun.pid\"\ndepend() {{ need net; }}\n", executable.display()), 0o755)),
+            Manager::Runit { link } => {
+                match fs::read_link(link) {
+                    Ok(target) if target == Path::new(RUNIT) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    _ => return Err(io::Error::other("runit 服务路径已被其他内容占用")),
+                }
+                match fs::symlink_metadata(RUNIT) {
+                    Ok(metadata) if metadata.is_dir() => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => fs::create_dir(RUNIT)?,
+                    _ => return Err(io::Error::other("runit 服务目录无效")),
+                }
+                Some((Path::new(RUNIT).join("run"), format!("#!/bin/sh\nexec {} --run --owner-uid {owner}\n", executable.display()), 0o755))
+            }
+            Manager::Standalone => None,
+        };
+        let mut manager_files = Vec::new();
+        if let Some((path, content, mode)) = specification {
+            // Stage alongside the manager's file so the atomic rename also
+            // works when /etc and /var are independent filesystems.
+            let mut staged = StagedFiles::new(path.parent().unwrap())?;
+            write(staged.stage(path), content, mode)?;
+            manager_files.push(staged);
+        }
+        Ok(Self {
+            registration,
+            files: manager_files,
+        })
+    }
+
+    pub(crate) fn replace(&mut self) -> io::Result<()> {
+        for files in &mut self.files {
+            files.replace()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn rollback(&mut self) -> io::Result<()> {
+        for files in &mut self.files {
+            files.rollback()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn activate(&self) -> io::Result<()> {
+        activate(&self.registration)
+    }
+
+    pub(crate) fn commit(self) {
+        for files in self.files {
+            files.commit();
+        }
+    }
+}
+
+pub(crate) fn activate(registration: &Registration) -> io::Result<()> {
     let executable = binary();
-    let ok = match manager {
+    let ok = match &registration.manager {
         Manager::Systemd => {
-            write(UNIT,format!("[Unit]\nDescription=LemonVPN TUN broker\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=simple\nExecStart={} --run --owner-uid {owner}\nKillMode=mixed\nLimitNOFILE=10240\nRestart=on-failure\nRestartSec=2\n[Install]\nWantedBy=multi-user.target\n",executable.display()),0o644)?;
             call("systemctl", &["daemon-reload"]) && call("systemctl", &["enable", "--now", NAME])
         }
         Manager::Openrc => {
-            write(RC,format!("#!/sbin/openrc-run\nname=\"LemonVPN TUN broker\"\ncommand=\"{}\"\ncommand_args=\"--run --owner-uid {owner}\"\ncommand_background=true\npidfile=\"/run/lemonvpn-tun.pid\"\ndepend() {{ need net; }}\n",executable.display()),0o755)?;
             call("rc-update", &["add", "lemonvpn-tun", "default"])
                 && call("rc-service", &["lemonvpn-tun", "start"])
         }
         Manager::Runit { link } => {
-            fs::create_dir_all(RUNIT)?;
-            write(
-                Path::new(RUNIT).join("run"),
-                format!(
-                    "#!/bin/sh\nexec {} --run --owner-uid {owner}\n",
-                    executable.display()
-                ),
-                0o755,
-            )?;
-            if !link.exists() {
-                std::os::unix::fs::symlink(RUNIT, &link)?;
-            }
-            if fs::read_link(&link).ok().as_deref() != Some(Path::new(RUNIT)) {
-                return Err(io::Error::other("runit 服务路径已被其他内容占用"));
+            match fs::read_link(link) {
+                Ok(target) if target == Path::new(RUNIT) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    std::os::unix::fs::symlink(RUNIT, link)?;
+                }
+                _ => return Err(io::Error::other("runit 服务路径已被其他内容占用")),
             }
             call("sv", &["up", &link.to_string_lossy()])
         }
         Manager::Standalone => {
+            let owner = registration.owner;
             use std::os::unix::process::CommandExt;
             extern "C" {
                 fn setsid() -> i32;
@@ -218,6 +307,10 @@ pub fn install(owner: u32) -> io::Result<()> {
     if !ok {
         return Err(io::Error::other("无法启动平台 TUN 服务"));
     }
+    await_ready()
+}
+
+fn await_ready() -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while !ready() {
         if Instant::now() >= deadline {
@@ -227,6 +320,64 @@ pub fn install(owner: u32) -> io::Result<()> {
     }
     Ok(())
 }
+pub(crate) fn enabled(registration: &Registration) -> bool {
+    match &registration.manager {
+        Manager::Systemd => call("systemctl", &["is-enabled", "--quiet", NAME]),
+        Manager::Openrc => tool("rc-update")
+            .and_then(|binary| Command::new(binary).args(["show", "default"]).output().ok())
+            .is_some_and(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .any(|line| line.split_whitespace().next() == Some("lemonvpn-tun"))
+            }),
+        Manager::Runit { link } => fs::read_link(link).ok().as_deref() == Some(Path::new(RUNIT)),
+        Manager::Standalone => false,
+    }
+}
+
+pub(crate) fn restore(
+    registration: &Registration,
+    was_running: bool,
+    was_enabled: bool,
+) -> io::Result<()> {
+    if was_running
+        && (was_enabled
+            || matches!(
+                registration.manager,
+                Manager::Standalone | Manager::Runit { .. }
+            ))
+    {
+        return activate(registration);
+    }
+    let ok = match &registration.manager {
+        Manager::Systemd => {
+            call("systemctl", &["daemon-reload"])
+                && (!was_enabled || call("systemctl", &["enable", NAME]))
+                && (!was_running || call("systemctl", &["start", NAME]))
+        }
+        Manager::Openrc => {
+            (!was_enabled || call("rc-update", &["add", "lemonvpn-tun", "default"]))
+                && (!was_running || call("rc-service", &["lemonvpn-tun", "start"]))
+        }
+        Manager::Runit { link } if was_enabled => {
+            if !link.is_symlink() {
+                std::os::unix::fs::symlink(RUNIT, link)?;
+            }
+            call("sv", &["down", &link.to_string_lossy()])
+        }
+        _ => true,
+    };
+    if !ok {
+        return Err(io::Error::other("无法恢复 TUN 服务的启动注册"));
+    }
+    if was_running {
+        await_ready()
+    } else {
+        Ok(())
+    }
+}
+
 pub fn unregister() -> io::Result<()> {
     stop()?;
     let manager = registered()?.map(|r| r.manager).unwrap_or(Manager::Systemd);

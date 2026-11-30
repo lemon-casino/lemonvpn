@@ -24,6 +24,7 @@ import {prepareProxyHealth} from './prepare-proxy-health.mjs';
 import {prepareRulesDns, rulesDnsApplied} from './prepare-rules-dns.mjs';
 import {prepareLanSharing} from './prepare-lan-sharing.mjs';
 import {prepareMigration} from './prepare-migration.mjs';
+import {prepareRuntimeHardening} from './prepare-runtime-hardening.mjs';
 
 /** Sidecar binary name, without the target triple Tauri appends. */
 const SIDECAR = 'lemonvpn-engine-stub';
@@ -136,6 +137,7 @@ function prepareFrontend(pnpm) {
     prepareRulesDns(doonaDir);
   }
   prepareMigration(doonaDir);
+  prepareRuntimeHardening(doonaDir);
   prepareBranding(doonaDir);
   if (!existsSync(join(doonaDir, 'node_modules'))) {
     throw new Error(`${doonaDir} 尚未安装依赖:先运行 pnpm --dir doona install`);

@@ -133,14 +133,14 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: node app/scripts/prepare-bundler.mjs
-      - name: Build unsigned installers (no tests or app launch)
+      - name: Build unsigned installers
         if: matrix.platform != 'windows'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           pnpm --dir app build --verbose --target "$BUILD_TARGET" --bundles "$BUILD_BUNDLES" --no-sign --ci -- --locked \
             2>&1 | tee "$RUNNER_TEMP/lemonvpn-build.log"
-      - name: Build unsigned Windows installer (no tests or app launch)
+      - name: Build unsigned Windows installer
         if: matrix.platform == 'windows'
         shell: pwsh
         working-directory: app
@@ -150,6 +150,23 @@ jobs:
           & node node_modules/@tauri-apps/cli/tauri.js build --verbose --target $env:BUILD_TARGET --bundles $env:BUILD_BUNDLES --no-sign --ci '--' '--locked' 2>&1 |
             Tee-Object -FilePath "$env:RUNNER_TEMP\lemonvpn-build.log"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - name: Exercise the packaged pinned kernel on loopback
+        run: |
+          set -euo pipefail
+          resources="$PWD/app/src-tauri/binaries"
+          engine="$resources/lemonvpn-engine-stub-$BUILD_TARGET"
+          if [[ "$BUILD_TARGET" == *-windows-* ]]; then engine="$engine.exe"; fi
+          python app/scripts/kernel-smoke.py "$engine" "$resources"
+      - name: Verify controller framing, listener conflicts and local DNS
+        run: |
+          set -euo pipefail
+          kernel="$PWD/app/src-tauri/binaries/lemonvpn-kernel"
+          if [[ "$BUILD_TARGET" == *-windows-* ]]; then kernel="$kernel.exe"; fi
+          LEMONVPN_PINNED_KERNEL_TEST="$kernel" cargo test --manifest-path sidecar-stub/Cargo.toml --locked \
+            --target "$BUILD_TARGET" -p lemonvpn-engine-platform --lib managed::tests::
       - name: Verify architecture and collect packages with checksums
         run: node app/scripts/release.mjs collect
       - name: Upload this platform's complete packages

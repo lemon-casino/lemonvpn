@@ -336,7 +336,13 @@ fn lookup_kind(
         host,
         code,
     )?;
+    let ipv6 = crate::dns_settings::current()?.ipv6_enabled;
+    let egress = crate::platform::managed::egress_families();
     for (i, url) in roots.iter().enumerate() {
+        // An unavailable address family is configuration state, not a DNS outage.
+        if !dns_transport::endpoint_available(url, ipv6, egress) {
+            continue;
+        }
         let left = LOOKUP_BUDGET.saturating_sub(started.elapsed()).as_millis() as u64;
         if left < 250 {
             break;

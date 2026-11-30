@@ -28,12 +28,28 @@ pub struct Share {
 /// Parses one share link. The error is a sanitized reason safe to return to the
 /// caller: it never contains the link's credentials.
 pub fn parse(link: &str) -> Result<Share, String> {
+    parse_link(link, true)
+}
+
+/// Keep older saved entries addressable so rules cannot silently fall back;
+/// the outbound rejects these entries until the dependency is configured.
+pub(crate) fn parse_stored(link: &str) -> Result<Share, String> {
+    parse_link(link, false)
+}
+
+fn parse_link(link: &str, validate_dialer: bool) -> Result<Share, String> {
     let link = link.trim();
     let Some((scheme, rest)) = link.split_once("://") else {
         return Err("分享链接缺少 scheme".to_owned());
     };
     match scheme.to_ascii_lowercase().as_str() {
-        "mihomo" => parse_native(rest),
+        "mihomo" => {
+            let value = decode_native(rest)?;
+            if validate_dialer {
+                validate_native_dialer(&value)?;
+            }
+            native_share(value)
+        }
         "vless" => parse_vless(link, rest),
         "vmess" => parse_vmess(link, rest),
         "trojan" => parse_trojan(link, rest),
@@ -154,11 +170,18 @@ fn parse_ss(link: &str, rest: &str) -> Result<Share, String> {
     })
 }
 
-fn parse_native(data: &str) -> Result<Share, String> {
+pub(crate) fn decode_native(data: &str) -> Result<serde_json::Value, String> {
     let bytes = base64::decode(data).ok_or_else(|| "节点编码无效".to_owned())?;
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).map_err(|_| "节点参数无效".to_owned())?;
-    native_share(value)
+    serde_json::from_slice(&bytes).map_err(|_| "节点参数无效".to_owned())
+}
+
+pub(crate) fn validate_native_dialer(value: &serde_json::Value) -> Result<(), String> {
+    if value.get("dialer-proxy").is_some_and(|dialer| {
+        !dialer.is_null() && !dialer.as_str().is_some_and(|name| name.trim().is_empty())
+    }) {
+        return Err("该节点包含 dialer-proxy 前置依赖，请在 LemonVPN 中显式配置代理链".to_owned());
+    }
+    Ok(())
 }
 
 fn native_share(value: serde_json::Value) -> Result<Share, String> {
@@ -380,7 +403,19 @@ pub fn parse_subscription(body: &str) -> Result<Vec<Share>, String> {
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
         }
-        match parse(line) {
+        let parsed = match line.split_once("://") {
+            Some((scheme, encoded)) if scheme.eq_ignore_ascii_case("mihomo") => {
+                match decode_native(encoded) {
+                    Ok(value) => {
+                        validate_native_dialer(&value)?;
+                        native_share(value)
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            _ => parse(line),
+        };
+        match parsed {
             Ok(share) => shares.push(share),
             Err(message) => {
                 if first_error.is_none() {
@@ -411,6 +446,9 @@ fn parse_clash(body: &str) -> Result<Vec<Share>, String> {
         .get("proxies")
         .and_then(serde_json::Value::as_array)
         .ok_or("Clash 订阅缺少 proxies 列表")?;
+    for item in items {
+        validate_native_dialer(item)?;
+    }
     let shares: Vec<_> = items
         .iter()
         .filter_map(|v| native_share(v.clone()).ok())
@@ -941,7 +979,7 @@ proxies:
     password: pw
   - {name: inline, type: trojan, server: c.example, port: 443, password: x}
   - name: ignored
-    type: wireguard
+    type: unsupported-test-protocol
     server: d.example
     port: 1
 "#;
@@ -950,7 +988,11 @@ proxies:
         assert_eq!(shares[0].protocol, "vless");
         assert!(shares[0].reality);
         assert_eq!(shares[0].name.as_deref(), Some("HK 01"));
-        assert_eq!(shares[1].secret, "aes-256-gcm:pw");
+        let ss = super::decode_native(shares[1].link.strip_prefix("mihomo://").unwrap()).unwrap();
+        assert_eq!(ss["cipher"], "aes-256-gcm");
+        assert_eq!(ss["password"], "pw");
+        let vless = super::decode_native(shares[0].link.strip_prefix("mihomo://").unwrap()).unwrap();
+        assert_eq!(vless["ws-opts"]["headers"]["Host"], "cdn.example");
         assert_eq!(shares[2].protocol, "trojan");
         assert_eq!(shares[2].name.as_deref(), Some("inline"));
     }

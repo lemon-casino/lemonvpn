@@ -89,7 +89,7 @@ pub fn run(body: &str) -> Result<Value, String> {
     }
     let provider_matches=snapshot.sets.values().map(|set|json!({"id":set.id,"sha256":set.digest,"known":set.set.known(&input),"matched":set.set.matches(&input),"count":set.set.entries.len()})).collect::<Vec<_>>();
     let settings = crate::dns_settings::current().map_err(|e| e.to_string())?;
-    let excluded = settings.filters.iter().any(|pattern| crate::platform::dns_settings::filter_matches(pattern, &host));
+    let excluded = crate::dns_local::private_name(&host)||settings.filters.iter().any(|pattern| crate::platform::dns_settings::filter_matches(pattern, &host));
     let address_mode = if settings.mode == "redir-host" || excluded {
         "real-ip"
     } else {
@@ -101,8 +101,10 @@ pub fn run(body: &str) -> Result<Value, String> {
     if initial != crate::config::generation() {
         return Err("追踪期间配置发生变化，请重新查询".into());
     }
+    let selected_dns = crate::config::dns_route_for(&host, Some(&request.r#type))
+        .map(|(action, expression)| (action.label().to_owned(), expression));
     Ok(
-        json!({"generation_id":initial,"resource_revision":snapshot.revision,"live":request.live,"domain":host,"route":route,"dns":dns,"dns_policies":matches,"dns_steps":if request.live{crate::dns::trace_steps()}else{vec![]},"selected_dns":crate::config::dns_route_for(&host,Some(&request.r#type)),"resources":provider_matches,"endpoint":if request.live&&crate::dns::cache_source()=="upstream"{crate::dns_transport::last_endpoint()}else{None},
+        json!({"generation_id":initial,"resource_revision":snapshot.revision,"live":request.live,"domain":host,"route":route,"dns":dns,"dns_policies":matches,"dns_steps":if request.live{crate::dns::trace_steps()}else{vec![]},"selected_dns":selected_dns,"resources":provider_matches,"endpoint":if request.live&&crate::dns::cache_source()=="upstream"{crate::dns_transport::last_endpoint()}else{None},
         "fake_ip":{"configured_mode":address_mode,"tun_active":crate::compat::tun_active(),"excluded":excluded,"ipv4_range":settings.ipv4_range,"ipv6_range":settings.ipv6_range,"mapping_allocated":false},
         "cache_source":if request.live{crate::dns::cache_source()}else{"not_queried"},"note":if request.live{"实际执行 DNS 查询；未发送网站连接探测"}else{"离线分析；未发出 DNS 或网站请求"}}),
     )

@@ -36,6 +36,7 @@ struct Stat {
     failures: u64,
     samples: Vec<u64>,
     error: Option<String>,
+    warned:Option<Instant>,
 }
 static POOL: OnceLock<Mutex<BTreeMap<String, Vec<Idle>>>> = OnceLock::new();
 static LIVE: OnceLock<Mutex<BTreeMap<u64, TcpStream>>> = OnceLock::new();
@@ -45,6 +46,9 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 thread_local! {static BOOTSTRAP:Cell<bool>=const{Cell::new(false)};static ENDPOINT:std::cell::RefCell<Option<String>>=const{std::cell::RefCell::new(None)};}
 pub fn last_endpoint() -> Option<String> {
     ENDPOINT.with(|v| v.borrow().clone())
+}
+pub(crate) fn clear_last_endpoint() {
+    ENDPOINT.with(|endpoint| *endpoint.borrow_mut() = None);
 }
 pub fn bootstrapping() -> bool {
     BOOTSTRAP.with(Cell::get)
@@ -100,6 +104,19 @@ pub fn validate(resolver: &Resolver) -> Result<(), String> {
         ServerName::try_from(resolver.tls_name.clone()).map_err(|_| "TLS 校验名无效")?;
     }
     Ok(())
+}
+pub(crate) fn endpoint_available(value: &str, ipv6: bool, egress: Option<[bool; 2]>) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
+        return true;
+    };
+    let Some(ip) = url.host_str().and_then(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().ok()) else {
+        return true;
+    };
+    address_available(ip, ipv6, egress)
+}
+fn address_available(ip: IpAddr, ipv6: bool, egress: Option<[bool; 2]>) -> bool {
+    ip.is_loopback()
+        || (ip.is_ipv4() || ipv6) && egress.is_none_or(|families| families[usize::from(ip.is_ipv6())])
 }
 fn tls(doh: bool) -> Arc<ClientConfig> {
     static TLS: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -209,6 +226,7 @@ pub fn route_key(pool: &str) -> String {
                 } else {
                     "tcp"
                 },
+                false,
             )
             .map(|d| format!("{:?}", d.target))
             .unwrap_or_else(|_| "unavailable".into())
@@ -242,6 +260,28 @@ pub fn refresh_network() {
         crate::dns::flush();
         crate::compat::queue_hot_apply();
     }
+    #[cfg(windows)]
+    refresh_windows_dns_servers();
+}
+
+#[cfg(windows)]
+fn refresh_windows_dns_servers() {
+    use std::sync::atomic::AtomicU64;
+
+    static FLUSHED_REVISION: AtomicU64 = AtomicU64::new(0);
+    let (revision, _) = crate::platform::local_dns::snapshot();
+    if revision == FLUSHED_REVISION.load(Ordering::Relaxed) {
+        return;
+    }
+    // A core cache hit can bypass the Rust forwarder and its revisioned cache.
+    match crate::compat::flush_tun_dns() {
+        Ok(()) => FLUSHED_REVISION.store(revision, Ordering::Relaxed),
+        Err(error) => crate::logs::warn(
+            "engine::dns",
+            "系统 DNS 服务器变更后未能清理协议内核的 DNS 缓存。",
+            Some(crate::logs::fields(&[("error", &error.to_string())])),
+        ),
+    }
 }
 pub fn statistics() -> Value {
     let stats = STATS.get_or_init(Default::default).lock().unwrap();
@@ -269,6 +309,8 @@ pub fn exchange_pool(id: &str, query: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 fn exchange_pool_once(pool: &crate::rules_runtime::model::Pool, document: &crate::rules_runtime::model::Document, query: &[u8]) -> io::Result<Vec<u8>> {
+    let ipv6 = crate::dns_settings::current()?.ipv6_enabled;
+    let direct_egress = crate::platform::managed::egress_families();
     let members = pool
         .members
         .iter()
@@ -278,6 +320,11 @@ fn exchange_pool_once(pool: &crate::rules_runtime::model::Pool, document: &crate
                 .iter()
                 .find(|r| &r.id == id)
                 .cloned()
+        })
+        .filter(|resolver| {
+            // A proxy can carry the DNS request over a different address family.
+            let egress = if resolver.outbound == "direct" { direct_egress } else { None };
+            endpoint_available(&resolver.url, ipv6, egress)
         })
         .collect::<Vec<_>>();
     let mut last = invalid("没有可用 DNS 上游");
@@ -336,6 +383,25 @@ fn exchange_pool_once(pool: &crate::rules_runtime::model::Pool, document: &crate
     Err(last)
 }
 pub fn exchange(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
+    exchange_at(resolver, query, None, true)
+}
+pub(crate) fn exchange_legacy(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
+    // Legacy response rules still receive the original DNS response codes.
+    exchange_at(resolver, query, None, false)
+}
+pub(crate) fn exchange_local(
+    resolver: &Resolver,
+    query: &[u8],
+    server: SocketAddr,
+) -> io::Result<Vec<u8>> {
+    exchange_at(resolver, query, Some(server), true)
+}
+fn exchange_at(
+    resolver: &Resolver,
+    query: &[u8],
+    local_server: Option<SocketAddr>,
+    reject_dns_errors: bool,
+) -> io::Result<Vec<u8>> {
     let budget=crate::io_budget::Budget::new(Duration::from_millis(resolver.timeout_ms));
     let _scope=budget.enter();
     let started = Instant::now();
@@ -346,7 +412,7 @@ pub fn exchange(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
     // Keep URL queries/paths out of diagnostics: custom DoH URLs can contain tokens.
     let server=endpoint(resolver).map(|(url,_,port)|format!("{}://{}:{port}",url.scheme(),url.host().unwrap())).unwrap_or_default();
     let result = with_bootstrap(|| {
-        let first = once(resolver, query);
+        let first = once_retry(resolver, query, local_server, true);
         // A failed encrypted proxy path already feeds back its chosen node.
         // Allow one fresh selection within the original endpoint time budget.
         let retryable = first.as_ref().err().is_some_and(|e| matches!(e.kind(),
@@ -356,10 +422,10 @@ pub fn exchange(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
         let left = resolver.timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
         if retryable && resolver.outbound != "direct" && left >= 250 {
             let mut next = resolver.clone(); next.timeout_ms = left;
-            once(&next, query)
+            once_retry(&next, query, local_server, true)
         } else { first }
     }).and_then(|reply| {
-        if reply.get(3).is_some_and(|flags|!matches!(flags&15,0|3)) {
+        if reject_dns_errors && reply.get(3).is_some_and(|flags|!matches!(flags&15,0|3)) {
             let code=reply[3]&15;
             let label=match code {1=>"FORMERR",2=>"SERVFAIL",4=>"NOTIMP",5=>"REFUSED",_=>"DNS_ERROR"};
             return Err(invalid(format!("DNS 返回 {label}（RCODE {code}）")));
@@ -384,7 +450,12 @@ pub fn exchange(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
     stats.server = server;
     stats.outbound = resolver.outbound.clone();
     stats.queries += 1;
+    let mut warning=None;
     if let Err(e) = &result {
+        if stats.warned.is_none_or(|at|at.elapsed()>=Duration::from_secs(30)){
+            stats.warned=Some(Instant::now());
+            warning=Some(crate::logs::fields(&[("resolver_id",&resolver.id),("server",&stats.server),("outbound",&resolver.outbound),("domain",question.as_ref().map_or("",|q|q.0.as_str())),("query_type",question.as_ref().map_or("",|q|q.1.as_str())),("kind",&format!("{:?}",e.kind())),("elapsed_ms",&started.elapsed().as_millis().to_string())]));
+        }
         stats.failures += 1;
         stats.error = Some(e.to_string());
         stats.error_domain=question.as_ref().map(|q|q.0.clone());
@@ -398,6 +469,8 @@ pub fn exchange(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
             stats.samples.remove(0);
         }
     }
+    drop(all);
+    if let Some(fields)=warning{crate::logs::warn("engine::dns","DNS 上游查询失败。",Some(fields));}
     result
 }
 fn addresses(resolver: &Resolver, host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
@@ -412,100 +485,180 @@ fn addresses(resolver: &Resolver, host: &str, port: u16) -> io::Result<Vec<Socke
     } else {
         crate::dns::bootstrap_resolve(host)?
     };
-    let ipv6=crate::dns_settings::current()?.ipv6_enabled;
+    let ipv6 = crate::dns_settings::current()?.ipv6_enabled;
+    let egress = if resolver.outbound == "direct" {
+        crate::platform::managed::egress_families()
+    } else {
+        None
+    };
     Ok(ips
         .into_iter()
-        .filter(|ip| ip.is_ipv4() || ip.is_loopback() || ipv6)
+        .filter(|ip| address_available(*ip, ipv6, egress))
         .map(|ip| SocketAddr::new(ip, port))
         .collect())
 }
-fn connect(resolver: &Resolver, host: &str, port: u16) -> io::Result<(TcpStream, Option<crate::config::Decision>)> {
+fn connect(
+    resolver: &Resolver,
+    host: &str,
+    port: u16,
+    local_server: Option<SocketAddr>,
+    decision: Option<&crate::config::Decision>,
+) -> io::Result<TcpStream> {
     let mut last = invalid("DNS 服务器无可用地址");
     let timeout = crate::io_budget::remaining(Duration::from_millis(resolver.timeout_ms))?;
-    if resolver.outbound == "direct" {
-        return crate::dial::connect(addresses(resolver,host,port)?,timeout).map(|socket|(socket,None));
-    }
+    let Some(decision) = decision else {
+        if let Some(server) = local_server {
+            // A scoped link-local address already selects the LAN interface.
+            let socket = if scoped_link_local(&server) {
+                TcpStream::connect_timeout(&server, timeout)?
+            } else {
+                crate::platform::current().connect_tcp(server, timeout)?
+            };
+            return Ok(socket);
+        }
+        let candidates = addresses(resolver, host, port)?;
+        let remaining = crate::io_budget::remaining(timeout)?;
+        return crate::dial::connect(candidates, remaining);
+    };
     for address in addresses(resolver, host, port)? {
         crate::io_budget::remaining(timeout)?;
-        let result = crate::config::connect_outbound_tracked(&resolver.outbound, &address.ip().to_string(), port).map(|(socket, decision)| (socket, Some(decision)));
+        let result =
+            crate::config::connect_infrastructure(decision, &address.ip().to_string(), port);
         match result {
-            Ok((socket, decision)) => {
+            Ok(socket) => {
                 socket.set_read_timeout(Some(timeout))?;
                 socket.set_write_timeout(Some(timeout))?;
                 socket.set_nodelay(true)?;
-                return Ok((socket, decision));
+                return Ok(socket);
             }
             Err(e) => last = e,
         }
     }
     Err(last)
 }
-fn once(resolver: &Resolver, query: &[u8]) -> io::Result<Vec<u8>> {
-    once_retry(resolver, query, true)
+fn scoped_link_local(address: &SocketAddr) -> bool {
+    matches!(address, SocketAddr::V6(ip) if ip.ip().is_unicast_link_local() && ip.scope_id() != 0)
 }
-fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<u8>> {
+fn direct_udp(address: SocketAddr, query: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
+    let budget = crate::io_budget::Budget::new(timeout);
+    let _scope = budget.enter();
+    let local = if address.is_ipv6() {
+        SocketAddr::from(([0u16; 8], 0))
+    } else {
+        SocketAddr::from(([0u8; 4], 0))
+    };
+    let socket = if scoped_link_local(&address) {
+        std::net::UdpSocket::bind(local)
+    } else {
+        crate::platform::current().bind_udp(local)
+    }?;
+    socket.connect(address)?;
+    socket.send(query)?;
+    let mut reply = vec![0; 65535];
+    let count = crate::io_budget::recv_udp(&socket, &mut reply)?;
+    reply.truncate(count);
+    crate::dns::validate_wire(query, &reply)?;
+    Ok(reply)
+}
+
+fn once_retry(
+    resolver: &Resolver,
+    query: &[u8],
+    local_server: Option<SocketAddr>,
+    retry: bool,
+) -> io::Result<Vec<u8>> {
     if query.len() < 12 || query.len() > 65535 {
         return Err(invalid("DNS 查询大小无效"));
     }
     let (url, host, port) = endpoint(resolver).map_err(invalid)?;
     if url.scheme() == "udp" {
         let mut last = invalid("UDP DNS 无可用地址");
-        for address in addresses(resolver, &host, port)? {
+        let candidates = match local_server {
+            Some(server) => vec![server],
+            None => addresses(resolver, &host, port)?,
+        };
+        let candidate_count = candidates.len();
+        for (index, address) in candidates.into_iter().enumerate() {
             if resolver.outbound != "direct" {
-                let decision = crate::config::infrastructure_decision(&resolver.outbound, "udp")?;
-                let relay =
-                    crate::compat::Datagram::open(&decision, &address.ip().to_string(), port)?;
-                relay.send(query)?;
-                let mut reply = vec![0; 65535];
-                let wait = Instant::now();
-                let (n, _, _) = loop {
-                    match relay.recv(&mut reply) {
-                        Ok(value) => break value,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            crate::io_budget::remaining(Duration::from_millis(resolver.timeout_ms))?;
-                            if wait.elapsed() >= Duration::from_millis(resolver.timeout_ms) {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::TimedOut,
-                                    "代理 UDP DNS 查询超时",
-                                ));
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => return Err(e),
+                let decision = match crate::config::infrastructure_decision(
+                    &resolver.outbound,
+                    "udp",
+                    true,
+                ) {
+                    Ok(decision) => decision,
+                    Err(e) => {
+                        last = e;
+                        continue;
                     }
                 };
-                reply.truncate(n);
-                crate::dns::validate_wire(query, &reply)?;
-                if reply[2] & 2 != 0 {
-                    let mut tcp = resolver.clone();
-                    tcp.url = tcp.url.replacen("udp://", "tcp://", 1);
-                    return once(&tcp, query);
-                }
-                return Ok(reply);
-            }
-            let socket = crate::platform::current().bind_udp(
-                if address.is_ipv6() {
-                    "[::]:0"
-                } else {
-                    "0.0.0.0:0"
-                }
-                .parse()
-                .unwrap(),
-            )?;
-            socket.set_read_timeout(Some(crate::io_budget::remaining(Duration::from_millis(resolver.timeout_ms))?))?;
-            socket.connect(address)?;
-            socket.send(query)?;
-            let mut reply = vec![0; 65535];
-            match crate::io_budget::recv_udp(&socket,&mut reply) {
-                Ok(n) => {
+                let attempt = (|| -> io::Result<Vec<u8>> {
+                    let relay =
+                        crate::compat::Datagram::open(&decision, &address.ip().to_string(), port)?;
+                    relay.send(query)?;
+                    let mut reply = vec![0; 65535];
+                    let wait = Instant::now();
+                    let (n, _, _) = loop {
+                        match relay.recv(&mut reply) {
+                            Ok(value) => break value,
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                                crate::io_budget::remaining(Duration::from_millis(resolver.timeout_ms))?;
+                                if wait.elapsed() >= Duration::from_millis(resolver.timeout_ms) {
+                                    return Err(io::Error::new(
+                                        io::ErrorKind::TimedOut,
+                                        "代理 UDP DNS 查询超时",
+                                    ));
+                                }
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    };
                     reply.truncate(n);
                     crate::dns::validate_wire(query, &reply)?;
+                    Ok(reply)
+                })();
+                match attempt {
+                    Ok(reply) => {
+                        crate::config::infrastructure_success(&decision);
+                        if reply[2] & 2 != 0 {
+                            let mut tcp = resolver.clone();
+                            let mut tcp_url = url.clone();
+                            let _ = tcp_url.set_scheme("tcp");
+                            tcp.url = tcp_url.into();
+                            match once_retry(&tcp, query, Some(address), true) {
+                                Ok(reply) => return Ok(reply),
+                                Err(error) => last = error,
+                            }
+                        } else {
+                            return Ok(reply);
+                        }
+                    }
+                    Err(e) => {
+                        if !crate::io_budget::cancelled() {
+                            crate::config::infrastructure_failure(&decision, &e);
+                        }
+                        last = e;
+                    }
+                }
+                continue;
+            }
+            // Leave time for another address if the first one drops packets.
+            let remaining = crate::io_budget::remaining(Duration::from_millis(resolver.timeout_ms))?;
+            let candidates_left = u32::try_from(candidate_count - index).unwrap_or(u32::MAX);
+            match direct_udp(address, query, remaining / candidates_left) {
+                Ok(reply) => {
                     if reply[2] & 2 != 0 {
                         let mut tcp = resolver.clone();
-                        tcp.url = tcp.url.replacen("udp://", "tcp://", 1);
-                        return once(&tcp, query);
+                        let mut tcp_url = url.clone();
+                        let _ = tcp_url.set_scheme("tcp");
+                        tcp.url = tcp_url.into();
+                        match once_retry(&tcp, query, Some(address), true) {
+                            Ok(reply) => return Ok(reply),
+                            Err(error) => last = error,
+                        }
+                    } else {
+                        return Ok(reply);
                     }
-                    return Ok(reply);
                 }
                 Err(e) => last = e,
             }
@@ -514,14 +667,15 @@ fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<
     }
     let generation = crate::config::generation();
     let epoch = epoch();
-    let egress = if resolver.outbound == "direct" {
-        "direct".into()
-    } else {
-        crate::config::infrastructure_decision(&resolver.outbound, "tcp")
-            .map(|d| crate::sha256::hex(format!("{:?}", d.target).as_bytes()))?
-    };
+    let decision = (resolver.outbound != "direct")
+        .then(|| crate::config::infrastructure_decision(&resolver.outbound, "tcp", true))
+        .transpose()?;
+    let egress = decision.as_ref().map_or_else(
+        || "direct".to_owned(),
+        |d| crate::sha256::hex(format!("{:?}", d.target).as_bytes()),
+    );
     let key = format!(
-        "{}|{}|{epoch}|{egress}",
+        "{}|{}|{epoch}|{egress}|{local_server:?}",
         serde_json::to_string(resolver).map_err(invalid)?,
         generation
     );
@@ -536,7 +690,7 @@ fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<
     let (mut wire, socket, decision) = if let Some(idle) = cached {
         (idle.wire, idle.socket, idle.decision)
     } else {
-        let (socket, decision) = connect(resolver, &host, port)?;
+        let socket = connect(resolver, &host, port, local_server, decision.as_ref())?;
         let monitor = socket.try_clone()?;
         let wire = if matches!(url.scheme(), "https" | "tls") {
             let name = if resolver.tls_name.is_empty() {
@@ -610,7 +764,7 @@ fn once_retry(resolver: &Resolver, query: &[u8], retry: bool) -> io::Result<Vec<
             drop(wire);
             drop(socket);
             drop(_active);
-            return once_retry(resolver, query, false);
+            return once_retry(resolver, query, local_server, false);
         }
         Err(e) => {
             if !crate::io_budget::cancelled(){if let Some(decision) = &decision { crate::config::infrastructure_failure(decision, &e); }}
@@ -723,7 +877,7 @@ fn read_http(reader: &mut dyn Wire) -> io::Result<(Vec<u8>, bool)> {
                 }
                 break;
             }
-            if reply.len() + size > 65535 {
+            if size > 65535usize.saturating_sub(reply.len()) {
                 return Err(invalid("DoH 数据超限"));
             }
             let start = reply.len();

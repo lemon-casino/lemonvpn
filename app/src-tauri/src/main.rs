@@ -45,9 +45,19 @@ async fn windows_service_install(app:tauri::AppHandle)->Result<integration::Stat
 }
 #[tauri::command]
 async fn windows_service_remove(app:tauri::AppHandle)->Result<integration::Status,String>{
-    if let Some(engine)=app.try_state::<Engine>() {set_tun(engine.port(),false)?;}
+    let stop_port=app
+        .try_state::<Engine>()
+        .filter(|engine| engine.status().state == "running" && engine.owned_datapath())
+        .map(|engine| engine.port());
     let directory=app.path().resource_dir().map_err(|e|e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move||integration::service_action(&directory,false)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move|| {
+        if let Some(port)=stop_port {
+            if let Err(err)=set_tun(port,false) {
+                eprintln!("lemonvpn: 卸载服务前关闭 TUN 失败: {err}");
+            }
+        }
+        integration::service_action(&directory,false)
+    }).await.map_err(|e|e.to_string())?
 }
 
 #[tauri::command]
@@ -198,36 +208,6 @@ fn wait_for_port_release(port: u16, timeout: Duration) {
     }
 }
 
-/// Removes the two shadow routes TUN installs, in case the engine died before
-/// it could take them down itself. The stale adapter's DNS is reset as well so
-/// name resolution cannot keep pointing at the dead TUN address.
-#[cfg(windows)]
-fn cleanup_tun_routes() {
-    use std::os::windows::process::CommandExt;
-    for (network, mask) in [("0.0.0.0", "128.0.0.0"), ("128.0.0.0", "128.0.0.0")] {
-        let _ = std::process::Command::new("route")
-            .args(["delete", network, "mask", mask, "10.111.0.1"])
-            .creation_flags(0x0800_0000)
-            .output();
-    }
-    for family in ["ipv4", "ipv6"] {
-        let _ = std::process::Command::new("netsh")
-            .args([
-                "interface",
-                family,
-                "set",
-                "dnsservers",
-                "name=LemonVPN",
-                "source=dhcp",
-            ])
-            .creation_flags(0x0800_0000)
-            .output();
-    }
-}
-
-#[cfg(not(windows))]
-fn cleanup_tun_routes() {}
-
 #[cfg(windows)]
 fn show_error(title: &str, text: &str) {
     let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -309,11 +289,7 @@ fn spawn_supervisor(handle: tauri::AppHandle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(std::time::Duration::from_secs(2));
         let gave_up = match handle.try_state::<Engine>() {
-            Some(engine) => engine.tick(|| {
-                if engine.owned_datapath() && !isolated_ui_smoke() {
-                    cleanup_tun_routes();
-                }
-            }),
+            Some(engine) => engine.tick(|| {}),
             None => false,
         };
         if !gave_up {
@@ -321,9 +297,6 @@ fn spawn_supervisor(handle: tauri::AppHandle) {
         }
         eprintln!("lemonvpn: 引擎无法恢复,关闭系统代理");
         let engine = handle.state::<Engine>();
-        if engine.owned_datapath() && !isolated_ui_smoke() {
-            cleanup_tun_routes();
-        }
         let port = engine.port();
         if let Err(err) = proxy::disable_for(&format!("127.0.0.1:{port}")) {
             eprintln!("lemonvpn: 关闭系统代理失败: {err}");
@@ -563,6 +536,8 @@ fn main() {
             }
 
             app.manage(engine);
+            #[cfg(any(windows, unix))]
+            app.manage(std::sync::Mutex::new(Some(_instance)));
             install_events(app.handle());
             build_menus(app.handle())?;
 
@@ -669,12 +644,10 @@ fn main() {
             }
             if let tauri::RunEvent::Exit = event {
                 tray::stop(app);
-                let mut owned_datapath = false;
                 let mut port = None;
                 if let Some(engine) = app.try_state::<Engine>() {
-                    owned_datapath = engine.owned_datapath();
                     port = Some(engine.port());
-                    if engine.status().state == "running" {
+                    if engine.status().state == "running" && engine.owned_datapath() {
                         if let Err(err) = set_tun(engine.port(), false) {
                             eprintln!("lemonvpn: 退出时关闭 TUN 失败: {err}");
                         }
@@ -684,14 +657,19 @@ fn main() {
                 // An isolated UI smoke run has never taken over the system
                 // proxy/routes. Another installed instance may still own them.
                 if !isolated_ui_smoke() {
-                    if owned_datapath {
-                        cleanup_tun_routes();
-                    }
                     // Never leave the user's system proxy pointing at a dead port.
                     if let Some(port) = port {
                         if let Err(err) = proxy::disable_for(&format!("127.0.0.1:{port}")) {
                             eprintln!("lemonvpn: 退出时恢复系统代理失败: {err}");
                         }
+                    }
+                }
+                #[cfg(any(windows, unix))]
+                if let Some(guard) =
+                    app.try_state::<std::sync::Mutex<Option<instance::InstanceGuard>>>()
+                {
+                    if let Ok(mut guard) = guard.lock() {
+                        guard.take();
                     }
                 }
             }

@@ -78,8 +78,12 @@ impl Engine {
             RUNNING.store(false, Ordering::SeqCst);
             return Err(err);
         }
+        logs::start_journal();
         state::started();
-        config::start();
+        if let Err(error) = config::start() {
+            RUNNING.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
         STOPPING.store(false, Ordering::SeqCst);
         crate::compat::set_router_port(address.port());
         crate::lan::start();
@@ -100,6 +104,14 @@ impl Engine {
                         crate::compat::refresh_network();
                         crate::dns_transport::refresh_network();
                         crate::compat::refresh_tun_processes();
+                    }
+                }
+            }),
+            thread::spawn({
+                let shutdown = shutdown.clone();
+                move || {
+                    while !shutdown.wait(Duration::from_secs(1)) {
+                        crate::compat::maintain_protocol_backend();
                     }
                 }
             }),

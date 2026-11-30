@@ -13,3 +13,10 @@ app/dist
 app/src-tauri
 node_modules
 **/*.log
+docker/.env
+docker/.env.*
+!docker/.env.example
+docker/container.env
+docker/data
+docker/tun-state
+docker/tls

@@ -123,6 +123,11 @@ fn handle_inner(
     proxy::read_handshake(&mut client, &mut port_bytes)?;
     let port = u16::from_be_bytes(port_bytes);
 
+    // The client may have finished authentication before the pause and
+    // submitted this tunnel request afterwards.
+    if crate::control::suspended() {
+        return reply(&mut client, REP_CONNECTION_NOT_ALLOWED);
+    }
     if request[1] == 3 {
         return udp_associate(client, process, bridged, lan, port, stop);
     }
@@ -141,6 +146,12 @@ fn handle_inner(
 
     match proxy::connect_inbound(&decision, &host, port, lan) {
         Ok(upstream) => {
+            if crate::control::suspended() {
+                if let Some(flow) = flow {
+                    flow.finish("blocked");
+                }
+                return reply(&mut client, REP_CONNECTION_NOT_ALLOWED);
+            }
             logs::info(
                 "engine::tunnel",
                 "Tunnel established.",
@@ -196,12 +207,33 @@ fn udp_associate(
         return reply(&mut client, REP_COMMAND_NOT_SUPPORTED);
     }
     let peer = client.peer_addr()?;
-    let socket = if lan { AssociationSocket::Lan(crate::lan_udp::Association::open(SocketAddr::new(peer.ip(),requested_port))?) }
-        else { let s=UdpSocket::bind("127.0.0.1:0")?;s.set_nonblocking(true)?;AssociationSocket::Local(s) };
+    let socket = if lan {
+        crate::lan_udp::Association::open(SocketAddr::new(peer.ip(), requested_port))
+            .map(AssociationSocket::Lan)
+    } else {
+        UdpSocket::bind("127.0.0.1:0").and_then(|socket| {
+            socket.set_nonblocking(true)?;
+            Ok(AssociationSocket::Local(socket))
+        })
+    };
+    let socket = match socket {
+        Ok(socket) => socket,
+        Err(error) => {
+            reply(&mut client, REP_GENERAL_FAILURE)?;
+            return Err(error);
+        }
+    };
     let mut address = socket.local_addr()?;
-    if address.ip().is_unspecified() { address.set_ip(client.local_addr()?.ip()); }
+    if address.ip().is_unspecified()
+        && (!lan || std::env::var("LEMONVPN_LAN_UDP_USE_TCP_HOST").as_deref() != Ok("1"))
+    {
+        address.set_ip(client.local_addr()?.ip());
+    }
     let mut response = vec![5, 0, 0];
     crate::compat::write_address(&mut response, &address.ip().to_string(), address.port())?;
+    if crate::control::suspended() {
+        return reply(&mut client, REP_CONNECTION_NOT_ALLOWED);
+    }
     client.write_all(&response)?;
     client.set_nonblocking(true)?;
     let mut recipient: Option<SocketAddr> = None;

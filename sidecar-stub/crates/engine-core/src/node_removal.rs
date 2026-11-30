@@ -72,33 +72,6 @@ fn remove_memberships(content: &str, name: &str) -> Result<String, String> {
     Ok(next)
 }
 
-fn save_sources(changes: &[(String, String, String)]) -> Result<(), String> {
-    let mut written: Vec<usize> = Vec::new();
-    for (index, (path, old, new)) in changes.iter().enumerate() {
-        let target = data_dir().join(path);
-        let result = if fs::read_to_string(&target).ok().as_deref() != Some(old) {
-            Err(std::io::Error::other("配置文件已被外部修改"))
-        } else {
-            crate::storage::write_atomic(&target, new.as_bytes())
-        };
-        if let Err(error) = result {
-            let mut message = format!("节点删除保存失败：{error}");
-            for index in written.into_iter().rev() {
-                let (path, old, new) = &changes[index];
-                let target = data_dir().join(path);
-                if fs::read_to_string(&target).ok().as_deref() != Some(new) {
-                    message.push_str("；配置又被修改，未覆盖外部写入");
-                } else if let Err(error) = crate::storage::write_atomic(&target, old.as_bytes()) {
-                    message.push_str(&format!("；恢复配置失败：{error}"));
-                }
-            }
-            return Err(message);
-        }
-        written.push(index);
-    }
-    Ok(())
-}
-
 pub(crate) fn delete_managed_node(id: &str) -> Result<String, Failure> {
     delete_managed(id, false)
 }
@@ -222,14 +195,18 @@ fn delete_managed(id: &str, whole_provider: bool) -> Result<String, Failure> {
         accepted = Some(next);
         Ok(())
     };
+    let source_changes: Vec<_> = changes
+        .iter()
+        .map(|(path, old, new)| crate::storage::FileChange {
+            name: path,
+            original: Some(old.as_bytes()),
+            replacement: new.as_bytes(),
+        })
+        .collect();
     let removed = if whole_provider {
-        crate::providers::remove_provider_checked(id, &nodes, &names, validate, || {
-            save_sources(&changes)
-        })?
+        crate::providers::remove_provider_checked(id, &nodes, &names, validate, &source_changes)?
     } else {
-        crate::providers::remove_node_checked(&nodes[0], &names, validate, || {
-            save_sources(&changes)
-        })?
+        crate::providers::remove_node_checked(&nodes[0], &names, validate, &source_changes)?
     };
     if removed == 0 {
         return Err(conflict("节点已删除，请刷新列表"));

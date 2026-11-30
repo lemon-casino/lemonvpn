@@ -297,6 +297,19 @@ fn apply_updates(
         .zip(&previous)
         .filter(|(new, old)| new.1 != old.1)
         .collect::<Vec<_>>();
+    let directory = data_dir();
+    let transaction = crate::storage::FileTransaction::Memberships;
+    let changes: Vec<_> = changed
+        .iter()
+        .map(|((path, next), (_, old))| crate::storage::FileChange {
+            name: path,
+            original: Some(old.as_bytes()),
+            replacement: next.as_bytes(),
+        })
+        .collect();
+    transaction
+        .begin(&directory, &changes)
+        .map_err(|error| write_error(500, "source_write_failed", error.to_string()))?;
     let mut written: Vec<usize> = Vec::new();
     for (index, ((path, text), (_, old))) in changed.iter().enumerate() {
         let target = data_dir().join(path);
@@ -307,6 +320,7 @@ fn apply_updates(
         };
         if let Err(error) = result {
             let mut message = format!("所属组保存失败：{error}");
+            let mut restored = true;
             for index in written.into_iter().rev() {
                 let ((path, new), (_, old)) = changed[index];
                 let target = data_dir().join(path);
@@ -315,12 +329,29 @@ fn apply_updates(
                     continue;
                 }
                 if let Err(error) = crate::storage::write_atomic(&target, old.as_bytes()) {
+                    restored = false;
                     message.push_str(&format!("；恢复配置失败：{error}"));
+                }
+            }
+            if restored {
+                if let Err(error) = transaction.finish(&directory, changed.len()) {
+                    message.push_str(&format!("；清理事务日志失败：{error}"));
                 }
             }
             return Err(write_error(500, "source_write_failed", message));
         }
         written.push(index);
+    }
+    if let Err(error) = transaction.finish(&directory, changed.len()) {
+        let rollback = transaction
+            .recover(&directory)
+            .err()
+            .map_or(String::new(), |error| format!("；恢复配置失败：{error}"));
+        return Err(write_error(
+            500,
+            "source_write_failed",
+            format!("{error}{rollback}"),
+        ));
     }
     next.modified = fs::metadata(config_path())
         .ok()

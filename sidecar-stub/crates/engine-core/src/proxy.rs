@@ -265,6 +265,8 @@ pub fn tunnel(
     inbound_stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let mut flow = flow;
+    let flow_id = flow.as_ref().map(|flow| flow.id().to_owned()).unwrap_or_default();
+    let started = Instant::now();
     let meter = outbounds::Meter::open(decision);
     for stream in [&client, &upstream] {
         // Periodic reads let an embedded host stop idle tunnels even when an
@@ -301,6 +303,7 @@ pub fn tunnel(
         half_closed: Mutex::new(None),
         retired,
         sockets: [client.try_clone()?, upstream.try_clone()?],
+        first_error: Mutex::new(None),
     });
     let feedback = match &decision.target {
         config::Target::Node(node) if crate::compat::available() => Some(Feedback::Node(node.as_ref().clone())),
@@ -321,6 +324,7 @@ pub fn tunnel(
     let mut upstream_write = RelayWriter {
         inner: upstream.try_clone()?,
         relay: Arc::clone(&relay),
+        stage: RelayStage::UpstreamWrite,
     };
     let upload_relay = Arc::clone(&relay);
     let upload = thread::Builder::new()
@@ -349,12 +353,16 @@ pub fn tunnel(
     let mut client_write = RelayWriter {
         inner: client,
         relay: Arc::clone(&relay),
+        stage: RelayStage::ClientWrite,
     };
     let download = io::copy(&mut upstream_read, &mut client_write);
+    let download_error = download.as_ref().err().map(|e| format!("{:?}", e.kind())).unwrap_or_default();
     let cancelled = relay.external_stop();
-    // A remote EOF/error before any response must not remain a successful
-    // dial. A client cancellation and a completed response are not failures.
+    // Preserve the health signal for a clean upstream EOF before a response
+    // while the client still has its sending side open.
     let no_response = !cancelled
+        && download.is_ok()
+        && relay.first_error().is_none()
         && !relay.client_done.load(Ordering::Acquire)
         && counters.upload.load(Ordering::Relaxed) > 0
         && counters.download.load(Ordering::Relaxed) == 0;
@@ -373,24 +381,60 @@ pub fn tunnel(
         .join()
         .unwrap_or_else(|_| Err(io::Error::other("转发线程异常结束")));
     let cancelled = cancelled || relay.external_stop();
+    let upload_error = upload.as_ref().err().map(|e| format!("{:?}", e.kind())).unwrap_or_default();
+    let first_error = relay.first_error();
+    let upstream_failed = matches!(
+        first_error,
+        Some((RelayStage::UpstreamRead | RelayStage::UpstreamWrite, _))
+    );
+    let client_disconnected = matches!(
+        first_error,
+        Some((
+            RelayStage::ClientRead | RelayStage::ClientWrite,
+            io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof,
+        ))
+    );
+    // The upload worker exits after an upstream write failure too. Its exit
+    // alone cannot tell us whether the client cancelled the transfer.
+    if !cancelled && !no_response && upstream_failed && counters.download.load(Ordering::Relaxed) == 0 {
+        if let Some(node) = &feedback {
+            node.record(false);
+        }
+    }
     relay.abort();
     let result = download.and(upload);
-    if !cancelled && (result.is_err() || no_response) {
+    if !cancelled && !client_disconnected && (result.is_err() || no_response) {
         outbounds::record_error(decision);
         if let Some(flow) = flow.take() {
             flow.finish("failed");
         }
-        let kind = result
-            .as_ref()
-            .err()
-            .map(|e| format!("{:?}", e.kind()))
+        let kind = first_error
+            .map(|(_, kind)| kind)
+            .or_else(|| result.as_ref().err().map(io::Error::kind))
+            .map(|kind| format!("{kind:?}"))
             .unwrap_or_else(|| "NoResponse".into());
+        let failure_stage = first_error.map_or_else(
+            || if no_response { "upstream_eof" } else { "relay" },
+            |(stage, _)| stage.as_str(),
+        );
         crate::logs::warn(
             "engine::tunnel",
             "连接转发失败。",
             Some(crate::logs::fields(&[
                 ("kind", &kind),
                 ("outbound", &decision.outbound),
+                ("flow_id", &flow_id),
+                ("target", &connections::target_address(target.0, target.1)),
+                ("network", "tcp"),
+                ("upload_error", &upload_error),
+                ("download_error", &download_error),
+                ("upload_bytes", &counters.upload.load(Ordering::Relaxed).to_string()),
+                ("download_bytes", &counters.download.load(Ordering::Relaxed).to_string()),
+                ("elapsed_ms", &started.elapsed().as_millis().to_string()),
+                ("failure_stage", failure_stage),
             ])),
         );
     }
@@ -407,8 +451,15 @@ struct RelayState {
     half_closed: Mutex<Option<Instant>>,
     retired: Option<Arc<AtomicBool>>,
     sockets: [TcpStream; 2],
+    first_error: Mutex<Option<(RelayStage, io::ErrorKind)>>,
 }
 impl RelayState {
+    fn record_error(&self, stage: RelayStage, kind: io::ErrorKind) {
+        self.first_error.lock().unwrap().get_or_insert((stage, kind));
+    }
+    fn first_error(&self) -> Option<(RelayStage, io::ErrorKind)> {
+        *self.first_error.lock().unwrap()
+    }
     fn stopped(&self) -> bool {
         self.cancelled.load(Ordering::Acquire) || self.external_stop()
     }
@@ -443,9 +494,28 @@ impl RelayState {
     }
 }
 
+#[derive(Clone, Copy)]
+enum RelayStage {
+    ClientRead,
+    ClientWrite,
+    UpstreamRead,
+    UpstreamWrite,
+}
+impl RelayStage {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::ClientRead => "client_read",
+            Self::ClientWrite => "client_write",
+            Self::UpstreamRead => "upstream_read",
+            Self::UpstreamWrite => "upstream_write",
+        }
+    }
+}
+
 struct RelayWriter {
     inner: TcpStream,
     relay: Arc<RelayState>,
+    stage: RelayStage,
 }
 impl Write for RelayWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -468,6 +538,9 @@ impl Write for RelayWriter {
                     continue
                 }
                 result => {
+                    if let Err(error) = &result {
+                        self.relay.record_error(self.stage, error.kind());
+                    }
                     if result.as_ref().is_ok_and(|n| *n > 0) {
                         self.relay.progress();
                     }
@@ -527,7 +600,16 @@ impl<R: Read> Read for Counted<R> {
                 {
                     continue
                 }
-                result => break result?,
+                Err(error) => {
+                    let stage = if self.upload {
+                        RelayStage::ClientRead
+                    } else {
+                        RelayStage::UpstreamRead
+                    };
+                    self.relay.record_error(stage, error.kind());
+                    return Err(error);
+                }
+                Ok(count) => break count,
             }
         };
         if count > 0 {

@@ -9,11 +9,6 @@ on:
         description: Existing version tag to build (v0.1.41)
         required: true
         type: string
-      run_smoke:
-        description: Explicitly run the proxy smoke test on the CI runner
-        required: false
-        default: false
-        type: boolean
 
 permissions:
   contents: read
@@ -89,14 +84,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build and push ${{ matrix.arch }}
-        id: build
+      - name: Build ${{ matrix.arch }} locally
         uses: docker/build-push-action@v6
         with:
           context: .
           file: docker/Dockerfile
           platforms: ${{ matrix.platform }}
-          push: true
+          load: true
           tags: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
           build-args: |
             DOONA_REVISION=${{ needs.prepare.outputs.doona_revision }}
@@ -109,24 +103,36 @@ jobs:
           provenance: false
           sbom: false
 
-      - name: Smoke test proxy mode (explicit opt-in only)
-        if: github.event_name == 'workflow_dispatch' && inputs.run_smoke && matrix.arch == 'amd64'
+      - name: Smoke test the pinned kernel in proxy mode
         env:
-          IMAGE: ${{ needs.prepare.outputs.image }}
-          DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+        run: sudo bash docker/smoke.sh "$IMAGE"
+
+      - name: Smoke test TUN lifecycle in an isolated network namespace
+        env:
+          IMAGE: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
         run: |
           set -euo pipefail
-          docker pull "$IMAGE@$DIGEST"
-          ./docker/smoke.sh "$IMAGE@$DIGEST"
+          if [[ ! -c /dev/net/tun ]]; then
+            sudo modprobe tun
+            sudo install -d -m 755 /dev/net
+            if [[ ! -c /dev/net/tun ]]; then sudo mknod /dev/net/tun c 10 200; fi
+          fi
+          sudo bash docker/smoke.sh "$IMAGE" --tun
 
-      - name: Record immutable digest
+      - name: Push tested image and record its immutable digest
         env:
-          BUILD_DIGEST: ${{ steps.build.outputs.digest }}
+          IMAGE: ${{ needs.prepare.outputs.image }}:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
+          REPOSITORY: ${{ needs.prepare.outputs.image }}
           BUILD_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
-          [[ "$BUILD_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-          printf '%s' "$BUILD_DIGEST" > "digest-$BUILD_ARCH.txt"
+          docker push "$IMAGE"
+          ref="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$IMAGE" |
+            awk -v prefix="$REPOSITORY@" 'index($0, prefix)==1 {print; exit}')"
+          digest="${ref#*@}"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          printf '%s' "$digest" > "digest-$BUILD_ARCH.txt"
 
       - uses: actions/upload-artifact@v4
         with:

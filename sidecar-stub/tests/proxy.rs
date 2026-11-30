@@ -131,6 +131,15 @@ impl Engine {
     }
 }
 
+fn operation_path(response: &str) -> &str {
+    let location = response
+        .lines()
+        .find_map(|line| line.strip_prefix("Location: "))
+        .expect("operation Location header");
+    assert!(location.starts_with("/api/v1/operations/"), "响应: {response}");
+    location
+}
+
 /// Reads a decimal UInt64 field, which the contract sends as a string.
 fn uint_field(body: &str, key: &str) -> u64 {
     let marker = format!("\"{key}\":\"");
@@ -244,10 +253,12 @@ fn spawn_socks5(target_port: u16) -> u16 {
                 let upload =
                     thread::spawn(move || {
                         let _ = std::io::copy(&mut client_read, &mut upstream_write);
+                        let _ = upstream_write.shutdown(std::net::Shutdown::Write);
                     });
                 let mut upstream_read = upstream;
                 let mut client_write = stream;
                 let _ = std::io::copy(&mut upstream_read, &mut client_write);
+                let _ = client_write.shutdown(std::net::Shutdown::Write);
                 let _ = upload.join();
                 Some(())
             });
@@ -317,6 +328,30 @@ fn socks5_connect_tunnels_bytes() {
 }
 
 #[test]
+fn suspended_engine_rejects_new_requests_on_an_existing_socks_greeting() {
+    let engine = Engine::start();
+    let echo = spawn_echo();
+    for command in [1, 3] {
+        let mut client = engine.connect();
+        client.write_all(&[5, 1, 0]).unwrap();
+        let mut method = [0; 2];
+        client.read_exact(&mut method).unwrap();
+        assert_eq!(method, [5, 0]);
+
+        let suspended = engine.post("/api/v1/operations/suspend", "{}");
+        assert!(suspended.starts_with("HTTP/1.1 202"), "{suspended}");
+        let mut request = vec![5, command, 0, 1, 127, 0, 0, 1];
+        request.extend_from_slice(&echo.to_be_bytes());
+        client.write_all(&request).unwrap();
+        let mut reply = [0; 10];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[..2], [5, 2]);
+        let resumed = engine.post("/api/v1/operations/resume", "{}");
+        assert!(resumed.starts_with("HTTP/1.1 202"), "{resumed}");
+    }
+}
+
+#[test]
 fn socks5_rejects_non_connect_command() {
     let engine = Engine::start();
     let mut client = engine.connect();
@@ -334,10 +369,7 @@ fn socks5_rejects_non_connect_command() {
     assert_eq!(reply[1], 0x07, "非 CONNECT 命令应返回不支持");
 }
 
-#[test]
-fn http_connect_tunnels_bytes() {
-    let engine = Engine::start();
-    let echo = spawn_echo();
+fn open_http_tunnel(engine: &Engine, echo: u16) -> TcpStream {
     let mut client = engine.connect();
 
     client
@@ -352,11 +384,94 @@ fn http_connect_tunnels_bytes() {
     }
     let head = String::from_utf8_lossy(&response);
     assert!(head.starts_with("HTTP/1.1 200"), "响应: {head}");
+    client
+}
 
+#[test]
+fn http_connect_tunnels_bytes() {
+    let engine = Engine::start();
+    let mut client = open_http_tunnel(&engine, spawn_echo());
     client.write_all(b"ping-through-connect").unwrap();
     let mut echoed = vec![0u8; "ping-through-connect".len()];
     client.read_exact(&mut echoed).unwrap();
     assert_eq!(echoed, b"ping-through-connect");
+}
+
+#[test]
+fn updating_only_the_udp_selection_preserves_tcp_connections() {
+    let engine = Engine::start_with(Some(
+        "group {\n  choice {\n    filter: outbound('direct', 'block')\n    policy: select\n  }\n}\nrouting {\n  fallback: choice\n}\n",
+    ));
+    let path = "/api/v1/groups/group-choice/selection";
+    let tcp = engine.put(path, "*", r#"{"network":"tcp","member_id":"direct"}"#);
+    assert!(tcp.starts_with("HTTP/1.1 200"), "{tcp}");
+
+    let echo = spawn_echo();
+    for pinned_tcp in [true, false] {
+        let udp = engine.put(path, "*", r#"{"network":"udp","member_id":"block"}"#);
+        assert!(udp.starts_with("HTTP/1.1 200"), "{udp}");
+        let mut client = open_http_tunnel(&engine, echo);
+        client.write_all(b"before").unwrap();
+        let mut reply = [0; 6];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"before");
+
+        let changed = if pinned_tcp {
+            engine.put(path, "*", r#"{"network":"both","member_id":"direct"}"#)
+        } else {
+            engine.request("DELETE", &format!("{path}?network=both"))
+        };
+        assert!(changed.starts_with("HTTP/1.1 200"), "{changed}");
+        assert!(changed.contains(r#""connections_closed":0"#), "{changed}");
+        client.write_all(b"after!").unwrap();
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"after!");
+        drop(client);
+
+        if pinned_tcp {
+            let cleared = engine.request("DELETE", &format!("{path}?network=tcp"));
+            assert!(cleared.starts_with("HTTP/1.1 200"), "{cleared}");
+        }
+    }
+}
+
+#[test]
+fn flow_cursors_and_operation_urls_are_scoped_to_the_engine_instance() {
+    let echo = spawn_echo();
+    let snapshot_cursor = |engine: &Engine| {
+        let mut first = open_http_tunnel(engine, echo);
+        let mut second = open_http_tunnel(engine, echo);
+        for client in [&mut first, &mut second] {
+            client.write_all(b"ping").unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).unwrap();
+        }
+        let page = engine.get("/api/v1/flows?network=tcp&limit=1");
+        assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+        page.split_once(r#""next_cursor":""#)
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(cursor, _)| cursor.to_owned())
+            .expect("flow pagination cursor")
+    };
+    let first = Engine::start();
+    let old_cursor = snapshot_cursor(&first);
+    let operation = first.post("/api/v1/operations/suspend", "{}");
+    let old_path = operation_path(&operation).to_owned();
+    drop(first);
+
+    let restarted = Engine::start();
+    let new_cursor = snapshot_cursor(&restarted);
+    let operation = restarted.post("/api/v1/operations/resume", "{}");
+    assert_ne!(old_path, operation_path(&operation));
+    let old_operation = restarted.get(&old_path);
+    assert!(old_operation.starts_with("HTTP/1.1 404"), "{old_operation}");
+    let new_operation = restarted.get(operation_path(&operation));
+    assert!(new_operation.contains(r#""kind":"resume""#), "{new_operation}");
+
+    let previous_page = restarted.get(&format!("/api/v1/flows?network=tcp&limit=1&cursor={old_cursor}"));
+    assert!(previous_page.starts_with("HTTP/1.1 410"), "{previous_page}");
+    let next_page = restarted.get(&format!("/api/v1/flows?network=tcp&limit=1&cursor={new_cursor}"));
+    assert!(next_page.starts_with("HTTP/1.1 200"), "{next_page}");
 }
 
 #[test]
@@ -390,7 +505,8 @@ fn connections_list_the_open_tunnel_and_forget_it_after_close() {
     );
     assert!(listed.contains(r#""upload_bytes":"4""#), "响应: {listed}");
     assert!(listed.contains(r#""outbound":"direct""#), "响应: {listed}");
-    assert!(listed.contains(r#""rule_source":"unknown""#), "响应: {listed}");
+    assert!(listed.contains(r#""rule_source":"userspace""#), "响应: {listed}");
+    assert!(listed.contains(r#""rule_expression":"ip(cidr: 127.0.0.0/8) -> direct""#), "响应: {listed}");
 
     drop(client);
     let mut forgotten = false;
@@ -572,10 +688,8 @@ fn nodes_and_groups_come_from_the_source_file() {
 
     let group = engine.get("/api/v1/groups/group-proxy");
     assert!(group.starts_with("HTTP/1.1 200"), "响应: {group}");
-    assert!(
-        group.contains(r#""members":[{"id":"node-edge","name":"edge","kind":"node"}]"#),
-        "响应: {group}"
-    );
+    let detail: serde_json::Value = serde_json::from_str(group.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(detail["members"], serde_json::json!([{"id":"node-edge","name":"edge","kind":"node"}]));
     assert!(group.contains(r#""can_select":false"#), "响应: {group}");
 }
 
@@ -592,12 +706,7 @@ fn a_probe_measures_the_node_and_records_health() {
     assert!(accepted.starts_with("HTTP/1.1 202"), "响应: {accepted}");
     assert!(accepted.contains(r#""kind":"probe""#), "响应: {accepted}");
     assert!(accepted.contains(r#""status":"queued""#), "响应: {accepted}");
-    assert!(
-        accepted.contains("Location: /api/v1/operations/op-1"),
-        "响应: {accepted}"
-    );
-
-    let operation = engine.get("/api/v1/operations/op-1");
+    let operation = engine.get(operation_path(&accepted));
     assert!(operation.starts_with("HTTP/1.1 200"), "响应: {operation}");
     assert!(
         operation.contains(r#""status":"succeeded""#),
@@ -623,7 +732,7 @@ fn a_probe_measures_the_node_and_records_health() {
 }
 
 #[test]
-fn an_http_probe_measures_a_request_through_the_node() {
+fn an_http_probe_rejects_a_non_tls_endpoint_through_the_node() {
     let echo = spawn_echo();
     let node = spawn_socks5(echo);
     let config = format!("node {{\n  edge: 'socks5://127.0.0.1:{node}'\n}}\n");
@@ -635,8 +744,14 @@ fn an_http_probe_measures_a_request_through_the_node() {
     );
     assert!(accepted.starts_with("HTTP/1.1 202"), "响应: {accepted}");
 
-    let operation = engine.get("/api/v1/operations/op-1");
-    assert!(operation.contains(r#""state":"healthy""#), "响应: {operation}");
+    let mut operation = String::new();
+    for _ in 0..100 {
+        operation = engine.get(operation_path(&accepted));
+        if operation.contains(r#""status":"succeeded""#) { break; }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(operation.contains(r#""state":"unavailable""#), "响应: {operation}");
+    assert!(operation.contains("HTTP 探测经节点失败"), "响应: {operation}");
     assert!(operation.contains(r#""kind":"http""#), "响应: {operation}");
     assert!(operation.contains(r#""purpose":"data""#), "响应: {operation}");
 }
@@ -659,7 +774,7 @@ fn a_group_probe_runs_every_member() {
 
     let mut operation = String::new();
     for _ in 0..100 {
-        operation = engine.get("/api/v1/operations/op-1");
+        operation = engine.get(operation_path(&accepted));
         if operation.contains(r#""status":"succeeded""#) {
             break;
         }
@@ -672,7 +787,7 @@ fn a_group_probe_runs_every_member() {
     );
     assert_eq!(operation.matches(r#""member_id":"#).count(), 2, "响应: {operation}");
     assert!(
-        operation.contains(r#""selection_before":{"tcp":"node-edge-a","udp":null}"#),
+        operation.contains(r#""selection_before":{"tcp":"node-edge-a","udp":"node-edge-a"}"#),
         "响应: {operation}"
     );
     assert!(
@@ -782,7 +897,7 @@ fn a_config_source_replacement_reloads_and_checks_the_revision() {
     assert!(accepted.starts_with("HTTP/1.1 202"), "响应: {accepted}");
     assert!(accepted.contains(r#""kind":"reload""#), "响应: {accepted}");
 
-    let operation = engine.get("/api/v1/operations/op-1");
+    let operation = engine.get(operation_path(&accepted));
     assert!(operation.contains(r#""kind":"reload""#), "响应: {operation}");
     assert!(
         operation.contains(r#""status":"succeeded""#),
@@ -852,7 +967,8 @@ fn routing_through_a_socks5_node_reaches_the_origin() {
         thread::sleep(Duration::from_millis(50));
     }
     assert!(flows.contains(r#""outbound":"proxy""#), "响应: {flows}");
-    assert!(flows.contains(r#""chain":["edge"]"#), "响应: {flows}");
+    assert!(flows.contains(r#""chain":["group-proxy","node-edge"]"#), "响应: {flows}");
+    assert!(flows.contains(r#""state":"closed""#), "响应: {flows}");
 }
 
 #[test]
@@ -1000,7 +1116,8 @@ fn flows_reject_filters_the_engine_does_not_apply() {
     let response = engine.get("/api/v1/flows?network=sctp");
     assert!(response.starts_with("HTTP/1.1 400"), "响应: {response}");
     let response = engine.get("/api/v1/flows?cursor=abc");
-    assert!(response.starts_with("HTTP/1.1 422"), "响应: {response}");
+    assert!(response.starts_with("HTTP/1.1 410"), "响应: {response}");
+    assert!(response.contains(r#""code":"cursor_expired""#), "响应: {response}");
 }
 
 #[test]

@@ -11,6 +11,8 @@ services:
     image: ${LEMONVPN_IMAGE:-ghcr.io/lemon-casino/lemonvpn:latest}
     container_name: lemonvpn
     restart: unless-stopped
+    mem_limit: "${LEMONVPN_MEMORY_LIMIT:-1536m}"
+    pids_limit: ${LEMONVPN_PIDS_LIMIT:-2048}
     network_mode: host
     cap_add:
       - NET_ADMIN
@@ -22,16 +24,24 @@ services:
       # Keep the privileged kernel cache separate from the uid-1000 data directory.
       - tun-state:/var/lib/lemonvpn/Service/runtime
     environment:
+      LEMONVPN_UI_PORT: ${LEMONVPN_UI_HOST_PORT:-8080}
+      LEMONVPN_UI_BIND: ${LEMONVPN_UI_HOST_BIND:-127.0.0.1}
       LEMONVPN_UI_USERNAME: ${LEMONVPN_UI_USERNAME:-admin}
       LEMONVPN_UI_PASSWORD: ${LEMONVPN_UI_PASSWORD:-}
-      LEMONVPN_LAN_ENABLED: "1"
+      LEMONVPN_UI_TLS_SERVER_NAME: ${LEMONVPN_UI_TLS_SERVER_NAME:-}
+      LEMONVPN_UI_TLS_CERT_FILE: ${LEMONVPN_UI_TLS_CERT_FILE:-}
+      LEMONVPN_UI_TLS_KEY_FILE: ${LEMONVPN_UI_TLS_KEY_FILE:-}
+      LEMONVPN_UI_TLS_CA_FILE: ${LEMONVPN_UI_TLS_CA_FILE:-}
+      LEMONVPN_LAN_ENABLED: ${LEMONVPN_LAN_ENABLED:-1}
+      LEMONVPN_LAN_RESEED: ${LEMONVPN_LAN_RESEED:-0}
       LEMONVPN_LAN_BIND: "0.0.0.0"
       LEMONVPN_LAN_PORT: ${LEMONVPN_LAN_PORT:-18081}
       LEMONVPN_LAN_ADVERTISED_ADDRESS: ${LEMONVPN_LAN_ADVERTISED_ADDRESS:-}
       LEMONVPN_LAN_USERNAME: ${LEMONVPN_LAN_USERNAME:-}
       LEMONVPN_LAN_PASSWORD: ${LEMONVPN_LAN_PASSWORD:-}
+      LEMONVPN_LAN_ALLOW_ANONYMOUS: ${LEMONVPN_LAN_ALLOW_ANONYMOUS:-0}
       LEMONVPN_TUN: "1"
-      LEMONVPN_TUN_STRICT: "1"
+      LEMONVPN_TUN_STRICT: ${LEMONVPN_TUN_STRICT:-1}
       LEMONVPN_TUN_EXCLUDE_LAN: "1"
       # Allows routed clients through Docker's FORWARD policy; host forwarding
       # must already be enabled. Only LemonVPN interface rules are added.

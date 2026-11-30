@@ -431,6 +431,7 @@ pub(crate) fn categories(kind:&str,query:&str,offset:usize)->Result<serde_json::
 }
 pub(crate) fn validate_asset(kind: &str, bytes: &[u8]) -> Result<(), String> {
     let asset = index(bytes.to_vec())?;
+    let mut has_entries = false;
     for range in asset.entries.values() {
         for field in fields(&asset.bytes[range.clone()])? {
             if let Field::Bytes(2, item) = field {
@@ -487,10 +488,31 @@ pub(crate) fn validate_asset(kind: &str, bytes: &[u8]) -> Result<(), String> {
                         return Err("GeoSite 域名类型无效".to_owned());
                     }
                 }
+                has_entries = true;
             }
         }
     }
+    if !has_entries {
+        return Err("地理数据没有可用的域名或 CIDR 条目".to_owned());
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::validate_asset;
+
+    #[test]
+    fn rejects_categories_without_geoip_or_geosite_entries() {
+        let category_only = b"\x0a\x04\x0a\x02CN";
+        let geoip = b"\x0a\x0e\x0a\x02CN\x12\x08\x0a\x04\xc0\x00\x02\x00\x10\x18";
+        let geosite = b"\x0a\x0e\x0a\x02CN\x12\x08\x08\x02\x12\x04test";
+
+        assert!(validate_asset("geoip", category_only).is_err());
+        assert!(validate_asset("geosite", category_only).is_err());
+        assert!(validate_asset("geoip", geoip).is_ok());
+        assert!(validate_asset("geosite", geosite).is_ok());
+    }
 }
 
 fn index(bytes: Vec<u8>) -> Result<Asset, String> {

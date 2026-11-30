@@ -7,6 +7,7 @@ fn conflict(message: &str) -> SourceWriteError {
 }
 
 pub(crate) fn remove_group(body: &str) -> Result<String, SourceWriteError> {
+    let _geodata = crate::geodata_updates::WRITE.lock().unwrap_or_else(|p| p.into_inner());
     let _serial=crate::rules_runtime::APPLY.lock().unwrap_or_else(|p|p.into_inner());
     let value: serde_json::Value = serde_json::from_str(body)
         .map_err(|_| write_error(400, "invalid_request", "请求不是 JSON"))?;
@@ -229,8 +230,31 @@ pub(crate) fn remove_group(body: &str) -> Result<String, SourceWriteError> {
         }
     }
     // Commit every affected source before publishing a single runtime snapshot.
-    let changed=sources.iter().zip(&originals).filter(|(a,b)|a.1!=b.1).map(|(a,_)|a.clone()).collect::<HashMap<_,_>>();
-    let expected=config.generation.clone();let count=changed.len();drop(config);
-    let generation=apply_resources_checked(resources,&changed,Some(&expected)).map_err(|e|write_error(422,"resource_apply_failed",e))?;
+    let changed = sources
+        .iter()
+        .zip(&originals)
+        .filter(|(a, b)| a.1 != b.1)
+        .map(|(a, _)| a.clone())
+        .collect::<HashMap<_, _>>();
+    let expected = config.generation.clone();
+    let count = changed.len();
+    drop(config);
+    let download_replacement = replacement.filter(|target| {
+        *target == "direct" || next.groups.iter().any(|group| group.name == *target)
+    });
+    let geodata = crate::geodata_updates::retarget_download_group(name, download_replacement)
+        .map_err(|error| write_error(422, "resource_reference", error))?;
+    let generation = apply_resources_impl(
+        resources,
+        &changed,
+        Some(&expected),
+        geodata.as_ref().map(|change| change.contents.as_str()),
+        false,
+        || Ok(()),
+    )
+    .map_err(|error| write_error(422, "resource_apply_failed", error))?;
+    if let Some(geodata) = geodata {
+        geodata.publish();
+    }
     Ok(serde_json::json!({"generation_id":generation,"deleted":1,"replacement":replacement,"changed_sources":count}).to_string())
 }

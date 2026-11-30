@@ -11,3 +11,6 @@ resolver = "2"
 
 [dependencies]
 lemonvpn-engine-core = { path = "crates/engine-core" }
+
+[dev-dependencies]
+serde_json = "1"

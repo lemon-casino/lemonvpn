@@ -54,10 +54,14 @@ fn main() {
         });
     #[cfg(windows)]
     if let Some((pid, Err(error))) = &parent {
-        eprintln!("lemonvpn-engine-stub: parent {pid} is unavailable: {error}");
         let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
             &format!("127.0.0.1:{port}"),
             *pid,
+        );
+        use std::io::Write;
+        let _ = writeln!(
+            io::stderr(),
+            "lemonvpn-engine-stub: parent {pid} is unavailable: {error}"
         );
         return;
     }
@@ -72,10 +76,14 @@ fn main() {
     #[cfg(not(windows))]
     if let Some(pid) = parent_pid {
         if unsafe { getppid() } != pid as i32 {
-            eprintln!("lemonvpn-engine-stub: parent {pid} is unavailable");
             let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
                 &format!("127.0.0.1:{port}"),
                 pid,
+            );
+            use std::io::Write;
+            let _ = writeln!(
+                io::stderr(),
+                "lemonvpn-engine-stub: parent {pid} is unavailable"
             );
             return;
         }
@@ -134,7 +142,11 @@ fn main() {
                         pid,
                     );
                     let _ = engine.shutdown();
-                    eprintln!("lemonvpn-engine-stub: parent exited; owned state restored");
+                    use std::io::Write;
+                    let _ = writeln!(
+                        io::stderr(),
+                        "lemonvpn-engine-stub: parent exited; owned state restored"
+                    );
                     process::exit(0);
                 }
             }

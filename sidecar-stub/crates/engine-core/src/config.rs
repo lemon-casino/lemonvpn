@@ -7,9 +7,9 @@
 //! `GET /api/v1/rules`, `/api/v1/nodes` and `/api/v1/groups`.
 
 use std::collections::HashSet;
-use std::fs;
+use std::{fs, io};
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::SystemTime;
 
@@ -379,6 +379,7 @@ pub struct DnsRule {
 #[derive(Clone, Debug)]
 pub struct Decision {
     pub(crate) epoch: crate::connections::RouteEpoch,
+    pub(crate) answer_ips: Arc<[IpAddr]>,
     pub process: Option<crate::platform::process::ProcessInfo>,
     /// The configured outbound name: `direct`, `block`, a node name or a group name.
     pub outbound: String,
@@ -445,25 +446,55 @@ pub(crate) fn set_data_dir(directory: Option<PathBuf>) -> std::io::Result<()> {
 
 /// Loads the source file, creating the default one when it does not exist yet.
 /// Called once before the listener starts serving.
-pub fn start() {
+pub fn start() -> io::Result<()> {
     crate::rules_runtime::recover_sources();
-    let path = config_path();
-    let content = match fs::read_to_string(&path) {
-        Ok(content) => content,
-        Err(_) => {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::write(&path, DEFAULT_CONFIG);
-            DEFAULT_CONFIG.to_string()
+    crate::storage::FileTransaction::NodeDeletion
+        .recover(&data_dir())
+        .map_err(|error| {
+            io::Error::new(error.kind(), format!("无法恢复未完成的节点删除：{error}"))
+        })?;
+    for transaction in [
+        crate::storage::FileTransaction::Memberships,
+        crate::storage::FileTransaction::Geodata,
+    ] {
+        if let Err(error) = transaction.recover(&data_dir()) {
+            logs::error(
+                "engine::config",
+                "未完成的文件事务恢复失败。",
+                Some(logs::fields(&[("error", &error.to_string())])),
+            );
         }
-    };
+    }
+    let path = config_path();
+    let content = load_main_source(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("无法加载配置 {}：{error}", path.display()),
+        )
+    })?;
     let modified = fs::metadata(&path)
         .ok()
         .and_then(|meta| meta.modified().ok());
     let config = build(content, modified);
     let _ = CONFIG.set(Mutex::new(config));
     publish_read(&write_current());
+    crate::outbounds::catalog_changed(&outbound_seed_for(&current()));
+    Ok(())
+}
+
+fn load_main_source(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            match crate::storage::create_atomic(path, DEFAULT_CONFIG.as_bytes()) {
+                Ok(()) => Ok(DEFAULT_CONFIG.to_owned()),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    fs::read_to_string(path)
+                }
+                Err(error) => Err(error),
+            }
+        }
+        result => result,
+    }
 }
 
 fn write_current() -> MutexGuard<'static, Config> {
@@ -519,11 +550,17 @@ fn publish(config: &mut Config, mut next: Config) {
         let count = if routing_changed {crate::connections::configuration_changed_selective(|entry| {
             let Some(previous)=&entry.route else{return false};
             if previous.chain.iter().any(|id|changed_nodes.contains(id)){return false}
-            let mut input=RoutingInput::new(&entry.host,entry.network);input.destination_port=Some(entry.port);input.source_ip=entry.source.map(|s|s.ip());input.source_port=entry.source.map(|s|s.port());input.process=previous.process.as_ref();
-            let decision=decide_input(config,input,false);
+            let mut input = RoutingInput::new(&entry.host, entry.network);
+            input.destination_port = Some(entry.port);
+            input.source_ip = entry.source.map(|source| source.ip());
+            input.source_port = entry.source.map(|source| source.port());
+            input.process = previous.process.as_ref();
+            input.answer_ips = &previous.answer_ips;
+            let Some(decision) = recheck_connection(config, input) else { return false };
             !decision.blocked() && decision.outbound==previous.outbound && decision.selection_path()==previous.chain
         })}else{0};
         crate::dns::flush();
+        crate::outbounds::catalog_changed(&outbound_seed_for(config));
         crate::compat::queue_hot_apply();
         logs::info(
             "engine::config",
@@ -541,6 +578,15 @@ fn publish(config: &mut Config, mut next: Config) {
 /// Re-reads the source when its mtime or size changed. A failed read keeps the
 /// last accepted snapshot: a transient editor save must not empty the rule set.
 pub fn refresh() {
+    // Control-plane writes hold this lock through persistence and publication.
+    // Read the source only after acquiring it so a watcher cannot publish an
+    // older file snapshot after a successful save.
+    let Some(config) = CONFIG.get() else {
+        return;
+    };
+    let Ok(mut config) = config.try_lock() else {
+        return;
+    };
     let path = config_path();
     let Ok(metadata) = fs::metadata(&path) else {
         return;
@@ -550,10 +596,7 @@ pub fn refresh() {
     if size > MAX_BYTES {
         return;
     }
-    let stamps = {
-        let config = current();
-        include_stamps(&config.include_contents)
-    };
+    let stamps = include_stamps(&config.include_contents);
     if REJECTED_SOURCE
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -562,11 +605,8 @@ pub fn refresh() {
     {
         return;
     }
-    {
-        let config = current();
-        if config.bytes == size && config.modified == modified && config.include_stamps == stamps {
-            return;
-        }
+    if config.bytes == size && config.modified == modified && config.include_stamps == stamps {
+        return;
     }
     let Ok(content) = fs::read_to_string(&path) else {
         return;
@@ -574,9 +614,6 @@ pub fn refresh() {
     if content.len() > MAX_BYTES {
         return;
     }
-    // A control-plane transaction may already be preparing this file. Readers
-    // keep its accepted snapshot; the background watcher retries publication.
-    let Ok(mut config) = CONFIG.get().expect("configuration initialized").try_lock() else {return};
     if config.content == content && config.include_stamps == stamps {
         config.modified = modified;
         config.bytes = content.len();
@@ -621,6 +658,11 @@ pub(crate) fn with_published<T>(reader:impl FnOnce(&Config)->T)->T{
     reader(&current())
 }
 
+pub(crate) fn with_selection_update<T>(update: impl FnOnce(&Config) -> T) -> T {
+    let _publication = ROUTING_PUBLICATION.write().unwrap_or_else(|p| p.into_inner());
+    update(&current())
+}
+
 /// The accepted main source text, for text-level rewrites.
 pub fn source_content() -> String {
     current().content.clone()
@@ -633,6 +675,7 @@ pub fn force_reload() -> String {
 }
 
 pub(crate) fn force_reload_checked() -> Result<String, String> {
+    let mut config = write_current();
     let path = config_path();
     let content = fs::read_to_string(&path).map_err(|error| error.to_string())?;
     if content.len() > MAX_BYTES {
@@ -641,7 +684,6 @@ pub(crate) fn force_reload_checked() -> Result<String, String> {
     let modified = fs::metadata(&path)
         .ok()
         .and_then(|meta| meta.modified().ok());
-    let mut config = write_current();
     let built = build(content, modified);
     let errors = built
         .diagnostics
@@ -671,7 +713,12 @@ pub fn reload_result_json() -> String {
 pub fn validate_full(content: &str) -> (bool, String) {
     let parsed = parse(content);
     let names: Vec<String> = parsed.nodes.iter().map(|node| node.name.clone()).collect();
-    let built = build_with_providers(content.to_owned(), None, &crate::providers::nodes(&names));
+    let built = build_with_sources(
+        content.to_owned(),
+        None,
+        &crate::providers::nodes(&names),
+        &std::collections::HashMap::new(),
+    );
     let has_error = built.diagnostics.iter().any(|d| d.level == "error");
     (!has_error, diagnostics_json(&built.diagnostics))
 }
@@ -685,10 +732,24 @@ pub fn validate_full_now() -> (bool, String) {
 /// The upstream a DNS request rule picks for this name, if any.
 #[cfg(test)]
 pub fn dns_upstream_for(host: &str) -> Option<String> {
-    dns_route_for(host, None).map(|(upstream, _)| upstream)
+    dns_route_for(host, None).map(|(action, _)| action.label().to_owned())
 }
 
-pub(crate) fn dns_route_for(host: &str, kind: Option<&str>) -> Option<(String, String)> {
+pub(crate) enum DnsAction {
+    Named(String),
+    Local,
+}
+
+impl DnsAction {
+    pub(crate) fn label(&self) -> &str {
+        match self {
+            Self::Named(name) => name,
+            Self::Local => crate::dns_local::POOL,
+        }
+    }
+}
+
+pub(crate) fn dns_route_for(host: &str, kind: Option<&str>) -> Option<(DnsAction, String)> {
     let config = current();
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let mut input = RoutingInput::new(&host, "udp");
@@ -697,13 +758,20 @@ pub(crate) fn dns_route_for(host: &str, kind: Option<&str>) -> Option<(String, S
         .dns_rules
         .iter()
         .find(|rule| condition_matches_input(&rule.condition, &input))
-        .map(|rule| (rule.upstream.clone(), rule.expression.clone()))
-        .or_else(|| crate::rules_runtime::dns_route(&host, kind))
+        .map(|rule| (DnsAction::Named(rule.upstream.clone()), rule.expression.clone()))
+        .or_else(|| {
+            crate::dns_local::private_name(&host)
+                .then(|| (DnsAction::Local, "局域网域名与反向查询".into()))
+        })
+        .or_else(|| {
+            crate::rules_runtime::dns_route(&host, kind)
+                .map(|(pool, expression)| (DnsAction::Named(pool), expression))
+        })
         .or_else(|| {
             config
                 .dns_request_fallback
                 .as_ref()
-                .map(|action| (action.clone(), format!("fallback: {action}")))
+                .map(|action| (DnsAction::Named(action.clone()), format!("fallback: {action}")))
         })
 }
 
@@ -830,21 +898,31 @@ pub(crate) fn replace_geodata(assets: &[(String, Vec<u8>)]) -> Result<String, St
     let _serial=crate::rules_runtime::APPLY.lock().unwrap_or_else(|p|p.into_inner());
     let before=crate::rules_runtime::current();
     let old_dns=crate::dns_settings::effective()?;
+    let root = data_dir();
+    let transaction = crate::storage::FileTransaction::Geodata;
     let previous=assets.iter().map(|(kind,_)|{
-        let path=data_dir().join(format!("{kind}.dat"));
+        let name = format!("{kind}.dat");
+        let path = root.join(&name);
         let bytes=match fs::read(&path) {Ok(bytes)=>Some(bytes),Err(e) if e.kind()==std::io::ErrorKind::NotFound=>None,Err(e)=>return Err(format!("无法备份旧地理数据：{e}"))};
-        Ok((path,bytes))
+        Ok((name,bytes))
     }).collect::<Result<Vec<_>,String>>()?;
+    let changes: Vec<_> = previous.iter().zip(assets).map(|((name, old), (_, next))| {
+        crate::storage::FileChange { name, original: old.as_deref(), replacement: next }
+    }).collect();
+    transaction.begin(&root, &changes).map_err(|error| error.to_string())?;
     let result=(||{
-        for((_,bytes),(path,_))in assets.iter().zip(&previous){crate::storage::write_atomic(path,bytes).map_err(|e|e.to_string())?;}
+        for ((_, bytes), (name, _)) in assets.iter().zip(&previous) {
+            crate::storage::write_atomic(&root.join(name), bytes).map_err(|error| error.to_string())?;
+        }
         crate::geodata::invalidate();
         let snapshot=std::sync::Arc::new(crate::rules_runtime::compile(before.document.clone())?);
-        apply_resources_impl(snapshot, &std::collections::HashMap::new(), None, true)
+        apply_resources_impl(snapshot, &std::collections::HashMap::new(), None, None, true, || {
+            transaction.finish(&root, changes.len()).map_err(|error| error.to_string())
+        })
     })();
     if let Err(mut message)=result{
-        for(path,bytes)in previous{
-            let restored=if let Some(bytes)=bytes{crate::storage::write_atomic(&path,&bytes)}else{match fs::remove_file(&path){Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(()),other=>other}};
-            if let Err(e)=restored{message.push_str(&format!("；恢复地理数据失败：{e}"));}
+        if let Err(error) = transaction.recover(&root) {
+            message.push_str(&format!("；恢复地理数据失败：{error}"));
         }
         crate::geodata::invalidate();
         if let Err(e)=crate::compat::apply_dns_settings(&old_dns){message.push_str(&format!("；恢复 DNS 策略失败：{e}"));}
@@ -1063,6 +1141,7 @@ fn decide_from(config: &Config, host: &str) -> Decision {
     decide_input(config, RoutingInput::new(host, "tcp"), true)
 }
 
+#[cfg(test)]
 fn decide_input(config: &Config, input: RoutingInput<'_>, advance: bool) -> Decision {
     let host = input.host.trim_end_matches('.').to_ascii_lowercase();
     let input = RoutingInput {
@@ -1082,6 +1161,27 @@ fn decide_input(config: &Config, input: RoutingInput<'_>, advance: bool) -> Deci
     decision_for_rule(config,rule,&input,advance)
 }
 
+fn recheck_connection(config: &Config, input: RoutingInput<'_>) -> Option<Decision> {
+    let host = input.host.trim_end_matches('.').to_ascii_lowercase();
+    let input = RoutingInput {
+        host: &host,
+        destination_ip: input.destination_ip.or_else(|| host.parse().ok()),
+        ..input
+    };
+    for rule in &config.rules {
+        let Some(condition) = &rule.condition else { continue };
+        if condition_needs_resolution(condition, &input) {
+            // The live connection did not carry the evidence the new rule needs.
+            // A fresh connection can resolve it outside configuration publication.
+            return None;
+        }
+        if condition_matches_input(condition, &input) {
+            return Some(decision_for_rule(config, rule, &input, false));
+        }
+    }
+    Some(decision_for_rule(config, &config.fallback, &input, false))
+}
+
 fn decision_for_rule(config:&Config,rule:&Rule,input:&RoutingInput<'_>,advance:bool)->Decision {
     let (target, chain, dependencies) = resolve_outbound_for(
         config,
@@ -1093,6 +1193,7 @@ fn decision_for_rule(config:&Config,rule:&Rule,input:&RoutingInput<'_>,advance:b
     .unwrap_or((Target::Block, Vec::new(), vec![rule.outbound.clone()]));
     Decision {
         epoch: crate::connections::route_epoch_for(&dependencies, input.network),
+        answer_ips: input.answer_ips.into(),
         process: input.process.cloned(),
         outbound: rule.outbound.clone(),
         chain,
@@ -1229,7 +1330,6 @@ pub fn upstreams() -> Vec<Upstream> {
 }
 
 pub struct GroupSnapshot {
-    pub members: Vec<String>,
     pub selected: Option<String>,
     pub selected_udp: Option<String>,
 }
@@ -1242,17 +1342,51 @@ pub fn group_snapshot(name: &str) -> Option<GroupSnapshot> {
     let group = config.groups.iter().find(|group| group.name == name)?;
     let selected = select_member(group, &config);
     Some(GroupSnapshot {
-        members: group.members.clone(),
         selected,
         selected_udp: select_member_for(group, &config, "udp", false),
     })
+}
+
+pub(crate) fn probe_group_nodes(
+    name: &str,
+    leaves: bool,
+    selected: Option<&[String]>,
+) -> Result<Vec<Node>, (u16, &'static str, String)> {
+    refresh();
+    let config = current();
+    let name = name.strip_prefix("group-").unwrap_or(name);
+    let root = config.groups.iter().find(|group| group.name == name)
+        .ok_or((404, "resource_not_found", "没有这个组".into()))?;
+    let members = selected.unwrap_or(&root.members);
+    if members.iter().any(|name| !root.members.contains(name)) {
+        return Err((422, "unsupported_value", "探测成员不在该组内".into()));
+    }
+    let mut pending: Vec<_> = members.iter().rev().map(String::as_str).collect();
+    let mut visited = HashSet::new();
+    let mut nodes = Vec::new();
+    while let Some(name) = pending.pop() {
+        if !visited.insert(name) {
+            continue;
+        }
+        if let Some(node) = config.nodes.iter().find(|node| node.name == name) {
+            nodes.push(node.clone());
+        } else if leaves {
+            if let Some(group) = config.groups.iter().find(|group| group.name == name) {
+                pending.extend(group.members.iter().rev().map(String::as_str));
+            }
+        }
+    }
+    Ok(nodes)
 }
 
 /// Every outbound the source names, so the outbound counters can report zeros
 /// before traffic reaches them.
 pub fn outbound_seed() -> Vec<(String, &'static str)> {
     refresh();
-    let config = current();
+    outbound_seed_for(&current())
+}
+
+fn outbound_seed_for(config: &Config) -> Vec<(String, &'static str)> {
     let mut seed = vec![
         ("direct".to_owned(), "builtin"),
         ("block".to_owned(), "builtin"),
@@ -1269,42 +1403,90 @@ pub fn outbound_seed() -> Vec<(String, &'static str)> {
 
 /// Explicit infrastructure egress, without re-routing the resolver/provider
 /// server through the very DNS policy it is trying to establish.
-pub(crate) fn connect_outbound_tracked(name: &str, host: &str, port: u16) -> std::io::Result<(std::net::TcpStream, Decision)> {
-    let decision = infrastructure_decision(name, "tcp")?;
+pub(crate) fn connect_outbound_tracked(
+    name: &str,
+    host: &str,
+    port: u16,
+) -> std::io::Result<(std::net::TcpStream, Decision)> {
+    let decision = infrastructure_decision(name, "tcp", true)?;
+    connect_infrastructure(&decision, host, port).map(|stream| (stream, decision))
+}
+
+pub(crate) fn connect_infrastructure(
+    decision: &Decision,
+    host: &str,
+    port: u16,
+) -> io::Result<std::net::TcpStream> {
     if decision.blocked() {
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "下载和 DNS 请求不能使用阻断出站"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "下载和 DNS 请求不能使用阻断出站",
+        ));
     }
     // Include actual infrastructure connections in the same success/failure
     // feedback as user traffic, so recovery does not depend on the probe URL.
-    crate::proxy::connect(&decision, host, port).map(|stream| (stream, decision))
+    crate::proxy::connect(decision, host, port)
 }
 /// A connected proxy socket is not proof that its encrypted destination works.
 /// Feed transport failures back to automatic selection; never retry via direct.
 pub(crate) fn infrastructure_failure(decision: &Decision, error: &std::io::Error) {
-    if crate::io_budget::cancelled(){return;}
+    if crate::io_budget::cancelled() {
+        return;
+    }
     use std::io::ErrorKind::*;
-    if matches!(error.kind(), UnexpectedEof | ConnectionReset | ConnectionAborted | BrokenPipe | TimedOut | WouldBlock | NotConnected | WriteZero) {
+    if matches!(
+        error.kind(),
+        UnexpectedEof
+            | ConnectionReset
+            | ConnectionAborted
+            | BrokenPipe
+            | TimedOut
+            | WouldBlock
+            | NotConnected
+            | WriteZero
+    ) {
         if let Target::Node(node) = &decision.target {
             crate::group_policy::dial_result(node, "tcp", false, std::time::Duration::ZERO);
         }
-        if let Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_result(nodes,"tcp",false);}
+        if let Target::Chain { nodes, .. } = &decision.target {
+            crate::group_policy::chain_result(nodes, "tcp", false);
+        }
     }
 }
-pub(crate) fn infrastructure_success(decision:&Decision){match &decision.target{Target::Node(node)=>crate::group_policy::relay_result(node,true),Target::Chain{nodes,..}=>crate::group_policy::chain_result(nodes,"tcp",true),_=>{}}}
-pub(crate) fn infrastructure_decision(name: &str, network: &str) -> std::io::Result<Decision> {
-    let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
+pub(crate) fn infrastructure_success(decision: &Decision) {
+    match &decision.target {
+        Target::Node(node) => crate::group_policy::relay_result(node, true),
+        Target::Chain { nodes, .. } => crate::group_policy::chain_result(nodes, "tcp", true),
+        _ => {}
+    }
+}
+pub(crate) fn infrastructure_decision(
+    name: &str,
+    network: &str,
+    advance: bool,
+) -> std::io::Result<Decision> {
+    let _publication = ROUTING_PUBLICATION
+        .read()
+        .unwrap_or_else(|p| p.into_inner());
     let config = current();
-    let (target, chain, dependencies) = resolve_outbound_for(&config, name, &mut Vec::new(), network, false).ok_or_else(|| {
-        let reason = match config.groups.iter().find(|group| group.name == name) {
-            Some(group) if group.dialer.is_some() => "链式出站的前置或落地暂未选出成员",
-            Some(group) if group.members.is_empty() => "策略组没有匹配的节点",
-            Some(_) => "组内节点暂时处于连接失败后的退避期",
-            None => "出站不存在或已移除",
-        };
-        std::io::Error::new(std::io::ErrorKind::NotConnected, format!("出站“{name}”无法选出 {network} 连接：{reason}"))
-    })?;
+    let (target, chain, dependencies) =
+        resolve_outbound_for(&config, name, &mut Vec::new(), network, advance).ok_or_else(
+            || {
+                let reason = match config.groups.iter().find(|group| group.name == name) {
+                    Some(group) if group.dialer.is_some() => "链式出站的前置或落地暂未选出成员",
+                    Some(group) if group.members.is_empty() => "策略组没有匹配的节点",
+                    Some(_) => "组内节点暂时处于连接失败后的退避期",
+                    None => "出站不存在或已移除",
+                };
+                std::io::Error::new(
+                    std::io::ErrorKind::NotConnected,
+                    format!("出站“{name}”无法选出 {network} 连接：{reason}"),
+                )
+            },
+        )?;
     Ok(Decision {
         epoch: crate::connections::route_epoch_for(&dependencies, network),
+        answer_ips: Arc::default(),
         process: None,
         outbound: name.into(),
         chain,
@@ -1316,49 +1498,157 @@ pub(crate) fn infrastructure_decision(name: &str, network: &str) -> std::io::Res
     })
 }
 
-pub(crate) fn apply_resources(snapshot:std::sync::Arc<crate::rules_runtime::Snapshot>)->Result<String,String>{
-    apply_resources_with_sources(snapshot,&std::collections::HashMap::new())
+pub(crate) fn apply_resources(
+    snapshot: std::sync::Arc<crate::rules_runtime::Snapshot>,
+) -> Result<String, String> {
+    apply_resources_with_sources(snapshot, &std::collections::HashMap::new())
 }
-pub(crate) fn apply_resources_with_sources(snapshot:std::sync::Arc<crate::rules_runtime::Snapshot>,sources:&std::collections::HashMap<String,String>)->Result<String,String>{apply_resources_checked(snapshot,sources,None)}
-pub(crate) fn apply_resources_checked(snapshot:std::sync::Arc<crate::rules_runtime::Snapshot>,sources:&std::collections::HashMap<String,String>,expected:Option<&str>)->Result<String,String>{
-    apply_resources_impl(snapshot, sources, expected, false)
+pub(crate) fn apply_resources_with_sources(
+    snapshot: std::sync::Arc<crate::rules_runtime::Snapshot>,
+    sources: &std::collections::HashMap<String, String>,
+) -> Result<String, String> {
+    apply_resources_checked(snapshot, sources, None)
 }
-fn apply_resources_impl(snapshot:std::sync::Arc<crate::rules_runtime::Snapshot>,sources:&std::collections::HashMap<String,String>,expected:Option<&str>,force:bool)->Result<String,String>{
-    let mut config=write_current();
-    if expected.is_some_and(|g|g!=config.generation){return Err("配置已被其他写入修改，请重新加载".into())}
-    if !force&&sources.is_empty()&&snapshot.signature==crate::rules_runtime::current().signature{crate::rules_runtime::persist(&snapshot)?;crate::rules_runtime::install(snapshot);return Ok(config.generation.clone())}
-    let main=sources.get(SOURCE_PATH).cloned().unwrap_or_else(||config.content.clone());
-    let names=parse(&main).nodes.into_iter().map(|n|n.name).collect::<Vec<_>>();
-    let next=crate::rules_runtime::with_candidate(snapshot.clone(),||build_with_sources(main,None,&crate::providers::nodes(&names),sources));
-    let errors:Vec<_>=next.diagnostics.iter().filter(|d|d.level=="error").map(|d|d.message.clone()).collect();
-    if !errors.is_empty(){return Err(errors.join("；"))}
-    let allowed=|name:&str|name=="direct"||next.nodes.iter().any(|n|n.name==name)||next.groups.iter().any(|g|g.name==name);
-    for resolver in &snapshot.document.resolvers{if !allowed(&resolver.outbound){return Err(format!("上游 {} 引用的出站不存在",resolver.name))}}
-    for provider in &snapshot.document.providers{if !allowed(&provider.outbound){return Err(format!("规则集 {} 的下载出站不存在",provider.name))}}
-    let mut originals=Vec::new();
-    for name in sources.keys(){
-        if !source_name_valid(name)||!(name==SOURCE_PATH||config.include_contents.iter().any(|(n,_)|n==name)){return Err("不能修改未知配置源".into())}
-        let text=fs::read_to_string(data_dir().join(name)).map_err(|e|e.to_string())?;originals.push((name.clone(),text));
+pub(crate) fn apply_resources_checked(
+    snapshot: std::sync::Arc<crate::rules_runtime::Snapshot>,
+    sources: &std::collections::HashMap<String, String>,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    apply_resources_impl(snapshot, sources, expected, None, false, || Ok(()))
+}
+fn apply_resources_impl(
+    snapshot: std::sync::Arc<crate::rules_runtime::Snapshot>,
+    sources: &std::collections::HashMap<String, String>,
+    expected: Option<&str>,
+    geodata_settings: Option<&str>,
+    force: bool,
+    before_publish: impl FnOnce() -> Result<(), String>,
+) -> Result<String, String> {
+    let mut config = write_current();
+    if expected.is_some_and(|g| g != config.generation) {
+        return Err("配置已被其他写入修改，请重新加载".into());
     }
-    let old_processes=process_names_for(&config);let next_processes=process_names_for(&next);
-    let old_dns=crate::dns_settings::effective()?;let new_dns=crate::dns_settings::effective_for(&snapshot)?;
-    if !originals.is_empty(){crate::rules_runtime::source_journal(&snapshot.revision,&originals)?;}
-    let applied=(||{
-        for(name,content)in sources{crate::storage::write_atomic(&data_dir().join(name),content.as_bytes()).map_err(|e|e.to_string())?;}
-        if old_processes!=next_processes{crate::compat::apply_process_names(next_processes.clone()).map_err(|e|e.to_string())?;}
-        crate::compat::apply_dns_settings(&new_dns).map_err(|e|e.to_string())?;
-        crate::compat::flush_tun_dns().map_err(|e|e.to_string())?;
-        crate::rules_runtime::persist(&snapshot)
+    if !force
+        && sources.is_empty()
+        && geodata_settings.is_none()
+        && snapshot.signature == crate::rules_runtime::current().signature
+    {
+        crate::rules_runtime::persist(&snapshot, None)?;
+        crate::rules_runtime::install(snapshot);
+        return Ok(config.generation.clone());
+    }
+    let main = sources
+        .get(SOURCE_PATH)
+        .cloned()
+        .unwrap_or_else(|| config.content.clone());
+    let names = parse(&main)
+        .nodes
+        .into_iter()
+        .map(|n| n.name)
+        .collect::<Vec<_>>();
+    let next = crate::rules_runtime::with_candidate(snapshot.clone(), || {
+        build_with_sources(main, None, &crate::providers::nodes(&names), sources)
+    });
+    let errors: Vec<_> = next
+        .diagnostics
+        .iter()
+        .filter(|d| d.level == "error")
+        .map(|d| d.message.clone())
+        .collect();
+    if !errors.is_empty() {
+        return Err(errors.join("；"));
+    }
+    let allowed = |name: &str| {
+        name == "direct"
+            || next.nodes.iter().any(|n| n.name == name)
+            || next.groups.iter().any(|g| g.name == name)
+    };
+    for resolver in &snapshot.document.resolvers {
+        if !allowed(&resolver.outbound) {
+            return Err(format!("上游 {} 引用的出站不存在", resolver.name));
+        }
+    }
+    for provider in &snapshot.document.providers {
+        if !allowed(&provider.outbound) {
+            return Err(format!("规则集 {} 的下载出站不存在", provider.name));
+        }
+    }
+    let mut originals = Vec::new();
+    let mut replacements = std::collections::HashMap::new();
+    for name in sources.keys() {
+        if !source_name_valid(name)
+            || !(name == SOURCE_PATH || config.include_contents.iter().any(|(n, _)| n == name))
+        {
+            return Err("不能修改未知配置源".into());
+        }
+        let text = fs::read_to_string(data_dir().join(name)).map_err(|e| e.to_string())?;
+        originals.push((name.clone(), text));
+        replacements.insert(name.as_str(), sources[name].as_str());
+    }
+    if let Some(contents) = geodata_settings {
+        let name = crate::geodata_updates::SETTINGS_FILE;
+        let original = fs::read_to_string(data_dir().join(name)).map_err(|e| e.to_string())?;
+        originals.push((name.to_owned(), original));
+        replacements.insert(name, contents);
+    }
+    let old_processes = process_names_for(&config);
+    let next_processes = process_names_for(&next);
+    let old_dns = crate::dns_settings::effective()?;
+    let new_dns = crate::dns_settings::effective_for(&snapshot)?;
+    let source_commit = if originals.is_empty() {
+        None
+    } else {
+        Some(crate::rules_runtime::source_journal(
+            &snapshot.revision,
+            &originals,
+            &replacements,
+        )?)
+    };
+    let applied = (|| {
+        for (name, original) in &originals {
+            let target = data_dir().join(name);
+            let current = fs::read_to_string(&target).map_err(|error| error.to_string())?;
+            if current != *original {
+                return Err(format!("配置源 {name} 已被其他程序修改"));
+            }
+            crate::storage::write_atomic(&target, replacements[name.as_str()].as_bytes())
+                .map_err(|error| error.to_string())?;
+        }
+        if old_processes != next_processes {
+            crate::compat::apply_process_names(next_processes.clone())
+                .map_err(|e| e.to_string())?;
+        }
+        crate::compat::apply_dns_settings(&new_dns).map_err(|e| e.to_string())?;
+        crate::compat::flush_tun_dns().map_err(|e| e.to_string())?;
+        crate::rules_runtime::persist(&snapshot, source_commit.as_deref())?;
+        before_publish()
     })();
-    if let Err(mut error)=applied{
-        if old_processes!=next_processes{if let Err(e)=crate::compat::apply_process_names(old_processes){error.push_str(&format!("；进程条件恢复失败：{e}"));}}
-        if let Err(rollback)=crate::compat::apply_dns_settings(&old_dns){error.push_str(&format!("；内核恢复失败：{rollback}"));}
-        let mut restored=true;for(name,content)in &originals{if let Err(e)=crate::storage::write_atomic(&data_dir().join(name),content.as_bytes()){restored=false;error.push_str(&format!("；源文件恢复失败：{e}"));}}
-        if restored{crate::rules_runtime::finish_source_journal();}return Err(error);
+    if let Err(mut error) = applied {
+        if old_processes != next_processes {
+            if let Err(e) = crate::compat::apply_process_names(old_processes) {
+                error.push_str(&format!("；进程条件恢复失败：{e}"));
+            }
+        }
+        if let Err(rollback) = crate::compat::apply_dns_settings(&old_dns) {
+            error.push_str(&format!("；内核恢复失败：{rollback}"));
+        }
+        if source_commit.is_some() {
+            if let Err(rollback) = crate::rules_runtime::rollback_source_journal() {
+                error.push_str(&format!("；源文件恢复失败：{rollback}"));
+            }
+        }
+        return Err(error);
     }
-    let previous=config.generation.clone();let generation=next.generation.clone();
-    crate::rules_runtime::install(snapshot);publish(&mut config,next);drop(config);
-    crate::rules_runtime::finish_source_journal();crate::events::generation_changed(&previous,&generation);Ok(generation)
+    let previous = config.generation.clone();
+    let generation = next.generation.clone();
+    crate::rules_runtime::install(snapshot);
+    publish(&mut config, next);
+    drop(config);
+    if source_commit.is_some() {
+        crate::rules_runtime::finish_source_journal();
+    }
+    crate::events::generation_changed(&previous, &generation);
+    Ok(generation)
 }
 pub(crate) fn refers_to(condition:&Condition,id:&str)->bool{match condition{Condition::RuleSet(set)=>set.id==id,Condition::Not(c)=>refers_to(c,id),Condition::And(parts)|Condition::Any(parts)=>parts.iter().any(|p|refers_to(p,id)),_=>false}}
 pub(crate) fn resource_references(kind:&str,id:&str)->Vec<serde_json::Value>{
@@ -1960,18 +2250,29 @@ enum Ctx {
 }
 
 fn build(content: String, modified: Option<SystemTime>) -> Config {
-    let parsed = parse(&content);
-    let names: Vec<String> = parsed.nodes.iter().map(|node| node.name.clone()).collect();
-    build_with_providers(content, modified, &crate::providers::nodes(&names))
+    let names = source_node_names(&content);
+    build_with_sources(
+        content,
+        modified,
+        &crate::providers::nodes(&names),
+        &std::collections::HashMap::new(),
+    )
+}
+
+fn source_node_names(content: &str) -> Vec<String> {
+    // Match the legacy allocation namespace when seeding existing aliases.
+    parse(content).nodes.into_iter().map(|node| node.name).collect()
 }
 
 pub(crate) fn configured_node_names() -> Vec<String> {
-    parse(&current().content).nodes.into_iter().map(|node| node.name).collect()
+    source_node_names(&current().content)
 }
 
 pub(crate) fn saved_node_names() -> Vec<String> {
-    let content = fs::read_to_string(config_path()).unwrap_or_else(|_| DEFAULT_CONFIG.to_owned());
-    parse(&content).nodes.into_iter().map(|node| node.name).collect()
+    fs::read_to_string(config_path()).map_or_else(
+        |_| source_node_names(DEFAULT_CONFIG),
+        |content| source_node_names(&content),
+    )
 }
 
 pub(crate) fn saved_alias_references() -> HashSet<String> {
@@ -2016,17 +2317,19 @@ pub(crate) fn saved_alias_references() -> HashSet<String> {
 }
 
 /// The provider roster is injected so tests can parse a source without the
-/// machine's on-disk subscription storage leaking into the assertions.
+/// machine's on-disk subscription or rules-runtime storage leaking into assertions.
+#[cfg(test)]
 fn build_with_providers(
     content: String,
     modified: Option<SystemTime>,
     provider_nodes: &[Node],
 ) -> Config {
-    build_with_sources(
+    build_with_sources_with_resources(
         content,
         modified,
         provider_nodes,
         &std::collections::HashMap::new(),
+        false,
     )
 }
 
@@ -2036,19 +2339,31 @@ fn build_with_sources(
     provider_nodes: &[Node],
     sources: &std::collections::HashMap<String, String>,
 ) -> Config {
+    build_with_sources_with_resources(content, modified, provider_nodes, sources, true)
+}
+
+fn build_with_sources_with_resources(
+    content: String,
+    modified: Option<SystemTime>,
+    provider_nodes: &[Node],
+    sources: &std::collections::HashMap<String, String>,
+    include_runtime_resources: bool,
+) -> Config {
     let sha256 = sha256::hex(content.as_bytes());
     let mut parsed = parse(&content);
     merge_includes(&mut parsed, sources);
-    let resources = crate::rules_runtime::current();
-    for (binding, condition) in &resources.bindings {
-        parsed.rules.push(RawRule {source_id: None, expression: format!("{} -> {}", binding.condition, binding.outbound), outbound: binding.outbound.clone(), condition: Some(condition.clone()), line: 0});
-    }
-    for pool in &resources.document.pools {
-        if parsed.upstreams.iter().any(|p|p.name==pool.id) { parsed.diagnostics.push(diagnostic(0,"dns_pool_collision",format!("解析池 ID {} 与旧上游名称冲突",pool.id))); }
-        parsed.upstreams.push(Upstream{name:pool.id.clone(),protocol:"pool",host:pool.id.clone(),port:0});
-    }
     let mut generation_seed = sha256.clone();
-    generation_seed.push_str(&resources.signature);
+    let resources = include_runtime_resources.then(crate::rules_runtime::current);
+    if let Some(resources) = &resources {
+        for (binding, condition) in &resources.bindings {
+            parsed.rules.push(RawRule {source_id: None, expression: format!("{} -> {}", binding.condition, binding.outbound), outbound: binding.outbound.clone(), condition: Some(condition.clone()), line: 0});
+        }
+        for pool in &resources.document.pools {
+            if parsed.upstreams.iter().any(|p|p.name==pool.id) { parsed.diagnostics.push(diagnostic(0,"dns_pool_collision",format!("解析池 ID {} 与旧上游名称冲突",pool.id))); }
+            parsed.upstreams.push(Upstream{name:pool.id.clone(),protocol:"pool",host:pool.id.clone(),port:0});
+        }
+        generation_seed.push_str(&resources.signature);
+    }
     let mut include_contents = Vec::new();
     for name in &parsed.includes {
         let text = sources
@@ -2253,11 +2568,13 @@ fn build_with_sources(
             }
         }
     }
-    for (name,outbound) in resources.document.resolvers.iter().map(|r|(&r.name,&r.outbound)).chain(resources.document.providers.iter().map(|p|(&p.name,&p.outbound))){
-        if outbound!="direct"&&!parsed.nodes.iter().any(|n|&n.name==outbound)&&!groups.iter().any(|g|&g.name==outbound){parsed.diagnostics.push(diagnostic(0,"resource_outbound",format!("资源 {name} 引用的出站 {outbound} 不存在或不适用于基础设施连接")));}
+    if let Some(resources) = &resources {
+        for (name,outbound) in resources.document.resolvers.iter().map(|r|(&r.name,&r.outbound)).chain(resources.document.providers.iter().map(|p|(&p.name,&p.outbound))){
+            if outbound!="direct"&&!parsed.nodes.iter().any(|n|&n.name==outbound)&&!groups.iter().any(|g|&g.name==outbound){parsed.diagnostics.push(diagnostic(0,"resource_outbound",format!("资源 {name} 引用的出站 {outbound} 不存在或不适用于基础设施连接")));}
+        }
     }
     Config {
-        resource_revision: resources.signature.clone(),
+        resource_revision: resources.as_ref().map(|r| r.signature.clone()).unwrap_or_default(),
         generation: format!("generation-{}", &effective_sha[..16]),
         revision: sha256.clone(),
         sha256,
@@ -2570,7 +2887,7 @@ fn parse_node_line(text: &str, line: u32, parsed: &mut Parsed) {
     }
     let value = unquote(value.trim());
     if !value.starts_with("socks5://") {
-        match crate::share::parse(&value) {
+        match crate::share::parse_stored(&value) {
             Ok(share) => parsed.nodes.push(Node {
                 name: name.to_owned(),
                 protocol: share.protocol,
@@ -3037,6 +3354,11 @@ pub(crate) fn parse_condition(text: &str) -> Option<Condition> {
                     if value.is_empty() || value.contains(char::is_whitespace) {
                         return None;
                     }
+                    // Keep legacy numeric domain conditions working as intended,
+                    // including connections addressed by name and resolved to this IP.
+                    if call=="domain"&&matches!(kind.trim(),"full"|"suffix"){
+                        if let Ok(ip)=value.parse::<IpAddr>(){return Some(Condition::IpCidr(ip,if ip.is_ipv4(){32}else{128}));}
+                    }
                     match kind.trim() {
                         "full" => Some(Condition::DomainFull(value)),
                         "suffix" => Some(Condition::DomainSuffix(value)),
@@ -3200,6 +3522,17 @@ mod tests {
     }
 
     #[test]
+    fn regression_reload_rechecks_rules_with_the_connection_dns_answers() {
+        let config = config("routing {\n dip(192.0.2.0/24) -> direct\n fallback: block\n}\n");
+        let mut input = super::RoutingInput::new("example.test", "tcp");
+        assert!(super::recheck_connection(&config, input.clone()).is_none());
+        let answers = ["192.0.2.25".parse().unwrap()];
+        input.answer_ips = &answers;
+        let decision = super::recheck_connection(&config, input).unwrap();
+        assert_eq!(decision.outbound, "direct");
+    }
+
+    #[test]
     fn parses_the_shipped_default() {
         let config = config(super::DEFAULT_CONFIG);
         assert_eq!(config.rules.len(), 2);
@@ -3336,7 +3669,7 @@ mod tests {
 
     #[test]
     fn reports_unsupported_lines_without_applying_them() {
-        let source = "routing {\n  domain(regex: .*) -> block\n  domain(full: x.test) -> proxy\n  fallback: block\n}\n";
+        let source = "routing {\n  domain(regex: [) -> block\n  domain(full: x.test) -> proxy\n  fallback: block\n}\n";
         let config = config(source);
         assert!(config.rules.is_empty());
         assert_eq!(config.diagnostics.len(), 2);
@@ -3396,7 +3729,7 @@ mod tests {
         )
         .unwrap();
         assert!(rewritten.contains("policy: selector"));
-        assert!(rewritten.contains("default: 'backup'"));
+        assert!(rewritten.contains(r#"default: "backup""#));
         assert!(!rewritten.contains("fixed(0)"));
         assert!(rewritten.contains("filter: name('backup')"));
         assert!(rewritten.contains("policy: random"));
@@ -3412,14 +3745,24 @@ mod tests {
 
     #[test]
     fn validates_the_full_configuration_semantically() {
-        let good = "node {\n  edge: 'socks5://10.0.0.2:1080'\n}\nrouting {\n  fallback: edge\n}\n";
-        assert!(super::validate_full(good).0);
-        let bad = "node {\n  edge: 'socks5://10.0.0.2:1080'\n}\n\
-             group {\n  proxy {\n    filter: name('edge')\n    policy: unsupported_policy\n  }\n}\n\
-             routing {\n  fallback: proxy\n}\n";
-        let (valid, diagnostics) = super::validate_full(bad);
-        assert!(!valid);
-        assert!(diagnostics.contains("group_policy"));
+        let empty = std::sync::Arc::new(crate::rules_runtime::Snapshot {
+            document: Default::default(),
+            revision: String::new(),
+            signature: String::new(),
+            sets: std::collections::BTreeMap::new(),
+            policies: Vec::new(),
+            bindings: Vec::new(),
+        });
+        crate::rules_runtime::with_candidate(empty, || {
+            let good = "node {\n  edge: 'socks5://10.0.0.2:1080'\n}\nrouting {\n  fallback: edge\n}\n";
+            assert!(super::validate_full(good).0);
+            let bad = "node {\n  edge: 'socks5://10.0.0.2:1080'\n}\n\
+                 group {\n  proxy {\n    filter: name('edge')\n    policy: unsupported_policy\n  }\n}\n\
+                 routing {\n  fallback: proxy\n}\n";
+            let (valid, diagnostics) = super::validate_full(bad);
+            assert!(!valid);
+            assert!(diagnostics.contains("group_policy"));
+        });
     }
 }
 

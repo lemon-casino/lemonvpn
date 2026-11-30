@@ -160,7 +160,8 @@ async function sample() {
   await persistentEcho();
   const heap = await cdp.send('Runtime.getHeapUsage');
   const script = `$all = @(Get-CimInstance Win32_Process); $ids = [System.Collections.Generic.HashSet[int]]::new(); [void]$ids.Add(${host.pid}); do { $added=$false; foreach($p in $all) { if($ids.Contains([int]$p.ParentProcessId) -and $ids.Add([int]$p.ProcessId)) { $added=$true } } } while($added); @($ids | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue } | ForEach-Object { [pscustomobject]@{id=$_.Id;name=$_.ProcessName;handles=$_.HandleCount;threads=$_.Threads.Count;privateBytes=$_.PrivateMemorySize64;rss=$_.WorkingSet64;cpuSeconds=$_.TotalProcessorTime.TotalSeconds} }) | ConvertTo-Json -Compress`;
-  const processes = JSON.parse(execFileSync(powershell, ['-NoProfile', '-Command', script], {windowsHide: true, encoding: 'utf8'}));
+  const rawProcesses = JSON.parse(execFileSync(powershell, ['-NoProfile', '-Command', script], {windowsHide: true, encoding: 'utf8'}) || '[]');
+  const processes = Array.isArray(rawProcesses) ? rawProcesses : rawProcesses ? [rawProcesses] : [];
   const row = {at: new Date().toISOString(), engineRss: Number(status.memory.process.rss_bytes), enginePrivate: Number(status.memory.process.private_bytes),
     heapUsed: heap.usedSize, heapTotal: heap.totalSize, processes, uiLastResponseAt: lastApiResponse ? new Date(lastApiResponse).toISOString() : null,
     visible: await page.evaluate(() => !document.hidden)};
@@ -213,7 +214,7 @@ try {
     assert.ok(retained <= report.warmupHeap.usedSize + 32 * 1024 * 1024, 'Retained WebView JS heap kept growing');
     const settled = report.samples.filter(row => Date.parse(row.at) - Date.parse(report.startedAt) >= 600000);
     const median = values => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)];
-    const total = (row, key) => row.processes.reduce((sum, item) => sum + item[key], 0);
+    const total = (row, key) => (Array.isArray(row.processes) ? row.processes : row.processes ? [row.processes] : []).reduce((sum, item) => sum + item[key], 0);
     const early = settled.slice(0, 10), tail = settled.slice(-10);
     const growth = Object.fromEntries(['privateBytes', 'handles', 'threads'].map(key => [key,
       median(tail.map(row => total(row, key))) - median(early.map(row => total(row, key)))]));

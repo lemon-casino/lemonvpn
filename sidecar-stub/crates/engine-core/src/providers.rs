@@ -21,7 +21,7 @@ use crate::probes;
 use crate::share::{self, Share};
 use crate::state;
 
-const STORE_FILE: &str = "providers.conf";
+pub(crate) const STORE_FILE: &str = "providers.conf";
 const STORE_HEADER: &str = "lemonvpn-providers 1";
 const INLINE: &str = "inline";
 const DEFAULT_USER_AGENT: &str = "LemonVPN/0.1";
@@ -101,6 +101,25 @@ impl Provider {
             refreshing: false,
         }
     }
+
+    fn claim_refresh(&mut self) -> Option<RefreshRequest> {
+        if self.kind != "subscription" || self.refreshing {
+            return None;
+        }
+        let request = RefreshRequest {
+            name: self.name.clone(),
+            url: self.url.clone()?,
+            user_agent: self.user_agent.clone(),
+        };
+        self.refreshing = true;
+        Some(request)
+    }
+}
+
+struct RefreshRequest {
+    name: String,
+    url: String,
+    user_agent: String,
 }
 
 static STORE: OnceLock<Mutex<Vec<Provider>>> = OnceLock::new();
@@ -165,7 +184,7 @@ fn load() -> Vec<Provider> {
                 let Some(provider) = providers.last_mut() else {
                     continue;
                 };
-                let mut parsed = match share::parse(&link) {
+                let mut parsed = match share::parse_stored(&link) {
                     Ok(parsed) => parsed,
                     Err(_) => continue,
                 };
@@ -328,8 +347,31 @@ fn number(value: Option<u64>) -> String {
 }
 
 fn save(providers: &[Provider]) -> Result<(), String> {
+    crate::storage::FileTransaction::NodeDeletion
+        .require_complete(&config::data_dir())
+        .map_err(|error| error.to_string())?;
     crate::storage::write_atomic(&store_path(), render(providers).as_bytes())
         .map_err(|error| format!("订阅数据保存失败：{error}"))
+}
+
+fn save_removal(
+    providers: &[Provider],
+    sources: &[crate::storage::FileChange<'_>],
+) -> Result<(), String> {
+    let original = match fs::read(store_path()) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
+    let replacement = render(providers);
+    let mut changes = Vec::with_capacity(sources.len() + 1);
+    changes.push(crate::storage::FileChange {
+        name: STORE_FILE,
+        original: original.as_deref(),
+        replacement: replacement.as_bytes(),
+    });
+    changes.extend_from_slice(sources);
+    crate::storage::FileTransaction::NodeDeletion.commit(&config::data_dir(), &changes)
 }
 
 /// Merged provider nodes, named uniquely against `existing`. Called by the
@@ -502,26 +544,31 @@ pub fn start(shutdown: crate::runtime::Shutdown) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while !shutdown.wait(SCHEDULER_TICK) {
             let now = SystemTime::now();
-            let due: Vec<String> = {
-                let store = store();
-                store
-                    .iter()
-                    .filter(|provider| {
-                        provider.kind == "subscription"
-                            && provider.update_interval > 0
-                            && !provider.refreshing
-                            && provider.url.is_some()
-                            && provider.updated_at.map_or(true, |updated| {
-                                now.duration_since(updated)
-                                    .map(|age| age.as_secs() >= provider.update_interval)
-                                    .unwrap_or(true)
-                            })
-                    })
-                    .map(|provider| provider.name.clone())
-                    .collect()
-            };
-            for name in due {
-                if let Err((code, message)) = fetch_provider(&name) {
+            let mut attempted = HashSet::new();
+            loop {
+                if shutdown.wait(Duration::ZERO) {
+                    break;
+                }
+                let request = store().iter_mut().find_map(|provider| {
+                    let due = provider.kind == "subscription"
+                        && provider.update_interval > 0
+                        && !provider.refreshing
+                        && provider.url.is_some()
+                        && provider.updated_at.map_or(true, |updated| {
+                            now.duration_since(updated)
+                                .map(|age| age.as_secs() >= provider.update_interval)
+                                .unwrap_or(true)
+                        });
+                    if !due || attempted.contains(&provider.name) {
+                        return None;
+                    }
+                    let request = provider.claim_refresh()?;
+                    attempted.insert(provider.name.clone());
+                    Some(request)
+                });
+                let Some(request) = request else { break };
+                let name = request.name.clone();
+                if let Err((code, _)) = fetch_provider(request) {
                     crate::logs::warn(
                         "engine::providers",
                         "Scheduled subscription refresh failed.",
@@ -530,7 +577,6 @@ pub fn start(shutdown: crate::runtime::Shutdown) -> thread::JoinHandle<()> {
                             ("code", code.as_str()),
                         ])),
                     );
-                    let _ = message;
                 }
             }
         }
@@ -737,25 +783,24 @@ pub fn create(body: &str) -> Result<(String, String), (u16, &'static str, String
         Err(message) => return Err((400, "invalid_request", message)),
     };
 
-    {
+    let request = {
         let mut store = store();
         if name == INLINE || store.iter().any(|provider| provider.name == name) {
             return Err((409, "state_conflict", format!("订阅 `{name}` 已存在")));
         }
-        store.push(Provider::subscription(
-            name.clone(),
-            url,
-            update_interval,
-            user_agent,
-            cache,
-        ));
+        let mut provider =
+            Provider::subscription(name.clone(), url, update_interval, user_agent, cache);
+        let request = provider
+            .claim_refresh()
+            .expect("new subscription can refresh");
+        store.push(provider);
         if let Err(message) = save(&store) {
             store.pop();
             return Err((500, "internal_error", message));
         }
-    }
-    let result = fetch_provider(&name);
-    config::reload_providers();
+        request
+    };
+    let result = fetch_provider(request);
     if let Err((_, message)) = &result {
         // The provider exists with its failure recorded; the caller still gets
         // the created provider so the UI can show why it is empty.
@@ -882,7 +927,7 @@ pub(crate) fn remove_provider_checked(
     expected: &[config::Node],
     existing: &[String],
     validate: impl FnOnce(Vec<config::Node>) -> Result<(), String>,
-    commit_sources: impl FnOnce() -> Result<(), String>,
+    source_changes: &[crate::storage::FileChange<'_>],
 ) -> Result<usize, (u16, &'static str, String)> {
     let mut store = store();
     let index = store.iter().position(|p| p.name == id).ok_or_else(|| {
@@ -934,15 +979,8 @@ pub(crate) fn remove_provider_checked(
         *store = previous;
         return Err((409, "state_conflict", message));
     }
-    if let Err(message) = save(&store) {
+    if let Err(message) = save_removal(&store, source_changes) {
         *store = previous;
-        return Err((500, "internal_error", message));
-    }
-    if let Err(mut message) = commit_sources() {
-        *store = previous;
-        if let Err(error) = save(&store) {
-            message.push_str(&format!("；恢复节点来源失败：{error}"));
-        }
         return Err((500, "source_write_failed", message));
     }
     Ok(1)
@@ -951,7 +989,7 @@ pub(crate) fn remove_provider_checked(
 /// Queues a refresh; the fetch runs on its own thread and finishes the
 /// operation with the provider.
 pub fn refresh(id: &str) -> Result<(String, String), (u16, &'static str, String)> {
-    {
+    let request = {
         let mut store = store();
         let Some(provider) = store.iter_mut().find(|provider| provider.name == id) else {
             return Err((404, "resource_not_found", "没有这个订阅".to_owned()));
@@ -962,40 +1000,39 @@ pub fn refresh(id: &str) -> Result<(String, String), (u16, &'static str, String)
         if provider.refreshing {
             return Err((409, "state_conflict", "该订阅正在刷新".to_owned()));
         }
-        provider.refreshing = true;
-    }
+        provider
+            .claim_refresh()
+            .ok_or((422, "unsupported_value", "订阅没有 url".into()))?
+    };
     let operation = probes::create_operation("provider_refresh");
     let accepted = probes::accepted(operation.clone(), "provider_refresh");
     let name = id.to_owned();
-    thread::spawn(move || match fetch_provider(&name) {
-        Ok(provider) => probes::finish_operation(&operation, provider),
-        Err((code, message)) => probes::fail_operation(&operation, &code, &message),
-    });
+    let worker_id = operation.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("subscription-refresh".into())
+        .spawn(move || match fetch_provider(request) {
+            Ok(provider) => probes::finish_operation(&worker_id, provider),
+            Err((code, message)) => probes::fail_operation(&worker_id, &code, &message),
+        })
+    {
+        if let Some(provider) = store().iter_mut().find(|provider| provider.name == name) {
+            provider.refreshing = false;
+        }
+        probes::fail_operation(&operation, "internal_error", &error.to_string());
+        return Err((500, "internal_error", error.to_string()));
+    }
     Ok((accepted.body, accepted.location))
 }
 
 /// Fetches and stores one provider. Returns its JSON on success and the
 /// `SafeError` code and message on failure, with the failure recorded either
 /// way. Never called while the store lock is held.
-fn fetch_provider(name: &str) -> Result<String, (String, String)> {
-    let (url, user_agent) = {
-        let mut store = store();
-        let found = store
-            .iter()
-            .find(|provider| provider.name == name)
-            .map(|provider| (provider.url.clone(), provider.user_agent.clone()));
-        match found {
-            Some((Some(url), user_agent)) => (url, user_agent),
-            Some((None, _)) => {
-                if let Some(provider) = store.iter_mut().find(|provider| provider.name == name) {
-                    provider.refreshing = false;
-                }
-                return Err(("fetch_failed".to_owned(), "订阅没有 url".to_owned()));
-            }
-            None => return Err(("fetch_failed".to_owned(), "订阅已被删除".to_owned())),
-        }
-    };
-
+fn fetch_provider(request: RefreshRequest) -> Result<String, (String, String)> {
+    let RefreshRequest {
+        name,
+        url,
+        user_agent,
+    } = request;
     let outcome = fetch::get(&url, &user_agent, MAX_SUBSCRIPTION_BYTES).and_then(|response| {
         if response.status != 200 {
             return Err(format!("订阅服务器返回 HTTP {}", response.status));
@@ -1013,6 +1050,9 @@ fn fetch_provider(name: &str) -> Result<String, (String, String)> {
     };
     let provider = &mut store[index];
     provider.refreshing = false;
+    if provider.url.as_deref() != Some(&url) || provider.user_agent != user_agent {
+        return Err(("state_conflict".into(), "订阅下载期间设置已变更".into()));
+    }
     match outcome {
         Ok((nodes, info)) => {
             provider.nodes = nodes;
@@ -1027,7 +1067,7 @@ fn fetch_provider(name: &str) -> Result<String, (String, String)> {
             provider.expires_at = info
                 .as_ref()
                 .and_then(|info| info.expire)
-                .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds));
+                .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
             allocate_aliases(&mut store, &existing);
             compact_aliases(&mut store);
             let body = provider_json(&store[index]);
@@ -1083,21 +1123,21 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
     let mut parsed = share::parse(&link).map_err(|message| (422, "unsupported_value", message))?;
     parsed.name = Some(name.clone());
 
-    let existing = config::configured_node_names();
     if config::node_names()
         .iter()
         .any(|existing| existing == &name)
     {
         return Err((409, "state_conflict", format!("节点 `{name}` 已存在")));
     }
+    let existing = config::configured_node_names();
     {
         let mut store = store();
         if store.iter().any(|provider| {
-            provider
-                .nodes
-                .iter()
-                .any(|node| node.name.as_deref() == Some(name.as_str()))
-                || provider.aliases.values().any(|alias| alias.name == name)
+            provider.aliases.values().any(|alias| alias.name == name)
+                || provider
+                    .nodes
+                    .iter()
+                    .any(|node| node.name.as_deref() == Some(name.as_str()))
         }) {
             return Err((409, "state_conflict", format!("节点 `{name}` 已存在")));
         }
@@ -1115,7 +1155,7 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
                     nodes: Vec::new(),
                     aliases: BTreeMap::new(),
                     excluded: HashSet::new(),
-                    excluded_aliases: HashSet::new(),
+            excluded_aliases: HashSet::new(),
                     updated_at: Some(SystemTime::now()),
                     expires_at: None,
                     traffic: None,
@@ -1153,7 +1193,7 @@ pub(crate) fn remove_node_checked(
     node: &config::Node,
     existing: &[String],
     validate: impl FnOnce(Vec<config::Node>) -> Result<(), String>,
-    commit_sources: impl FnOnce() -> Result<(), String>,
+    source_changes: &[crate::storage::FileChange<'_>],
 ) -> Result<usize, (u16, &'static str, String)> {
     let mut store = store();
     let previous = store.clone();
@@ -1181,23 +1221,15 @@ pub(crate) fn remove_node_checked(
         })?;
     if provider.kind == "inline" {
         provider.nodes.remove(index);
-        provider.aliases.remove(&key);
-    } else if !provider.excluded_aliases.insert(key) {
-        return Ok(0);
+    } else {
+        provider.excluded_aliases.insert(key);
     }
     if let Err(message) = validate(collect_nodes(&store, existing)) {
         *store = previous;
         return Err((409, "state_conflict", message));
     }
-    if let Err(message) = save(&store) {
+    if let Err(message) = save_removal(&store, source_changes) {
         *store = previous;
-        return Err((500, "internal_error", message));
-    }
-    if let Err(mut message) = commit_sources() {
-        *store = previous;
-        if let Err(error) = save(&store) {
-            message.push_str(&format!("；恢复节点数据失败：{error}"));
-        }
         return Err((500, "source_write_failed", message));
     }
     Ok(1)

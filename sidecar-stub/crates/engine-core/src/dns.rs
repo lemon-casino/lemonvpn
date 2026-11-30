@@ -6,7 +6,7 @@
 //! The shared wire cache serves positive/negative replies; the legacy answer index lists parsed positive records only.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -24,15 +24,31 @@ const MAX_CACHE: usize = 1024;
 const MAX_LOG: usize = 2048;
 const MAX_PAGE: usize = 500;
 const MAX_TYPES: usize = 8;
-const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_TIMEOUT_MS: u64 = 5000;
 thread_local!{static STEPS:std::cell::RefCell<Vec<serde_json::Value>>=const{std::cell::RefCell::new(Vec::new())};static CACHE_SOURCE:std::cell::RefCell<&'static str>=const{std::cell::RefCell::new("upstream")};}
 fn last_cache_hit()->bool{CACHE_SOURCE.with(|s|matches!(*s.borrow(),"cache"|"coalesced"|"stale"))}
 pub(crate) fn trace_steps()->Vec<serde_json::Value>{STEPS.with(|s|s.borrow().clone())}
 pub(crate) fn cache_source()->&'static str{CACHE_SOURCE.with(|s|*s.borrow())}
-fn routed_exchange(query:&[u8],name:&str,kind:Option<&str>,initial:Option<&str>,generation:&str,use_cache:bool)->io::Result<(Vec<u8>,Option<String>)>{
+fn routed_exchange(query:&[u8],name:&str,kind:Option<&str>,initial:Option<&config::DnsAction>,generation:&str,use_cache:bool)->io::Result<(Vec<u8>,Option<String>)>{
     let budget=crate::io_budget::Budget::new(Duration::from_secs(10));let _scope=budget.enter();
     STEPS.with(|s|s.borrow_mut().clear());CACHE_SOURCE.with(|s|*s.borrow_mut()="error");
-    let selected=initial.map(str::to_owned).or_else(||config::upstreams().first().map(|p|p.name.clone())).ok_or_else(||invalid("没有配置 DNS 上游"))?;
+    crate::dns_transport::clear_last_endpoint();
+    if matches!(initial, Some(config::DnsAction::Local)) {
+        let (revision, servers) = crate::platform::local_dns::snapshot();
+        let result = crate::dns_wire_cache::query_local(query, generation, use_cache, revision, || {
+            let wire = crate::dns_local::exchange(query, servers)?;
+            Ok(crate::dns_wire_cache::Packet { wire, upstream: Some(crate::dns_local::POOL.into()) })
+        })?;
+        if config::generation() != generation {
+            return Err(invalid("DNS 查询期间配置已更新，请重试"));
+        }
+        STEPS.with(|steps| steps.borrow_mut().push(serde_json::json!({
+            "pool": crate::dns_local::POOL, "response_action": "accept", "endpoint": null
+        })));
+        CACHE_SOURCE.with(|source| *source.borrow_mut() = result.source);
+        return Ok((result.wire, result.upstream));
+    }
+    let selected=initial.map(|action| action.label().to_owned()).or_else(||config::upstreams().first().map(|p|p.name.clone())).ok_or_else(||invalid("没有配置 DNS 上游"))?;
     let result=crate::dns_wire_cache::query(query,&selected,generation,use_cache,||{
         let(wire,upstream)=routed_exchange_uncached(query,name,kind,Some(&selected),generation)?;
         Ok(crate::dns_wire_cache::Packet{wire,upstream})
@@ -127,35 +143,24 @@ pub(crate) fn start_forwarder(
     let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port))?;
     tcp.set_nonblocking(true)?;
     udp.set_nonblocking(true)?;
+    let udp = std::sync::Arc::new(udp);
     let thread = std::thread::spawn(move || {
         let mut jobs: Vec<std::thread::JoinHandle<()>> = Vec::new();
         let mut buffer = vec![0; 65535];
         while !shutdown.wait(Duration::from_millis(5)) {
-            let mut pending = Vec::new();
-            for job in jobs.drain(..) {
-                if job.is_finished() {
-                    let _ = job.join();
+            let mut index = 0;
+            while index < jobs.len() {
+                if jobs[index].is_finished() {
+                    let _ = jobs.swap_remove(index).join();
                 } else {
-                    pending.push(job);
+                    index += 1;
                 }
             }
-            jobs = pending;
-            if jobs.len() >= 32 {
-                continue;
-            }
-            if let Ok((length, peer)) = udp.recv_from(&mut buffer) {
-                let query = buffer[..length].to_vec();
-                if let Ok(socket) = udp.try_clone() {
-                    jobs.push(std::thread::spawn(move || {
-                        if let Ok(reply) = forward_wire(&query) {
-                            let _ = socket.send_to(&reply, peer);
-                        }
-                    }));
-                }
-            }
-            if jobs.len() < 32 {
+            const MAX_JOBS: usize = 32;
+            const UDP_BATCH: usize = 16;
+            if jobs.len() < MAX_JOBS {
                 if let Ok((mut socket, _)) = tcp.accept() {
-                    jobs.push(std::thread::spawn(move || {
+                    let worker = std::thread::Builder::new().spawn(move || {
                         let _ = socket.set_nonblocking(false);
                         let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
                         let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
@@ -171,8 +176,22 @@ pub(crate) fn start_forwarder(
                             let _ = socket.write_all(&(reply.len() as u16).to_be_bytes());
                             let _ = socket.write_all(&reply);
                         }
-                    }));
+                    });
+                    jobs.extend(worker);
                 }
+            }
+            // Bound the batch and leave room to accept TCP on the next pass.
+            let udp_capacity = (MAX_JOBS - 1).saturating_sub(jobs.len());
+            for _ in 0..UDP_BATCH.min(udp_capacity) {
+                let Ok((length, peer)) = udp.recv_from(&mut buffer) else { break };
+                let query = buffer[..length].to_vec();
+                let socket = udp.clone();
+                let worker = std::thread::Builder::new().spawn(move || {
+                    if let Ok(reply) = forward_wire(&query) {
+                        let _ = socket.send_to(&reply, peer);
+                    }
+                });
+                jobs.extend(worker);
             }
         }
         for job in jobs {
@@ -194,10 +213,10 @@ pub(crate) fn forward_wire(query: &[u8]) -> io::Result<Vec<u8>> {
     if kind==Some("AAAA") && !crate::dns_settings::current()?.ipv6_enabled { return empty_reply(query,0); }
     let generation = config::generation();
     let routed = config::dns_route_for(&name, kind);
-    let forced = routed.as_ref().map(|(upstream, _)| upstream.as_str());
+    let action = routed.as_ref().map(|(action, _)| action);
     let started = Instant::now();
     let cache_epoch=CACHE_EPOCH.load(Ordering::Acquire);
-    let (response, upstream) = routed_exchange(query, &name, kind, forced, &generation, true)?;
+    let (response, upstream) = routed_exchange(query, &name, kind, action, &generation, true)?;
     if let Some(kind) = kind {
         if let Ok((status, answers)) = parse_response(&response) {
             record(
@@ -309,17 +328,20 @@ fn exchange_wire(upstream: &config::Upstream, query: &[u8]) -> io::Result<Vec<u8
 fn exchange_wire_native(upstream: &config::Upstream, query: &[u8]) -> io::Result<Vec<u8>> {
     let reply = if upstream.protocol == "pool" {
         crate::dns_transport::exchange_pool(&upstream.host,query)?
-    } else if matches!(upstream.protocol,"tls"|"https") {
-        crate::dns_transport::exchange(&crate::rules_runtime::model::Resolver{id:upstream.name.clone(),name:upstream.name.clone(),url:format!("{}://{}:{}",upstream.protocol,upstream.host,upstream.port),..Default::default()},query)?
-    } else if upstream.protocol == "tcp" {
-        tcp_exchange(upstream, query)?
     } else {
-        let udp = udp_exchange(upstream, query)?;
-        if udp.len() >= 4 && udp[2] & 2 != 0 {
-            tcp_exchange(upstream, query)?
+        let host = if upstream.host.parse::<Ipv6Addr>().is_ok() {
+            format!("[{}]", upstream.host)
         } else {
-            udp
-        }
+            upstream.host.clone()
+        };
+        let resolver = crate::rules_runtime::model::Resolver {
+            id: upstream.name.clone(),
+            name: upstream.name.clone(),
+            url: format!("{}://{host}:{}", upstream.protocol, upstream.port),
+            timeout_ms: UPSTREAM_TIMEOUT_MS,
+            ..Default::default()
+        };
+        crate::dns_transport::exchange_legacy(&resolver, query)?
     };
     validate_wire(query,&reply)?;
     Ok(reply)
@@ -399,7 +421,7 @@ struct Lookup {
     elapsed_ms: u64,
 }
 
-fn request_route(forced: bool, routed: Option<&(String, String)>) -> serde_json::Value {
+fn request_route(forced: bool, routed: Option<&(config::DnsAction, String)>) -> serde_json::Value {
     serde_json::json!({
         "source":if forced {"forced"} else if routed.is_some() {"dns.routing"} else {"default"},
         "rule":if forced {None} else {routed.map(|(_, expression)|expression)}
@@ -415,20 +437,16 @@ fn lookup(
     let name = canonical(domain)?;
     let routed = config::dns_route_for(&name, Some(kind));
     let route = request_route(forced_upstream.is_some(), routed.as_ref());
-    let upstreams = config::upstreams();
-    let chosen = forced_upstream.or_else(|| routed.as_ref().map(|(upstream, _)| upstream.as_str()));
+    let forced_action = forced_upstream.map(|name| config::DnsAction::Named(name.to_owned()));
+    let selected = forced_action.as_ref().or_else(|| routed.as_ref().map(|(action, _)| action));
     let generation = config::generation();
-    let selected = chosen
-        .map(str::to_owned)
-        .or_else(|| upstreams.first().map(|upstream| upstream.name.clone()))
-        .ok_or_else(|| invalid("没有配置 DNS 上游"))?;
 
     let started = Instant::now();
     let code = type_code(kind).ok_or_else(|| invalid("未知 DNS 类型"))?;
     let query = encode_query(QUERY_ID.fetch_add(1, Ordering::Relaxed), &name, code)?;
     let cache_epoch=CACHE_EPOCH.load(Ordering::Acquire);
     let (response, final_upstream) =
-        routed_exchange(&query, &name, Some(kind), Some(&selected), &generation, use_cache)?;
+        routed_exchange(&query, &name, Some(kind), selected, &generation, use_cache)?;
     let (status, answers) = parse_response(&response)?;
     let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
 
@@ -466,62 +484,8 @@ fn exchange(
     let code = type_code(kind).ok_or_else(|| invalid(format!("不支持的记录类型 {kind}")))?;
     let id = QUERY_ID.fetch_add(1, Ordering::Relaxed);
     let query = encode_query(id, name, code)?;
-    let response = if upstream.protocol == "tcp" {
-        tcp_exchange(upstream, &query)?
-    } else {
-        let udp = udp_exchange(upstream, &query)?;
-        if udp.len() >= 4 && udp[2] & 0x02 != 0 {
-            tcp_exchange(upstream, &query)?
-        } else {
-            udp
-        }
-    };
+    let response = exchange_wire_native(upstream, &query)?;
     parse_response(&response)
-}
-
-/// Resolver sockets must leave through the captured physical interface while
-/// TUN is on; the shadow routes would otherwise send them back into the tunnel.
-fn bind_udp(local: SocketAddr) -> io::Result<UdpSocket> {
-    crate::platform::current().bind_udp(local)
-}
-
-fn connect_tcp(address: SocketAddr) -> io::Result<TcpStream> {
-    crate::platform::current().connect_tcp(address, crate::io_budget::remaining(QUERY_TIMEOUT)?)
-}
-
-fn udp_exchange(upstream: &config::Upstream, query: &[u8]) -> io::Result<Vec<u8>> {
-    let address = (upstream.host.as_str(), upstream.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid("DNS 上游没有可用地址"))?;
-    let local = if address.is_ipv6() {
-        "[::]:0".parse().unwrap()
-    } else {
-        "0.0.0.0:0".parse().unwrap()
-    };
-    let socket = bind_udp(local)?;
-    socket.set_read_timeout(Some(crate::io_budget::remaining(QUERY_TIMEOUT)?))?;
-    socket.connect(address)?;
-    socket.send(query)?;
-    let mut buffer = vec![0u8; 65535];
-    let length = crate::io_budget::recv_udp(&socket,&mut buffer)?;
-    buffer.truncate(length);
-    Ok(buffer)
-}
-
-fn tcp_exchange(upstream: &config::Upstream, query: &[u8]) -> io::Result<Vec<u8>> {
-    let address = (upstream.host.as_str(), upstream.port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| invalid("DNS 上游没有可用地址"))?;
-    let mut stream = crate::io_budget::Stream(connect_tcp(address)?);
-    stream.write_all(&(query.len() as u16).to_be_bytes())?;
-    stream.write_all(query)?;
-    let mut length = [0u8; 2];
-    stream.read_exact(&mut length)?;
-    let mut buffer = vec![0u8; u16::from_be_bytes(length) as usize];
-    stream.read_exact(&mut buffer)?;
-    Ok(buffer)
 }
 
 #[cfg(test)]

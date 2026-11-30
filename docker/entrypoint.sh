@@ -6,6 +6,7 @@ set -Eeuo pipefail
 DATA_DIR="${LEMONVPN_DATA_DIR:-/data}"
 ENGINE_PORT="${LEMONVPN_ENGINE_PORT:-18080}"
 RESOURCE_DIR="${LEMONVPN_RESOURCE_DIR:-/usr/local/lib/lemonvpn}"
+UI_PORT="${LEMONVPN_UI_PORT:-8080}"
 RUN_UID=1000
 RUN_GID=1000
 SERVICE_BIN="$RESOURCE_DIR/lemonvpn-service"
@@ -22,7 +23,9 @@ ENGINE_PID=""
 NGINX_PID=""
 NGINX_LOG_PID=""
 WATCHDOG_PID=""
-FIRST_RUN=0
+GATEWAY_OWNED=0
+TUN_REQUIRED=0
+TUN_STOP_TOKEN=""
 
 log() { printf '[lemonvpn] %s\n' "$*" >&2; }
 
@@ -34,6 +37,26 @@ json_escape() {
 }
 
 random_secret() { openssl rand -hex 16; }
+
+as_engine() {
+  setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --init-groups -- "$@"
+}
+
+data_exists() {
+  as_engine test -s "$1"
+}
+
+write_data() {
+  # Only the engine's uid can follow names inside the user-owned profile.
+  as_engine bash -e -u -c '
+    umask 077
+    target=$1
+    tmp="$(mktemp -- "$(dirname -- "$target")/.lemonvpn-init.XXXXXXXX")"
+    trap "rm -f -- \"$tmp\"" EXIT
+    cat > "$tmp"
+    mv -fT -- "$tmp" "$target"
+  ' write-data "$1"
+}
 
 cleanup_lan_rules() {
   # Delete the exact rules this supervisor added, not every rule at a shared
@@ -50,20 +73,33 @@ cleanup_lan_rules() {
 add_lan_exclusions() {
   # Keep both address families reachable on the LAN before capture at 9000.
   local family iface cidr
+  local -A seen=()
   for family in -4 -6; do
     while read -r iface cidr; do
       case "$iface" in
         lo|docker*|br-*|veth*|virbr*|tun*|LemonVPN) continue ;;
       esac
-      if ip "$family" rule add to "$cidr" lookup main pref "$LAN_RULE_PREF" \
+      [[ "$cidr" == */* ]] || continue
+      [[ -z "${seen["$family|$cidr"]:-}" ]] || continue
+      seen["$family|$cidr"]=1
+      if ! ip "$family" rule add to "$cidr" lookup main pref "$LAN_RULE_PREF" \
           protocol "$LAN_RULE_PROTOCOL" 2>/dev/null; then
-        LAN_RULE_FAMILIES+=("$family")
-        LAN_RULE_CIDRS+=("$cidr")
-        log "TUN: keeping $cidr on the physical route ($iface)"
-      else
-        fatal "cannot preserve LAN route $cidr ($iface)"
+        # Reclaim exact LemonVPN rules left by a terminated supervisor.
+        local existing
+        existing="$(ip -N -o "$family" rule show | awk -v pref="$LAN_RULE_PREF:" \
+          -v dest="$cidr" -v proto="$LAN_RULE_PROTOCOL" \
+          'NF == 9 && $1 == pref && $2 == "from" && $3 == "all" && $4 == "to" &&
+           $5 == dest && $6 == "lookup" && $7 == "254" && $8 == "proto" && $9 == proto')" || return 1
+        if [[ -z "$existing" ]]; then
+          log "Cannot preserve LAN route $cidr ($iface)."
+          return 1
+        fi
       fi
-    done < <(ip -o "$family" addr show scope global 2>/dev/null | awk '{print $2, $4}')
+      LAN_RULE_FAMILIES+=("$family")
+      LAN_RULE_CIDRS+=("$cidr")
+      log "TUN: keeping $cidr on the physical route ($iface)"
+    done < <(ip -o "$family" route show table main proto kernel scope link 2>/dev/null | \
+      awk '{iface=""; for (i=2; i<NF; i++) if ($i=="dev") {iface=$(i+1); break} if (iface != "" && $1 != "default") print iface, $1}')
   done
 }
 
@@ -102,19 +138,22 @@ shutdown() {
   if [[ -n "$ENGINE_PID" ]] && kill -0 "$ENGINE_PID" 2>/dev/null; then
     # Only talk to our own listener. A foreign process on this port is never
     # authorized by a successful generic /health response.
-    if /usr/local/bin/lemonvpn-healthcheck; then
-      curl -sS --noproxy '*' --max-time 4 -X POST -H 'Content-Type: application/json' \
-        -d '{"enabled":false}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set" >/dev/null 2>&1 || true
+    if /usr/local/bin/lemonvpn-healthcheck --engine-only; then
+      printf 'X-LemonVPN-Container-Stop: %s\n' "$TUN_STOP_TOKEN" |
+        curl -fsS --noproxy '*' --max-time 6 -X POST -H 'Content-Type: application/json' -H @- \
+          -d '{"enabled":false}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set" >/dev/null 2>&1 ||
+        log "TUN shutdown request did not complete."
     fi
   fi
   stop_child "$ENGINE_PID" 3
   stop_child "$NGINX_LOG_PID" 1
   stop_child "$BROKER_PID" 18
-  if [[ "${LEMONVPN_TUN_GATEWAY:-0}" == 1 ]]; then
-    /usr/local/bin/lemonvpn-tun-forward stop || true
+  if (( GATEWAY_OWNED )); then
+    /usr/local/bin/lemonvpn-tun-forward stop "$SERVICE_DIR/runtime" || log "Gateway rule cleanup remains pending"
+    GATEWAY_OWNED=0
   fi
   cleanup_lan_rules
-  rm -f "$RUN_DIR/engine.pid"
+  rm -f "$RUN_DIR/engine.pid" "$RUN_DIR/gateway-required"
   log "Stopped (exit $code)."
   exit "$code"
 }
@@ -122,8 +161,10 @@ shutdown() {
 fatal() { log "ERROR: $*"; shutdown 1; }
 
 prepare_credentials() {
-  mkdir -p "$DATA_DIR" /run/nginx-auth
-  chown "$RUN_UID:$RUN_GID" "$DATA_DIR" 2>/dev/null || true
+  [[ ! -L "$DATA_DIR" ]] || fatal "The data directory must be a real directory"
+  mkdir -p -- "$DATA_DIR" /run/nginx-auth
+  chown --no-dereference "$RUN_UID:$RUN_GID" "$DATA_DIR" 2>/dev/null || true
+  as_engine test -w "$DATA_DIR" || fatal "The data directory must be writable by uid $RUN_UID"
 
   local user="${LEMONVPN_UI_USERNAME:-admin}"
   local password
@@ -131,25 +172,21 @@ prepare_credentials() {
     || fatal "LEMONVPN_UI_USERNAME must be one line, nonempty and without ':'"
   password="$(maybe_read_secret "${LEMONVPN_UI_PASSWORD:-}" LEMONVPN_UI_PASSWORD_FILE)"
   if [[ -z "$password" ]]; then
-    if [[ -s "$DATA_DIR/ui-password" ]]; then
-      password="$(<"$DATA_DIR/ui-password")"
+    if data_exists "$DATA_DIR/ui-password"; then
+      password="$(as_engine cat -- "$DATA_DIR/ui-password")"
     else
       password="$(random_secret)"
-      umask 077
-      printf '%s' "$password" > "$DATA_DIR/ui-password"
-      chown "$RUN_UID:$RUN_GID" "$DATA_DIR/ui-password" 2>/dev/null || true
-      FIRST_RUN=1
-      log "Generated Web UI password for user '$user'."
+      printf '%s' "$password" | write_data "$DATA_DIR/ui-password"
+      log "Generated Web UI password for user '$user'. Read $DATA_DIR/ui-password."
     fi
   fi
   [[ -n "$password" && "$password" != *$'\n'* && "$password" != *$'\r'* ]] \
     || fatal "Web UI password must be one line"
-  printf '%s:%s\n' "$user" "$(openssl passwd -apr1 "$password")" > /run/nginx-auth/htpasswd
+  local hash
+  hash="$(printf '%s\n' "$password" | openssl passwd -apr1 -stdin)"
+  printf '%s:%s\n' "$user" "$hash" > /run/nginx-auth/htpasswd
   chmod 755 /run/nginx-auth
   chmod 644 /run/nginx-auth/htpasswd
-  if [[ "$FIRST_RUN" == 1 ]]; then
-    printf '\n  Web UI: http://<host>:8080/   user=%s  password=%s\n\n' "$user" "$password" >&2
-  fi
 }
 
 prepare_lan() {
@@ -159,15 +196,17 @@ prepare_lan() {
   local port="${LEMONVPN_LAN_PORT:-18081}"
   local username="${LEMONVPN_LAN_USERNAME:-lemonvpn}"
   local advertised="${LEMONVPN_LAN_ADVERTISED_ADDRESS:-}"
-  local password auth tmp octet first second
+  local password auth octet first second
   local -a octets
 
-  if [[ "${LEMONVPN_LAN_RESEED:-0}" != 1 && -s "$file" ]]; then
+  if [[ "${LEMONVPN_LAN_RESEED:-0}" != 1 ]] && data_exists "$file"; then
     log "Keeping saved LAN settings; environment changes need LEMONVPN_LAN_RESEED=1."
     return 0
   fi
   [[ "$enabled" == 0 || "$enabled" == 1 ]] || fatal "LEMONVPN_LAN_ENABLED must be 0 or 1"
-  [[ "$enabled" == 1 || -s "$file" ]] || return 0
+  if [[ "$enabled" == 0 ]] && ! data_exists "$file"; then
+    return 0
+  fi
   [[ "$bind" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || fatal "Invalid LEMONVPN_LAN_BIND"
   IFS=. read -ra octets <<< "$bind"
   for octet in "${octets[@]}"; do
@@ -180,7 +219,7 @@ prepare_lan() {
     || fatal "LEMONVPN_LAN_BIND must be 0.0.0.0 or a private IPv4 address"
   [[ "$port" =~ ^[0-9]{1,5}$ ]] || fatal "Invalid LEMONVPN_LAN_PORT"
   port=$((10#$port))
-  (( port >= 1024 && port <= 65535 && port != ENGINE_PORT && port != 8080 )) \
+  (( port >= 1024 && port <= 65535 && port != ENGINE_PORT && port != UI_PORT )) \
     || fatal "LEMONVPN_LAN_PORT must be 1024..65535 and cannot match the engine or UI port"
 
   local advertised_json=null
@@ -199,8 +238,7 @@ prepare_lan() {
   password="$(maybe_read_secret "${LEMONVPN_LAN_PASSWORD:-}" LEMONVPN_LAN_PASSWORD_FILE)"
   if [[ "$enabled" == 1 && -z "$password" && "${LEMONVPN_LAN_ALLOW_ANONYMOUS:-0}" != 1 ]]; then
     password="$(random_secret)"
-    FIRST_RUN=1
-    log "Generated LAN proxy credentials for user '$username'."
+    log "Generated LAN proxy credentials for user '$username'. Read $file."
   fi
   # Same limits as engine-core::lan::Settings: reject bad credentials before
   # generating JSON, so a tab/control character never silently disables LAN.
@@ -217,17 +255,10 @@ prepare_lan() {
     die_lan_credentials
   fi
 
-  umask 077
-  tmp="$file.tmp"
   local enabled_json=false
   [[ "$enabled" == 1 ]] && enabled_json=true
-  printf '{"enabled":%s,"bind_address":"%s","port":%s,"authentication":%s,"advertised_address":%s}\n' \
-    "$enabled_json" "$(json_escape "$bind")" "$port" "$auth" "$advertised_json" > "$tmp"
-  mv "$tmp" "$file"
-  chown "$RUN_UID:$RUN_GID" "$file" 2>/dev/null || true
-  if [[ "$enabled" == 1 && "$FIRST_RUN" == 1 ]]; then
-    printf '  Proxy : http://<host>:%s   user=%s  password=%s\n\n' "$port" "$username" "$password" >&2
-  fi
+  printf '{"enabled":%s,"bind_address":"%s","port":%s,"advertised_address":%s,"authentication":%s}\n' \
+    "$enabled_json" "$bind" "$port" "$advertised_json" "$auth" | write_data "$file"
 }
 
 # The root broker cleans its own protocol-242 egress journal. Capture rules
@@ -262,7 +293,9 @@ start_engine() {
     env LEMONVPN_DATA_DIR="$DATA_DIR" \
         LEMONVPN_ENGINE_PORT="$ENGINE_PORT" \
         LEMONVPN_RESOURCE_DIR="$RESOURCE_DIR" \
-    /usr/local/bin/lemonvpn-engine &
+        LEMONVPN_DOCKER_TUN_REQUIRED="$TUN_REQUIRED" \
+        LEMONVPN_DOCKER_TUN_STOP_TOKEN="$TUN_STOP_TOKEN" \
+    /usr/local/bin/lemonvpn-engine 9>&- &
   ENGINE_PID=$!
   printf '%s\n' "$ENGINE_PID" > "$RUN_DIR/engine.pid"
   chmod 644 "$RUN_DIR/engine.pid"
@@ -270,7 +303,7 @@ start_engine() {
   local deadline=$((SECONDS + 30))
   while (( SECONDS < deadline )); do
     kill -0 "$ENGINE_PID" 2>/dev/null || fatal "engine exited before becoming healthy (see container logs)"
-    if /usr/local/bin/lemonvpn-healthcheck; then
+    if /usr/local/bin/lemonvpn-healthcheck --engine-only; then
       log "Engine $ENGINE_PID is healthy on 127.0.0.1:$ENGINE_PORT"
       return 0
     fi
@@ -284,13 +317,18 @@ enable_tun() {
   response="$(curl -sS --noproxy '*' --max-time 20 -X POST -H 'Content-Type: application/json' \
     -d '{"enabled":true}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set")" || response=""
   if [[ "$response" == *'"enabled":true'* ]]; then
-    log "TUN enabled: $response"
+    log "TUN enabled."
     return 0
   fi
   log "TUN enable failed: ${response:-no response}"
-  if [[ "${LEMONVPN_TUN_STRICT:-1}" == 1 ]]; then
-    fatal "TUN was requested but could not be enabled"
+  return 1
+}
+
+tun_unavailable() {
+  if [[ "${LEMONVPN_TUN:-0}" == 1 && "${LEMONVPN_TUN_STRICT:-1}" == 1 ]]; then
+    fatal "$1"
   fi
+  log "$1. Continuing in proxy mode."
 }
 
 start_nginx() {
@@ -299,16 +337,53 @@ start_nginx() {
   rm -f "$RUN_DIR/nginx-access.fifo"
   mkfifo -m 600 "$RUN_DIR/nginx-access.fifo"
   chown "$RUN_UID:$RUN_GID" "$RUN_DIR/nginx-access.fifo"
-  cat "$RUN_DIR/nginx-access.fifo" >&2 &
+  cat "$RUN_DIR/nginx-access.fifo" 9>&- >&2 &
   NGINX_LOG_PID=$!
-  sed "s/__LEMONVPN_ENGINE_PORT__/$ENGINE_PORT/g" /etc/nginx/nginx.conf > "$RUN_DIR/nginx.conf"
+  local tls="" bind="${LEMONVPN_UI_BIND:-}" listen="$UI_PORT"
+  if [[ -n "$bind" ]]; then
+    [[ "$bind" == 127.0.0.1 || "$bind" == 0.0.0.0 ]] ||
+      fatal "LEMONVPN_UI_BIND must be 127.0.0.1 or 0.0.0.0"
+    listen="$bind:$UI_PORT"
+  fi
+  : > "$RUN_DIR/ui-tls.conf"
+  if [[ -n "${LEMONVPN_UI_TLS_CERT_FILE:-}" || -n "${LEMONVPN_UI_TLS_KEY_FILE:-}" ||
+        -n "${LEMONVPN_UI_TLS_SERVER_NAME:-}" ]]; then
+    [[ -n "${LEMONVPN_UI_TLS_CERT_FILE:-}" && -n "${LEMONVPN_UI_TLS_KEY_FILE:-}" &&
+       "${LEMONVPN_UI_TLS_SERVER_NAME:-}" =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ &&
+       -r "${LEMONVPN_UI_TLS_CA_FILE:-}" ]] ||
+      fatal "UI TLS requires a certificate, key, CA bundle and valid server name"
+    grep -Fq '__LEMONVPN_UI_TLS__' /etc/nginx/nginx.conf &&
+      grep -Fq '/run/lemonvpn/ui-tls.conf' /etc/nginx/nginx.conf ||
+      fatal "UI TLS requires the current Nginx template"
+    install -o "$RUN_UID" -g "$RUN_GID" -m 600 -- "$LEMONVPN_UI_TLS_KEY_FILE" "$RUN_DIR/ui-tls.key"
+    install -m 644 -- "$LEMONVPN_UI_TLS_CERT_FILE" "$RUN_DIR/ui-tls.crt"
+    local published_port="${LEMONVPN_UI_PUBLISHED_PORT:-$UI_PORT}"
+    [[ "$published_port" =~ ^[0-9]{1,5}$ ]] && (( 10#$published_port >= 1 && 10#$published_port <= 65535 )) ||
+      fatal "Invalid LEMONVPN_UI_PUBLISHED_PORT"
+    published_port=$((10#$published_port))
+    local redirect_port=":$published_port"
+    [[ "$published_port" == 443 ]] && redirect_port=""
+    cat > "$RUN_DIR/ui-tls.conf" <<TLS
+ssl_certificate $RUN_DIR/ui-tls.crt;
+ssl_certificate_key $RUN_DIR/ui-tls.key;
+ssl_protocols TLSv1.2 TLSv1.3;
+error_page 497 =308 https://$LEMONVPN_UI_TLS_SERVER_NAME$redirect_port\$request_uri;
+TLS
+    tls=" ssl"
+  fi
+  if [[ "$bind" == 0.0.0.0 || "${LEMONVPN_UI_PUBLISHED_BIND:-127.0.0.1}" != 127.0.0.1 ]]; then
+    [[ -n "$tls" ]] || fatal "Configure Web UI HTTPS before binding it to the LAN"
+  fi
+  sed -e "s/__LEMONVPN_ENGINE_PORT__/$ENGINE_PORT/g" \
+      -e "s/__LEMONVPN_UI_PORT__/$listen/g" -e "s/__LEMONVPN_UI_TLS__/$tls/g" \
+      /etc/nginx/nginx.conf > "$RUN_DIR/nginx.conf"
   chmod 644 "$RUN_DIR/nginx.conf"
   setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --init-groups \
-    nginx -c "$RUN_DIR/nginx.conf" -g 'daemon off;' &
+    nginx -c "$RUN_DIR/nginx.conf" -g 'daemon off;' 9>&- &
   NGINX_PID=$!
 }
 
-watch_engine() {
+watch_services() {
   # A live PID can still be hung. Returning from this child wakes wait -n,
   # which runs normal owned-process cleanup before the restart policy applies.
   # This background subshell must not inherit the supervisor's EXIT trap.
@@ -316,13 +391,21 @@ watch_engine() {
   local failures=0
   while kill -0 "$ENGINE_PID" 2>/dev/null; do
     sleep 10
-    if /usr/local/bin/lemonvpn-healthcheck; then
+    if [[ -f "$RUN_DIR/gateway-required" ]] &&
+      ! timeout 2 /usr/local/bin/lemonvpn-tun-forward check "$SERVICE_DIR/runtime"; then
+      log "Gateway forwarding rules need reconciliation."
+      timeout 6 /usr/local/bin/lemonvpn-tun-forward start "$SERVICE_DIR/runtime" ||
+        log "Gateway forwarding reconciliation failed."
+    fi
+    local check_output
+    if check_output="$(/usr/local/bin/lemonvpn-healthcheck 2>&1)"; then
       failures=0
     else
       failures=$((failures + 1))
-      log "Local engine health check failed $failures/3."
+      log "Local service health check failed $failures/3."
+      [[ -z "$check_output" ]] || printf '%s\n' "$check_output" >&2
       if (( failures >= 3 )); then
-        log "Engine stopped responding; requesting container recovery."
+        log "A required service is unavailable; requesting container recovery."
         return 1
       fi
     fi
@@ -339,59 +422,88 @@ trap 'shutdown $?' EXIT
 
 [[ "$ENGINE_PORT" =~ ^[0-9]{1,5}$ ]] || fatal "Invalid LEMONVPN_ENGINE_PORT"
 ENGINE_PORT=$((10#$ENGINE_PORT))
-(( ENGINE_PORT >= 1024 && ENGINE_PORT <= 65535 && ENGINE_PORT != 8080 )) \
-  || fatal "LEMONVPN_ENGINE_PORT must be 1024..65535 and cannot be 8080"
-export LEMONVPN_ENGINE_PORT="$ENGINE_PORT"
+[[ "$UI_PORT" =~ ^[0-9]{1,5}$ ]] || fatal "Invalid LEMONVPN_UI_PORT"
+UI_PORT=$((10#$UI_PORT))
+(( UI_PORT >= 1024 && UI_PORT <= 65535 )) || fatal "LEMONVPN_UI_PORT must be 1024..65535"
+(( ENGINE_PORT >= 1024 && ENGINE_PORT <= 65535 && ENGINE_PORT != UI_PORT )) \
+  || fatal "LEMONVPN_ENGINE_PORT must be 1024..65535 and cannot match the UI port"
+export LEMONVPN_ENGINE_PORT="$ENGINE_PORT" LEMONVPN_UI_PORT="$UI_PORT"
 mkdir -p "$RUN_DIR"
 chmod 755 "$RUN_DIR"
+rm -f "$RUN_DIR/gateway-required"
+if [[ "${LEMONVPN_TUN:-0}" == 1 && "${LEMONVPN_TUN_STRICT:-1}" == 1 ]]; then
+  TUN_REQUIRED=1
+  TUN_STOP_TOKEN="$(random_secret)"
+fi
 
 prepare_credentials
 prepare_lan
 
 if [[ "${LEMONVPN_TUN:-0}" == 1 || -c /dev/net/tun ]]; then
   if [[ -c /dev/net/tun ]] && capsh --has-p=cap_net_admin >/dev/null 2>&1; then
-    if ! prepare_tun_namespace; then
-      if [[ "${LEMONVPN_TUN:-0}" == 1 ]]; then
-        fatal "another LemonVPN TUN is active in this network namespace; stop it before starting TUN mode"
-      fi
-      log "Another LemonVPN TUN is active; skipping broker setup (proxy mode only)."
-    else
-      log "TUN capabilities found; installing standalone broker."
+    if prepare_tun_namespace; then
+      log "TUN capabilities found. Installing standalone broker."
       install_tun_service
-      "$SERVICE_DIR/lemonvpn-service" --run --owner-uid "$RUN_UID" &
-      BROKER_PID=$!
-      for _ in $(seq 1 100); do
-        [[ -S "$TUN_SOCKET" ]] && break
-        kill -0 "$BROKER_PID" 2>/dev/null || fatal "TUN broker exited during startup"
-        sleep 0.1
-      done
-      [[ -S "$TUN_SOCKET" ]] || fatal "TUN broker socket did not appear"
+      # Serialize this deployment's use of its persistent runtime. Separate
+      # deployments still arbitrate capture routes in the privileged broker.
+      exec 9>"$SERVICE_DIR/runtime/container.lock"
+      if flock -n 9; then
+        "$SERVICE_DIR/lemonvpn-service" --run --owner-uid "$RUN_UID" 9>&- &
+        BROKER_PID=$!
+        for _ in $(seq 1 100); do
+          [[ -S "$TUN_SOCKET" ]] && break
+          kill -0 "$BROKER_PID" 2>/dev/null || break
+          sleep 0.1
+        done
+        if [[ ! -S "$TUN_SOCKET" ]]; then
+          stop_child "$BROKER_PID" 2
+          BROKER_PID=""
+          tun_unavailable "TUN broker did not become ready"
+        fi
+      else
+        tun_unavailable "TUN runtime is already owned by a running container"
+      fi
+    else
+      tun_unavailable "Another LemonVPN TUN is active in this network namespace"
     fi
-  elif [[ "${LEMONVPN_TUN:-0}" == 1 ]]; then
-    fatal "TUN needs /dev/net/tun and CAP_NET_ADMIN; use docker-compose.tun.yml"
   else
-    log "TUN unavailable (/dev/net/tun or CAP_NET_ADMIN missing); proxy mode only."
+    tun_unavailable "TUN needs /dev/net/tun and CAP_NET_ADMIN"
   fi
 fi
 
 start_engine
 
-if [[ "${LEMONVPN_TUN:-0}" == 1 ]]; then
-  cleanup_lan_rules
-  if [[ "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]]; then
-    add_lan_exclusions
+if [[ "${LEMONVPN_TUN:-0}" == 1 && -n "$BROKER_PID" ]]; then
+  if [[ "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]] && ! add_lan_exclusions; then
+    cleanup_lan_rules
+    tun_unavailable "Could not preserve LAN routes"
+  elif ! enable_tun; then
+    cleanup_lan_rules
+    tun_unavailable "TUN was requested but could not be enabled"
+  elif [[ "${LEMONVPN_TUN_GATEWAY:-0}" == 1 ]]; then
+    GATEWAY_OWNED=1
+    if /usr/local/bin/lemonvpn-tun-forward start "$SERVICE_DIR/runtime"; then
+      if (( TUN_REQUIRED )); then
+        touch "$RUN_DIR/gateway-required"
+      fi
+    else
+      /usr/local/bin/lemonvpn-tun-forward stop "$SERVICE_DIR/runtime" || log "Gateway rule cleanup remains pending"
+      GATEWAY_OWNED=0
+      if [[ "${LEMONVPN_TUN_STRICT:-1}" != 1 ]]; then
+        curl -fsS --noproxy '*' --max-time 15 -H 'Content-Type: application/json' \
+          -d '{"enabled":false}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set" >/dev/null || fatal "Could not stop TUN after gateway setup failed"
+        cleanup_lan_rules
+      fi
+      tun_unavailable "Could not prepare TUN gateway forwarding"
+    fi
   fi
-  if [[ "${LEMONVPN_TUN_GATEWAY:-0}" == 1 ]]; then
-    /usr/local/bin/lemonvpn-tun-forward start || fatal "cannot prepare TUN gateway forwarding"
-  fi
-  enable_tun
 fi
 
 start_nginx
-watch_engine &
+watch_services 9>&- &
 WATCHDOG_PID=$!
 
-log "Ready: Web UI on 0.0.0.0:8080; saved LAN settings remain authoritative."
+log "Ready: Web UI on ${LEMONVPN_UI_BIND:-0.0.0.0}:$UI_PORT; saved LAN settings remain authoritative."
 log "Generated UI password (if any): $DATA_DIR/ui-password; LAN settings: $DATA_DIR/lan-settings.json"
 
 if wait -n "$NGINX_PID" "$ENGINE_PID" "$NGINX_LOG_PID" "$WATCHDOG_PID" ${BROKER_PID:+"$BROKER_PID"}; then

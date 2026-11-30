@@ -49,19 +49,27 @@ mod imp {
     /// user's own.
     const OUR_SERVER: &str = "OurServer";
     const OUR_OWNER: &str = "OurOwnerPid";
+    const RESTORING: &str = "RestoreInProgress";
+    const APPLIED_OVERRIDE: &str = "<local>";
 
     /// Points the system proxy at `server` (`host:port`), remembering whatever
     /// was configured before the first time this runs.
     pub fn enable(server: &str) -> Result<(), String> {
         let settings = RegKey::open(INTERNET_SETTINGS, false)?;
         let own = RegKey::open(OWN_KEY, true)?;
-        enable_in(&settings, &own, server)?;
+        let result = enable_in(&settings, &own, server);
         notify();
-        Ok(())
+        result
     }
 
     fn enable_in(settings: &RegKey, own: &RegKey, server: &str) -> Result<(), String> {
+        if own.get_dword(RESTORING)?.unwrap_or(0) != 0 {
+            if let Some(previous) = own.get_string(OUR_SERVER)? {
+                disable_in_owned(settings, own, &previous, None)?;
+            }
+        }
         if own.get_dword(SAVED)?.unwrap_or(0) == 0 {
+            own.delete(RESTORING)?;
             own.set_dword(SAVED_ENABLE, settings.get_dword(PROXY_ENABLE)?.unwrap_or(0))?;
             save_optional(&own, SAVED_SERVER, settings.get_string(PROXY_SERVER)?)?;
             save_optional(&own, SAVED_OVERRIDE, settings.get_string(PROXY_OVERRIDE)?)?;
@@ -70,11 +78,18 @@ mod imp {
 
         own.set_string(OUR_SERVER, server)?;
         own.set_dword(OUR_OWNER, std::process::id())?;
-        settings.set_string(PROXY_SERVER, server)?;
-        // Loopback hosts never go through the proxy; everything else does.
-        settings.set_string(PROXY_OVERRIDE, "<local>")?;
-        settings.set_dword(PROXY_ENABLE, 1)?;
-        Ok(())
+        let applied = (|| {
+            settings.set_string(PROXY_SERVER, server)?;
+            settings.set_string(PROXY_OVERRIDE, APPLIED_OVERRIDE)?;
+            settings.set_dword(PROXY_ENABLE, 1)
+        })();
+        match applied {
+            Ok(()) => Ok(()),
+            Err(error) => match disable_in_owned(settings, own, server, Some(std::process::id())) {
+                Ok(_) => Err(error),
+                Err(restore_error) => Err(format!("{error}，恢复代理失败：{restore_error}")),
+            },
+        }
     }
 
     /// Restores the settings saved by [`enable`]. Leaves them alone when the
@@ -97,10 +112,11 @@ mod imp {
             return Ok(());
         }
         let settings = RegKey::open(INTERNET_SETTINGS, false)?;
-        if disable_in_owned(&settings, &own, server, owner)? {
+        let restored = disable_in_owned(&settings, &own, server, owner);
+        if !matches!(restored, Ok(false)) {
             notify();
         }
-        Ok(())
+        restored.map(|_| ())
     }
 
     #[cfg(test)]
@@ -121,15 +137,29 @@ mod imp {
         {
             return Ok(false);
         }
-        let current = settings.get_string(PROXY_SERVER)?.unwrap_or_default();
-        let changed = !ours.is_empty() && current == ours;
-        if changed {
-            settings.set_dword(PROXY_ENABLE, own.get_dword(SAVED_ENABLE)?.unwrap_or(0))?;
-            restore(&settings, PROXY_SERVER, own.get_string(SAVED_SERVER)?)?;
-            restore(&settings, PROXY_OVERRIDE, own.get_string(SAVED_OVERRIDE)?)?;
+        let current = settings.get_string(PROXY_SERVER)?;
+        let saved_server = own.get_string(SAVED_SERVER)?;
+        let in_progress = own.get_dword(RESTORING)?.unwrap_or(0) != 0;
+        let owns_server = !ours.is_empty() && current.as_deref() == Some(ours.as_str());
+        let mut changed = false;
+        if owns_server || (in_progress && current == saved_server) {
+            own.set_dword(RESTORING, 1)?;
+            if settings.get_string(PROXY_OVERRIDE)?.as_deref() == Some(APPLIED_OVERRIDE) {
+                restore(settings, PROXY_OVERRIDE, own.get_string(SAVED_OVERRIDE)?)?;
+                changed = true;
+            }
+            if settings.get_dword(PROXY_ENABLE)? == Some(1) {
+                settings.set_dword(PROXY_ENABLE, own.get_dword(SAVED_ENABLE)?.unwrap_or(0))?;
+                changed = true;
+            }
+            if owns_server {
+                restore(settings, PROXY_SERVER, saved_server)?;
+                changed = true;
+            }
         }
 
         own.delete(SAVED)?;
+        own.delete(RESTORING)?;
         own.delete(SAVED_ENABLE)?;
         own.delete(SAVED_SERVER)?;
         own.delete(SAVED_OVERRIDE)?;
@@ -246,6 +276,19 @@ mod imp {
             );
             assert_eq!(own.get_dword(SAVED).unwrap(), None);
             assert!(!disable_in(&settings, &own, "127.0.0.1:18080").unwrap());
+            // Independently edited bypass domains survive a normal restore.
+            enable_in(&settings, &own, "127.0.0.1:18080").unwrap();
+            settings.set_string(PROXY_OVERRIDE, "*.user").unwrap();
+            assert!(disable_in(&settings, &own, "127.0.0.1:18080").unwrap());
+            assert_eq!(settings.get_string(PROXY_OVERRIDE).unwrap().as_deref(), Some("*.user"));
+            // Finish a restore even if the old server has already been written.
+            enable_in(&settings, &own, "127.0.0.1:18080").unwrap();
+            own.set_dword(RESTORING, 1).unwrap();
+            settings.set_string(PROXY_SERVER, "previous.example:8080").unwrap();
+            assert!(disable_in(&settings, &own, "127.0.0.1:18080").unwrap());
+            assert_eq!(settings.get_dword(PROXY_ENABLE).unwrap(), Some(0));
+            assert_eq!(settings.get_string(PROXY_OVERRIDE).unwrap().as_deref(), Some("*.user"));
+            assert_eq!(own.get_dword(RESTORING).unwrap(), None);
             // A later manual choice wins even when our original host exits.
             enable_in(&settings, &own, "127.0.0.1:18080").unwrap();
             settings
@@ -502,6 +545,10 @@ mod imp {
     struct ProxyState {
         server: String,
         owner_pid: u32,
+        #[serde(default)]
+        owner_started_at: Option<String>,
+        #[serde(default)]
+        previous_servers: Vec<String>,
         services: Vec<(String, ServiceSnapshot)>,
     }
 
@@ -685,15 +732,26 @@ mod imp {
         set_bypass(service, &["127.0.0.1", "localhost"])
     }
 
+    fn is_owned_config(config: &ProxyConfig, owned: &[(&str, u16)]) -> bool {
+        config.enabled
+            && owned.iter().any(|(host, port)| {
+                config.host.as_deref() == Some(*host) && config.port == Some(*port)
+            })
+    }
+
     /// Restores one service's recorded settings verbatim.
-    fn restore_service(service: &str, saved: &ServiceSnapshot, host: &str, port: u16) -> Result<bool, String> {
+    fn restore_service(
+        service: &str,
+        saved: &ServiceSnapshot,
+        owned: &[(&str, u16)],
+    ) -> Result<bool, String> {
         let mut restored = false;
         let mut original_or_owned = true;
         for (protocol, config) in
             [("web", &saved.web), ("secure", &saved.secure), ("socks", &saved.socks)]
         {
             let current = read_config(protocol, service)?;
-            if !current.enabled || current.host.as_deref() != Some(host) || current.port != Some(port) {
+            if !is_owned_config(&current, owned) {
                 original_or_owned &= current == *config;
                 continue;
             }
@@ -735,30 +793,60 @@ mod imp {
         false
     }
 
+    fn process_start_time(pid: u32) -> Option<String> {
+        let output = Command::new("/bin/ps")
+            .env("LC_ALL", "C")
+            .env("TZ", "UTC")
+            .args(["-o", "lstart=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Points the system proxy at `server`, remembering the pre-takeover
     /// settings of every network service the first time this runs.
     pub fn enable(server: &str) -> Result<(), String> {
         let services = network_services()?;
+        let (host, port) = split_server(server)?;
+        let owner_pid = std::process::id();
+        let owner_started_at = process_start_time(owner_pid);
         let state = match load_state() {
             // A snapshot only exists for the original user settings; keep it
             // across restarts and ports, like the Windows SAVED values.
             Some(mut state) => {
+                if state.server != server && !state.previous_servers.contains(&state.server) {
+                    state.previous_servers.push(state.server.clone());
+                }
+                let missing: Vec<String> = services
+                    .iter()
+                    .filter(|name| !state.services.iter().any(|(existing, _)| existing == *name))
+                    .cloned()
+                    .collect();
+                if !missing.is_empty() {
+                    state.services.extend(snapshot_services(&missing)?);
+                }
                 state.server = server.to_owned();
-                state.owner_pid = std::process::id();
+                state.owner_pid = owner_pid;
+                state.owner_started_at = owner_started_at;
                 state
             }
             None => ProxyState {
                 server: server.to_owned(),
-                owner_pid: std::process::id(),
+                owner_pid,
+                owner_started_at,
+                previous_servers: Vec::new(),
                 services: snapshot_services(&services)?,
             },
         };
 
-        let (host, port) = split_server(server)?;
         write_state(&state)?;
         let mut applied = 0usize;
         let mut first_error = None;
-        for (name, _) in &state.services {
+        for name in &services {
             match apply_service(name, host, port) {
                 Ok(()) => applied += 1,
                 Err(err) => {
@@ -767,10 +855,13 @@ mod imp {
             }
         }
         if applied == 0 || first_error.is_some() {
+            let reason = first_error.unwrap_or_else(|| "没有可用的网络服务".to_string());
             // A protocol can be changed even if a later operation failed.
             // Retain the snapshot if rollback fails so recovery can retry.
-            disable_impl(server, Some(std::process::id()))?;
-            return Err(first_error.unwrap_or_else(|| "没有可用的网络服务".to_string()));
+            return match disable_impl(server, Some(owner_pid)) {
+                Ok(_) => Err(reason),
+                Err(restore_error) => Err(format!("{reason}，恢复代理失败：{restore_error}")),
+            };
         }
         Ok(())
     }
@@ -798,12 +889,20 @@ mod imp {
             return Ok(false);
         }
         let (host, port) = split_server(server)?;
+        let mut owned = vec![(host, port)];
+        for previous in &state.previous_servers {
+            if let Ok(pair) = split_server(previous) {
+                if !owned.contains(&pair) {
+                    owned.push(pair);
+                }
+            }
+        }
         let mut changed = false;
         let mut first_error = None;
         for (name, saved) in &state.services {
             // Restore only protocols still owned by us. Retry a failed bypass
             // restoration even if every protocol was restored on the last try.
-            match restore_service(name, saved, host, port) {
+            match restore_service(name, saved, &owned) {
                 Ok(restored) => changed |= restored,
                 Err(err) => {
                     first_error.get_or_insert(err);
@@ -829,6 +928,18 @@ mod imp {
         std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
 
+    fn owner_alive(state: &ProxyState) -> bool {
+        if !is_running(state.owner_pid) {
+            return false;
+        }
+        if let Some(expected) = state.owner_started_at.as_deref() {
+            if let Some(actual) = process_start_time(state.owner_pid) {
+                return actual == expected;
+            }
+        }
+        true
+    }
+
     /// Recover a previous crash only when its recorded loopback server has no
     /// listener. A live instance, unrelated proxy, or unreadable state is left
     /// alone.
@@ -836,7 +947,7 @@ mod imp {
         let Some(state) = load_state() else {
             return Ok(());
         };
-        if is_running(state.owner_pid) {
+        if owner_alive(&state) {
             return Ok(());
         }
         let Ok(address) = state.server.parse::<SocketAddr>() else {

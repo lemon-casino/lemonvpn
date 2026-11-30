@@ -1,6 +1,6 @@
 # LemonVPN Docker 版
 
-更新：2026-11-12。本轮为源码修复与静态检查，尚未构建新镜像或进行运行验收。2026-11-11 的 amd64 代理/TUN 冒烟结果属于旧代码；arm64 仍由 CI 构建。
+更新于 2026-11-30。已在 Linux amd64 上验证代理、TUN、TCP/UDP DNS 和停止后的清理。双架构发布工作流均配置了冒烟测试。
 
 本镜像把共享 Rust 引擎、doona Web UI、nginx 与固定版本 mihomo 内核打进同一个容器：浏览器打开管理界面，局域网设备通过 HTTP / SOCKS5 端口使用代理，配置与订阅落盘到 `/data`。实现方案与取舍见 [Docker 版开发计划](docker-plan.zh.md)。
 
@@ -10,15 +10,15 @@
 cd docker
 cp .env.example .env
 
-# 至少设置管理面和代理面的密码；留空会在首次启动时生成随机密码。
-# 随机密码只在首次启动的日志里打印一次，也会写入 ./data。
+# 留空会在首次启动时生成随机密码，并写入 ./data。
 $EDITOR .env
 
 docker compose up -d
-docker logs lemonvpn | grep -E "Web UI|Proxy"
+docker compose ps
 ```
 
-- 管理界面：`http://<宿主>:8080/`，HTTP Basic Auth。
+- 管理界面默认监听宿主机回环地址 `http://127.0.0.1:8080/`。局域网访问需启用 HTTPS 并设置 `LEMONVPN_UI_HOST_BIND=0.0.0.0`。桥接模式可通过 `LEMONVPN_UI_HOST_PORT` 调整宿主机端口。
+- 容器默认限制为 1536 MiB 和 2048 个 PID，可通过 `LEMONVPN_MEMORY_LIMIT` 和 `LEMONVPN_PIDS_LIMIT` 调整。
 - 代理入口：`http://<宿主>:18081`，同时支持 HTTP CONNECT、HTTP 转发、SOCKS5 CONNECT 和用户名密码认证。
 - `docker compose` 的 `./data` 相对于 compose 文件所在目录，即 `docker/data`。
 
@@ -29,11 +29,7 @@ docker logs lemonvpn | grep -E "Web UI|Proxy"
 | Web UI | `LEMONVPN_UI_USERNAME`，默认 `admin` | `LEMONVPN_UI_PASSWORD` / `_FILE`；留空则复用 `data/ui-password`，不存在时随机生成 |
 | 局域网代理 | `LEMONVPN_LAN_USERNAME`，默认 `lemonvpn` | `LEMONVPN_LAN_PASSWORD` / `_FILE`；留空且未允许匿名时随机生成，写入 `data/lan-settings.json` |
 
-随机生成的凭据会在首次启动时打印到容器日志：
-
-```sh
-docker logs lemonvpn 2>&1 | grep -E "Generated|Web UI|Proxy"
-```
+从上表列出的数据文件读取生成的凭据。容器日志只记录文件位置。
 
 ## 2. 组件与架构
 
@@ -63,7 +59,7 @@ docker logs lemonvpn 2>&1 | grep -E "Generated|Web UI|Proxy"
 - 引擎主监听默认为 `127.0.0.1:18080`（可由 `LEMONVPN_ENGINE_PORT` 修改），不发布到宿主。管理面统一经 nginx 同源暴露，doona 才能探测到 `api_major: 1` 并用真实运行时数据，而不是回落到内置演示数据。
 - nginx 等引擎 `/health` 通过后才启动，避免首屏竞态。
 - `/api` 反代关闭缓冲并放宽超时，日志与事件流（SSE）不会卡住。
-- 健康检查核对 entrypoint 启动的引擎 PID/实例标识；宿主的其他程序即使也在引擎端口返回 200，也不会被当成本容器引擎。supervisor 每 10 秒检查一次，连续三次失败后执行正常清理并退出，交给 compose 的重启策略恢复；不查询外网或节点。
+- 健康检查核对引擎身份、Web UI、启用的 LAN 代理和协议内核。严格 TUN 模式也要求特权内核与网卡就绪。supervisor 每 10 秒检查一次，连续三次失败后清理并退出，由 Compose 的重启策略恢复。探针使用本机服务。
 - 引擎与 nginx 访问日志直接进入 Docker 日志驱动，不再另存无限增长的 `/tmp` 日志；默认 compose 保留 `10m × 3` 的轮转限制。
 - nginx 先停止接收请求，再关闭本容器的 TUN、引擎及 broker；子进程退出等待有上限，compose 为清理保留 35 秒。
 - 镜像内必须带 mihomo 内核与 Geo 数据；缺少内核会退回原生实现，REALITY、Vision、VMess-WS 等协议不可用。
@@ -80,7 +76,7 @@ curl --socks5-hostname user:pass@HOST:18081 https://example.com
 
 代理沿用管理界面里的规则、策略组与链式代理。错误的用户名或密码会被拒绝。
 
-局域网共享支持 HTTP、SOCKS5 TCP 和 UDP ASSOCIATE。UDP 必须先通过同一客户端的认证 TCP 会话建立关联；仅接收关联的客户端数据，关闭 TCP 会话即释放 UDP。入站目前为 IPv4。bridge 模式需同时发布代理端口的 TCP/UDP，并在“局域网共享”中填写宿主 LAN 地址（也可首次部署设置 `LEMONVPN_LAN_ADVERTISED_ADDRESS`），避免向客户端返回容器内部地址。
+局域网共享支持 HTTP、SOCKS5 TCP 和 UDP ASSOCIATE。UDP 使用认证 TCP 会话建立关联，关闭 TCP 会话会释放 UDP。bridge 模式需同时发布代理端口的 TCP/UDP，默认向客户端返回通配地址，让客户端使用 TCP 对端地址发送 UDP。客户端需要显式地址时，可在“局域网共享”中填写宿主 LAN IPv4，或首次启动时设置 `LEMONVPN_LAN_ADVERTISED_ADDRESS`。
 
 DNS 页面可配置局域网 DNS 的监听地址、端口与允许网段，支持 TCP/UDP 热更新。host 模式可以使用 `53`；bridge 模式需额外发布对应的 TCP/UDP 端口。启用 TUN 后，监听入口使用内核 Fake-IP 映射；关闭 TUN 时仅提供真实地址解析。DNS 监听不是开放递归服务，访问受允许网段限制。DNS 的 IPv6、嗅探与映射持久化也可在该页设置。
 
@@ -97,7 +93,7 @@ DNS 页面可配置局域网 DNS 的监听地址、端口与允许网段，支�
   ```
 
 - **bridge 模式下源 IP 会被 NAT**：经 `-p 18081:18081` 进来的连接，源地址是 Docker 网关（私网），引擎的「仅私网/回环来源」检查不会拦截公网转发。认证与宿主防火墙是唯一防线。
-- 容器内不做 TLS。需要 HTTPS 时，用 Caddy / Traefik / Nginx 反代到 `127.0.0.1:8080` 并终止 TLS。
+- 启用容器内 HTTPS 时，将服务器证书、私钥和 CA 证书以只读方式挂载，再设置下表的四个 TLS 变量。证书的 SAN 须包含客户端使用的主机名或地址。明文请求会重定向到相同端口的 HTTPS。使用私有 CA 的客户端需先信任其公开证书。
 - `/data` 内含凭据，建议权限 `0700`；容器内文件由 uid 1000 写入。
 - 控制 API 只接受回环 `Host`；nginx 会把上游 `Host` 改写为引擎地址。直接浏览器跨站写入还受 JSON 请求类型和 CORS 限制。额外反代请指向 8080，保留原始外部 `Host`，不要直接暴露 18080。
 
@@ -110,17 +106,23 @@ DNS 页面可配置局域网 DNS 的监听地址、端口与允许网段，支�
 | `LEMONVPN_LAN_ENABLED` | `1` | 首次启动预置局域网共享开关 |
 | `LEMONVPN_LAN_BIND` | `0.0.0.0` | 共享监听地址 |
 | `LEMONVPN_LAN_PORT` | `18081` | 共享端口，不能等于引擎端口 |
-| `LEMONVPN_LAN_ADVERTISED_ADDRESS` | 空 | UDP 关联返回给客户端的宿主 LAN IPv4 地址；bridge 模式应填写 |
+| `LEMONVPN_LAN_ADVERTISED_ADDRESS` | 空 | 显式设置 UDP 关联返回的宿主 LAN IPv4 地址 |
+| `LEMONVPN_LAN_UDP_USE_TCP_HOST` | bridge Compose 为 `1` | 通告地址为空时，引导客户端向 TCP 对端发送 UDP |
 | `LEMONVPN_LAN_USERNAME` | `lemonvpn` | 代理用户名 |
 | `LEMONVPN_LAN_PASSWORD` / `_FILE` | 空 | 代理密码；留空且未允许匿名时随机生成 |
 | `LEMONVPN_LAN_ALLOW_ANONYMOUS` | `0` | 设为 `1` 才允许无认证代理 |
 | `LEMONVPN_LAN_RESEED` | `0` | 设为 `1` 时用环境变量覆盖已有 `lan-settings.json` |
 | `LEMONVPN_TUN` | `0` | 设为 `1` 启用 TUN（需 compose.tun/sidecar 的权限） |
-| `LEMONVPN_TUN_STRICT` | `1` | TUN 启用失败时容器退出，而不是降级为代理模式 |
+| `LEMONVPN_TUN_STRICT` | `1` | 要求 TUN 保持启用。通过 Compose 修改运行模式并重建容器 |
 | `LEMONVPN_TUN_EXCLUDE_LAN` | `1` | host 网络下把局域网网段保留在物理路由 |
 | `LEMONVPN_TUN_GATEWAY` | `0` | 为经 TUN 转发的设备添加专用防火墙放行；需宿主已启用 IPv4 转发 |
 | `LEMONVPN_DATA_DIR` | `/data` | 数据目录 |
-| `LEMONVPN_ENGINE_PORT` | `18080` | 引擎回环端口，1024～65535，不能为 8080；nginx 与健康检查自动跟随 |
+| `LEMONVPN_ENGINE_PORT` | `18080` | 引擎回环端口，1024～65535，须与 UI 端口不同 |
+| `LEMONVPN_UI_PORT` | `8080` | 容器内 Web UI 端口，须与自定义 nginx 配置的监听端口一致 |
+| `LEMONVPN_UI_TLS_SERVER_NAME` | 空 | HTTPS 入口的主机名或 IPv4 地址，须在证书 SAN 中 |
+| `LEMONVPN_UI_TLS_CERT_FILE` | 空 | 服务器证书链在容器内的路径 |
+| `LEMONVPN_UI_TLS_KEY_FILE` | 空 | 服务器私钥在容器内的路径 |
+| `LEMONVPN_UI_TLS_CA_FILE` | 空 | 本地健康检查验证服务器证书使用的 CA 文件 |
 | `TZ` | `UTC` | 日志时区 |
 
 局域网环境变量默认仅用于首次预置，已有 `lan-settings.json` 时以保存值为准。首次设置 `LEMONVPN_LAN_ENABLED=0` 不会开启共享；要覆盖已有设置并关闭共享，同时设置 `LEMONVPN_LAN_RESEED=1`。端口和凭据会按引擎要求在预置前校验。
@@ -192,7 +194,7 @@ TUN 由 `lemonvpn-service` 独立服务代跑内核：entrypoint 把它安装到
 ## 8. 从源码构建
 
 ```sh
-./docker/build.sh -t lemonvpn:local
+bash docker/build.sh -t lemonvpn:local
 ```
 
 构建参数来自 `pins.env` 的 `DOONA_DESKTOP_REVISION` 和 `app/src-tauri/tauri.conf.json` 的版本号。Dockerfile 是多阶段构建：使用指定的 Node 与 Rust 基础镜像标签，按 Release 流程应用四个 doona 前沿补丁，运行 `app/scripts/prepare.mjs` 产出前端、引擎、内核和 Geo 资源，再复制到 `debian:bookworm-slim` 运行时。
@@ -204,13 +206,13 @@ TUN 由 `lemonvpn-service` 独立服务代跑内核：entrypoint 把它安装到
 
 ```sh
 # 代理模式：健康、认证、HTTP/SOCKS5、错误凭据、重启持久化、干净停止
-./docker/smoke.sh lemonvpn:local
+sudo bash docker/smoke.sh lemonvpn:local
 
-# TUN 模式：会修改宿主路由，自带 180 秒 watchdog
-sudo ./docker/tun-smoke.sh lemonvpn:local
+# TUN 模式在隔离容器网络中验证转发、故障恢复与清理
+sudo bash docker/tun-smoke.sh lemonvpn:local
 ```
 
-TUN 冒烟要求宿主存在 `/dev/net/tun`，并且 `capsh --has-p=cap_net_admin` 通过。
+冒烟测试需要 Linux、Docker、Python 3、nsenter 和 sudo。TUN 测试要求宿主存在 `/dev/net/tun`，在独立容器网络命名空间验证真实流量、内核恢复和退出清理。
 
 2026-11-11 在 Debian amd64 构建机上的结果：代理模式 7/7 通过，TUN 模式 6/6 通过（TUN 启用、设备与 9000/8890 策略规则、宿主出网、UI/代理仍可达、停止后路由与规则清理）。
 
@@ -234,7 +236,7 @@ docker compose up -d
 
 1. 先验证版本 tag 和固定依赖，解析实际提交 SHA；手动输入只作为环境变量/Action 参数传递；
 2. amd64 / arm64 在原生 runner 上构建同一个提交，镜像 revision 标签也使用该 SHA；
-3. 默认不运行测试；仅在手动触发时明确勾选 `run_smoke` 才运行 amd64 代理冒烟；
+3. amd64 和 arm64 均通过代理和隔离 TUN 冒烟后才上传镜像。
 4. 两种架构都成功后按不可变 digest 合并 `<version>`，保留 `<version>-amd64`、`<version>-arm64`；合并前检查 tag 是否被移动，若已变更则停止发布；
 5. `latest` 单独串行更新，只有仓库当前最高稳定版本 tag 才能更新；预发布和旧版本重建只发布自己的版本标签，不回退 `latest`。两种架构未全部完成时不会生成版本总标签。
 
@@ -249,7 +251,7 @@ docker pull ghcr.io/lemon-casino/lemonvpn:latest
 - 局域网代理当前仅支持 IPv4 入站；DNS 监听可绑定 IPv4/IPv6 私有地址并配置允许网段，上游 IPv6 由 DNS 页的 IPv6 开关控制。
 - 一个容器一个引擎实例。
 - 没有系统代理接管；系统代理开关只存在于桌面端。
-- 容器内不管理 TLS 证书。
+- HTTPS 证书的签发和续期由部署方管理。
 - host 网络 TUN 是宿主级改动，风险高于容器内模式。
 - 首次打开 UI 时若引擎尚未就绪，doona 可能回落到演示数据；本镜像会等健康后再启动 nginx，正常不会发生。若出现，清理浏览器 localStorage 后刷新。
 

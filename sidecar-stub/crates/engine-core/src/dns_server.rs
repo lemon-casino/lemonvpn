@@ -53,11 +53,41 @@ fn contains(network: (IpAddr, u8), ip: IpAddr) -> bool {
         _ => false,
     }
 }
-fn local(ip: IpAddr) -> bool {
+fn normalize(ip: IpAddr) -> IpAddr {
     match ip {
+        IpAddr::V6(v) => v.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v)),
+        v4 => v4,
+    }
+}
+fn local(ip: IpAddr) -> bool {
+    match normalize(ip) {
         IpAddr::V4(v) => v.is_private() || v.is_loopback(),
         IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local() || v.is_loopback(),
     }
+}
+pub(crate) fn owns_server(server: SocketAddr) -> bool {
+    let Ok(settings) = read(&mut STATE.lock().unwrap_or_else(|p| p.into_inner())) else {
+        return true;
+    };
+    if !settings.enabled || settings.port != server.port() {
+        return false;
+    }
+    if settings.bind_address == server.ip() {
+        return true;
+    }
+    if !settings.bind_address.is_unspecified() {
+        return false;
+    }
+    if server.ip().is_loopback() {
+        return true;
+    }
+    // UDP connect only chooses a route; no packet is sent.
+    std::net::UdpSocket::bind(if server.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })
+        .and_then(|socket| {
+            socket.connect(server)?;
+            socket.local_addr()
+        })
+        .is_ok_and(|address| address.ip() == server.ip())
 }
 impl Settings {
     fn validate(&self) -> io::Result<()> {
@@ -97,6 +127,7 @@ impl Settings {
         Ok(())
     }
     fn accepts(&self, ip: IpAddr) -> bool {
+        let ip = normalize(ip);
         ip.is_loopback()
             || (local(ip)
                 && self
@@ -293,6 +324,11 @@ fn answer(query: &[u8], metrics: &Metrics) -> Option<Vec<u8>> {
     if query.len() < 12 || query[2] & 0xf8 != 0 || query[4..6] != [0, 1] {
         return None;
     }
+    if crate::dns::read_name(query, 12)
+        .is_ok_and(|(name, _)| name.eq_ignore_ascii_case("lemonvpn-lan-health.invalid."))
+    {
+        return crate::dns::empty_reply(query, 3).ok();
+    }
     metrics.queries.fetch_add(1, Ordering::Relaxed);
     let result = (|| {
         if !crate::compat::tun_active() {
@@ -357,6 +393,58 @@ fn status(state: &mut State) -> io::Result<String> {
 }
 pub(crate) fn status_json() -> io::Result<String> {
     status(&mut STATE.lock().unwrap())
+}
+
+pub(crate) fn healthy() -> bool {
+    let endpoint = {
+        let Ok(mut state) = STATE.try_lock() else { return false };
+        let Ok(settings) = read(&mut state) else { return false };
+        if !settings.enabled { return true; }
+        if state.listener.is_none() || state.error.is_some() { return false; }
+        let ip = match settings.bind_address {
+            IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        SocketAddr::new(ip, settings.port)
+    };
+    probe_listener(endpoint).is_ok()
+}
+
+fn probe_listener(endpoint: SocketAddr) -> io::Result<()> {
+    let timeout = Duration::from_millis(250);
+    let query = crate::dns::encode_query(0x4c4e, "lemonvpn-lan-health.invalid", 1)?;
+    let invalid = || io::Error::other("LAN DNS health response invalid");
+    let validate = |packet: &[u8]| {
+        if packet.len() == query.len() && packet[..2] == query[..2]
+            && packet[2] & 0x80 != 0 && packet[3] & 15 == 3 && packet[12..] == query[12..]
+        {
+            Ok(())
+        } else {
+            Err(invalid())
+        }
+    };
+    let mut response = [0; 256];
+    let udp = std::net::UdpSocket::bind(if endpoint.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" })?;
+    udp.set_read_timeout(Some(timeout))?;
+    udp.set_write_timeout(Some(timeout))?;
+    udp.connect(endpoint)?;
+    udp.send(&query)?;
+    let size = udp.recv(&mut response)?;
+    validate(&response[..size])?;
+
+    let mut tcp = TcpStream::connect_timeout(&endpoint, timeout)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let mut request = (query.len() as u16).to_be_bytes().to_vec();
+    request.extend_from_slice(&query);
+    tcp.write_all(&request)?;
+    let mut length = [0; 2];
+    tcp.read_exact(&mut length)?;
+    let length = u16::from_be_bytes(length) as usize;
+    let packet = response.get_mut(..length).ok_or_else(invalid)?;
+    tcp.read_exact(packet)?;
+    validate(packet)
 }
 pub(crate) fn start() {
     let mut state = STATE.lock().unwrap();

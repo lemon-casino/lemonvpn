@@ -27,7 +27,18 @@ fn embedded_engine_preserves_proxy_io_and_releases_clients_and_port() {
         port: 0,
         data_dir: Some(directory.clone()),
     };
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("config.dae");
+    let corrupt_source = b"# existing profile \xff\n";
+    std::fs::write(&source, corrupt_source).unwrap();
+    assert!(
+        matches!(Engine::start(options.clone()), Err(error) if error.kind() == std::io::ErrorKind::InvalidData)
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), corrupt_source);
+    std::fs::remove_file(&source).unwrap();
+
     let mut engine = Engine::start(options.clone()).unwrap();
+    assert!(source.is_file());
     let address = engine.local_addr();
     assert!(get(address, "/health").contains("200 OK"));
     // A read poll is not the handshake deadline: a slow but valid header must

@@ -19,8 +19,11 @@ function gh(path, paginate = false) {
 }
 
 function emit(key, value) {
-  ensure(process.env.GITHUB_OUTPUT, 'GITHUB_OUTPUT is required');
-  appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+  if (process.env.GITHUB_OUTPUT) {
+    appendFileSync(process.env.GITHUB_OUTPUT, `${key}=${value}\n`);
+  } else {
+    console.log(`${key}=${value}`);
+  }
 }
 
 try {
@@ -55,7 +58,9 @@ try {
     });
     latest = versions[0][0] === tag;
   }
-  emit('latest', latest);
+  if (mode === 'latest') {
+    emit('latest', latest);
+  }
   console.log(`${tag}: commit verified${mode === 'latest' ? (latest ? '; latest may be updated' : '; latest retained') : ''}`);
 } catch (error) {
   console.error(`[docker-release] ${error.message}`);

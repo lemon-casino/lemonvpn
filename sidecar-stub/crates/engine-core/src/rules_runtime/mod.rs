@@ -11,8 +11,12 @@ pub use set::{Pattern, SetRef};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
-    fs,
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, RwLock,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -27,7 +31,22 @@ pub struct Snapshot {
 static ACTIVE: OnceLock<RwLock<Arc<Snapshot>>> = OnceLock::new();
 pub static APPLY: Mutex<()> = Mutex::new(());
 static ERROR: Mutex<Option<String>> = Mutex::new(None);
-static UPDATES: OnceLock<Mutex<BTreeMap<String, Value>>> = OnceLock::new();
+struct UpdateJob {
+    status: Value,
+    cancellation: Option<Arc<AtomicBool>>,
+}
+
+static UPDATES: OnceLock<Mutex<BTreeMap<String, UpdateJob>>> = OnceLock::new();
+
+fn update_status() -> BTreeMap<String, Value> {
+    UPDATES
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(id, job)| (id.clone(), job.status.clone()))
+        .collect()
+}
 static PHASE: OnceLock<Mutex<Value>> = OnceLock::new();
 pub fn phase(name: &str, candidate: Option<&str>, message: Option<&str>) {
     *PHASE
@@ -36,7 +55,7 @@ pub fn phase(name: &str, candidate: Option<&str>, message: Option<&str>) {
         .unwrap() = json!({"state":name,"candidate_revision":candidate,"message":message});
 }
 pub fn apply_status() -> Value {
-    json!({"active_generation":crate::config::generation(),"revision":current().revision,"operation":PHASE.get_or_init(||Mutex::new(json!({"state":"idle"}))).lock().unwrap().clone(),"kernel":serde_json::from_str::<Value>(&crate::compat::hot_apply_json()).unwrap_or(Value::Null)})
+    json!({"active_generation":crate::config::generation(),"revision":current().revision,"operation":PHASE.get_or_init(||Mutex::new(json!({"state":"idle"}))).lock().unwrap().clone(),"kernel":serde_json::from_str::<Value>(&crate::compat::hot_apply_json()).unwrap_or(Value::Null),"diagnostics":crate::logs::journal_status()})
 }
 thread_local! {static CANDIDATE:RefCell<Option<Arc<Snapshot>>>=const{RefCell::new(None)};static PARSING:RefCell<Option<Arc<BTreeMap<String,SetRef>>>>=const{RefCell::new(None)};}
 fn directory() -> std::path::PathBuf {
@@ -104,84 +123,267 @@ pub fn install(snapshot: Arc<Snapshot>) {
         .write()
         .unwrap_or_else(|p| p.into_inner()) = snapshot;
 }
-fn read_active() -> Option<Value> {
-    let path = directory().join("active");
-    if fs::metadata(&path).ok()?.len() > 4096 {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text)
-        .ok()
-        .or_else(|| Some(json!({"revision":text.trim()})))
+const SOURCE_JOURNAL: &str = "source-transaction.json";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SourceJournal {
+    next_revision: String,
+    #[serde(default)]
+    commit: Option<String>,
+    sources: Vec<SourceBackup>,
 }
-pub fn persist(snapshot: &Snapshot) -> Result<(), String> {
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SourceBackup {
+    path: String,
+    content: String,
+    #[serde(default)]
+    replacement_sha256: Option<String>,
+}
+
+fn read_active() -> Option<Value> {
+    read_active_in(&directory()).ok().flatten()
+}
+
+fn read_active_in(directory: &Path) -> io::Result<Option<Value>> {
+    let path = directory.join("active");
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.len() > 4096 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "规则集活动版本记录过大",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let text = fs::read_to_string(path)?;
+    Ok(Some(
+        serde_json::from_str(&text).unwrap_or_else(|_| json!({"revision":text.trim()})),
+    ))
+}
+
+pub fn persist(snapshot: &Snapshot, source_commit: Option<&str>) -> Result<(), String> {
+    let directory = directory();
+    if source_commit.is_none()
+        && directory
+            .join(SOURCE_JOURNAL)
+            .try_exists()
+            .map_err(|e| e.to_string())?
+    {
+        return Err("配置源事务需要恢复，请重新启动引擎".into());
+    }
     let bytes = serde_json::to_vec(&snapshot.document).map_err(|e| e.to_string())?;
     crate::storage::write_atomic(
-        &directory().join(format!("{}.json", snapshot.revision)),
+        &directory.join(format!("{}.json", snapshot.revision)),
         &bytes,
     )
     .map_err(|e| e.to_string())?;
-    let journal = fs::read(directory().join("source-transaction.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    let token = journal
-        .filter(|v| v["next_revision"].as_str() == Some(&snapshot.revision))
-        .map(|v| v["commit"].clone())
-        .unwrap_or(Value::Null);
     crate::storage::write_atomic(
-        &directory().join("active"),
-        json!({"revision":snapshot.revision,"commit":token})
+        &directory.join("active"),
+        json!({"revision":snapshot.revision,"commit":source_commit})
             .to_string()
             .as_bytes(),
     )
     .map_err(|e| e.to_string())
 }
+
 pub fn recover_sources() {
-    let path = directory().join("source-transaction.json");
-    let result = (|| {
-        if fs::metadata(&path).ok()?.len() > 32 * 1024 * 1024 {
-            return None;
+    match recover_source_journal(&crate::config::data_dir(), &directory()) {
+        Ok(Some(archive)) => crate::logs::warn(
+            "engine::config",
+            "已保留无法自动回滚的旧版配置源事务。",
+            Some(crate::logs::fields(&[(
+                "backup",
+                &archive.display().to_string(),
+            )])),
+        ),
+        Ok(None) => {}
+        Err(error) => {
+            *ERROR.lock().unwrap() = Some(format!("未完成的资源事务无法自动恢复：{error}"));
+            crate::logs::error(
+                "engine::config",
+                "未完成的配置源事务恢复失败。",
+                Some(crate::logs::fields(&[("error", &error.to_string())])),
+            );
         }
-        let value: Value = serde_json::from_slice(&fs::read(&path).ok()?).ok()?;
-        let committed = value["commit"].as_str().is_some()
-            && read_active().is_some_and(|active| {
-                active["commit"] == value["commit"] && active["revision"] == value["next_revision"]
-            });
-        if !committed {
-            for row in value["sources"].as_array()? {
-                let name = row["path"].as_str()?;
-                let content = row["content"].as_str()?;
-                if !crate::config::source_name_valid(name) {
-                    return None;
-                }
-                crate::storage::write_atomic(
-                    &crate::config::data_dir().join(name),
-                    content.as_bytes(),
-                )
-                .ok()?;
-            }
-        }
-        fs::remove_file(&path).ok()?;
-        Some(())
-    })();
-    if path.exists() && result.is_none() {
-        *ERROR.lock().unwrap() =
-            Some("未完成的资源事务无法自动恢复，请检查数据目录恢复记录".into());
     }
 }
-pub fn source_journal(revision: &str, sources: &[(String, String)]) -> Result<(), String> {
-    let commit =
-        crate::sha256::hex(format!("{revision}{:?}{sources:?}", SystemTime::now()).as_bytes());
-    let value = json!({"next_revision":revision,"commit":commit,"sources":sources.iter().map(|(path,content)|json!({"path":path,"content":content})).collect::<Vec<_>>()});
-    crate::storage::write_atomic(
-        &directory().join("source-transaction.json"),
-        value.to_string().as_bytes(),
-    )
-    .map_err(|e| e.to_string())
+
+fn recover_source_journal(root: &Path, directory: &Path) -> io::Result<Option<PathBuf>> {
+    let path = directory.join(SOURCE_JOURNAL);
+    match fs::metadata(&path) {
+        Ok(metadata) if metadata.len() > 32 * 1024 * 1024 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "配置源事务记录过大",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let bytes = fs::read(&path)?;
+    let journal: SourceJournal = serde_json::from_slice(&bytes)?;
+    let active = read_active_in(directory)?;
+    let committed = journal.commit.as_deref().is_some_and(|commit| {
+        active.as_ref().is_some_and(|active| {
+            active["commit"].as_str() == Some(commit)
+                && active["revision"].as_str() == Some(&journal.next_revision)
+        })
+    });
+    if !committed {
+        if journal
+            .sources
+            .iter()
+            .any(|entry| entry.replacement_sha256.is_none())
+        {
+            // Older journals contain only the previous contents. Keep the
+            // backup available without guessing which files the engine wrote.
+            let archive = directory.join(format!(
+                "source-transaction-legacy-{}.json",
+                crate::sha256::hex(&bytes)
+            ));
+            fs::rename(&path, &archive)?;
+            return Ok(Some(archive));
+        }
+        for entry in &journal.sources {
+            if !(crate::config::source_name_valid(&entry.path)
+                || entry.path == crate::geodata_updates::SETTINGS_FILE)
+                || !entry
+                    .replacement_sha256
+                    .as_deref()
+                    .is_some_and(digest_valid)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "配置源事务记录无效",
+                ));
+            }
+        }
+        for entry in journal.sources {
+            let target = root.join(&entry.path);
+            let current = match fs::read(&target) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            if entry.replacement_sha256.as_deref() == Some(crate::sha256::hex(&current).as_str()) {
+                crate::storage::write_atomic(&target, entry.content.as_bytes())?;
+            }
+        }
+    }
+    fs::remove_file(path)?;
+    Ok(None)
 }
-pub fn finish_source_journal() {
-    let _ = fs::remove_file(directory().join("source-transaction.json"));
+
+pub(crate) fn source_journal(
+    revision: &str,
+    originals: &[(String, String)],
+    replacements: &std::collections::HashMap<&str, &str>,
+) -> Result<String, String> {
+    let commit = crate::sha256::hex(
+        format!("{revision}{:?}{}", SystemTime::now(), std::process::id()).as_bytes(),
+    );
+    let journal = SourceJournal {
+        next_revision: revision.to_owned(),
+        commit: Some(commit.clone()),
+        sources: originals
+            .iter()
+            .map(|(path, content)| SourceBackup {
+                path: path.clone(),
+                content: content.clone(),
+                replacement_sha256: Some(crate::sha256::hex(
+                    replacements[path.as_str()].as_bytes(),
+                )),
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec(&journal).map_err(|error| error.to_string())?;
+    crate::storage::create_atomic(&directory().join(SOURCE_JOURNAL), &bytes)
+        .map_err(|error| error.to_string())?;
+    Ok(commit)
 }
+
+pub(crate) fn rollback_source_journal() -> io::Result<()> {
+    recover_source_journal(&crate::config::data_dir(), &directory()).map(|_| ())
+}
+
+pub(crate) fn finish_source_journal() {
+    if let Err(error) = fs::remove_file(directory().join(SOURCE_JOURNAL)) {
+        crate::logs::warn(
+            "engine::config",
+            "已提交配置源事务，但未能清理事务记录。",
+            Some(crate::logs::fields(&[("error", &error.to_string())])),
+        );
+    }
+}
+
+#[cfg(test)]
+mod source_journal_tests {
+    use super::*;
+
+    #[test]
+    fn recovery_restores_only_transaction_contents_and_archives_legacy_backups() {
+        let root =
+            std::env::temp_dir().join(format!("lemonvpn-source-recovery-{}", std::process::id()));
+        let rules = root.join("rules-runtime");
+        fs::create_dir_all(&rules).unwrap();
+        let main = root.join("config.dae");
+        let extra = root.join("extra.dae");
+        let pending = rules.join(SOURCE_JOURNAL);
+        let mut journal = SourceJournal {
+            next_revision: "test-revision".into(),
+            commit: Some("test-commit".into()),
+            sources: ["config.dae", "extra.dae"]
+                .into_iter()
+                .map(|path| SourceBackup {
+                    path: path.into(),
+                    content: "old".into(),
+                    replacement_sha256: Some(crate::sha256::hex(b"pending edit")),
+                })
+                .collect(),
+        };
+        fs::write(&main, b"pending edit").unwrap();
+        fs::write(&extra, b"offline edit").unwrap();
+        fs::write(&pending, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(recover_source_journal(&root, &rules).unwrap().is_none());
+        assert_eq!(fs::read(&main).unwrap(), b"old");
+        assert_eq!(fs::read(&extra).unwrap(), b"offline edit");
+        assert!(!pending.exists());
+
+        let active = rules.join("active");
+        fs::write(
+            &active,
+            br#"{"revision":"test-revision","commit":"test-commit"}"#,
+        )
+        .unwrap();
+        fs::write(&main, b"pending edit").unwrap();
+        fs::write(&pending, serde_json::to_vec(&journal).unwrap()).unwrap();
+        assert!(recover_source_journal(&root, &rules).unwrap().is_none());
+        assert_eq!(fs::read(&main).unwrap(), b"pending edit");
+        assert!(!pending.exists());
+        fs::remove_file(active).unwrap();
+
+        for entry in &mut journal.sources {
+            entry.replacement_sha256 = None;
+        }
+        let legacy = serde_json::to_vec(&journal).unwrap();
+        fs::write(&pending, &legacy).unwrap();
+        let archived = recover_source_journal(&root, &rules).unwrap().unwrap();
+        assert_eq!(fs::read(&archived).unwrap(), legacy);
+        assert_eq!(fs::read(&extra).unwrap(), b"offline edit");
+        assert!(!pending.exists());
+
+        fs::remove_file(archived).unwrap();
+        fs::remove_file(main).unwrap();
+        fs::remove_file(extra).unwrap();
+        fs::remove_dir(rules).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 80
@@ -437,7 +639,7 @@ pub fn dns_route(host: &str, kind: Option<&str>) -> Option<(String, String)> {
 pub fn status() -> Value {
     let snapshot = current();
     let sets:Vec<_>=snapshot.sets.values().map(|s|json!({"id":s.id,"sha256":s.digest,"count":s.set.entries.len(),"format":s.set.format,"behavior":s.set.behavior,"domain_only":s.set.domain_only,"ref_count":removal::references("provider",&s.id)["references"].as_array().map_or(0,Vec::len),"dns_request":s.set.dns_supported(false),"dns_response":s.set.dns_supported(true),"fakeip":s.set.can_project()})).collect();
-    json!({"revision":snapshot.revision,"document":snapshot.document,"resources":sets,"generation_id":crate::config::generation(),"error":*ERROR.lock().unwrap(),"updates":UPDATES.get_or_init(Default::default).lock().unwrap().clone(),"outbounds":crate::config::outbound_seed().into_iter().map(|(id,kind)|json!({"id":id,"kind":kind})).collect::<Vec<_>>()})
+    json!({"revision":snapshot.revision,"document":snapshot.document,"resources":sets,"generation_id":crate::config::generation(),"error":*ERROR.lock().unwrap(),"updates":update_status(),"outbounds":crate::config::outbound_seed().into_iter().map(|(id,kind)|json!({"id":id,"kind":kind})).collect::<Vec<_>>()})
 }
 pub fn update(body: &str) -> Result<Value, (u16, &'static str, String)> {
     #[derive(serde::Deserialize)]
@@ -484,182 +686,295 @@ pub fn timestamp() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
-pub fn refresh(id: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
-    let initial = current();
-    let mut provider = initial
+fn refresh(id: &str, cancel: &Arc<AtomicBool>) -> Result<bool, String> {
+    let original = current()
         .document
         .providers
         .iter()
-        .find(|p| p.id == id)
+        .find(|provider| provider.id == id)
         .cloned()
         .ok_or("规则集不存在")?;
-    if provider.source != "http" {
+    if original.source != "http" {
         return Err("仅远程规则集需要更新；文件可重新导入".into());
     }
-    let mut headers = provider.headers.clone();
-    if !provider.etag.is_empty() {
-        headers.insert("If-None-Match".into(), provider.etag.clone());
+    let mut headers = original.headers.clone();
+    if !original.etag.is_empty() {
+        headers.insert("If-None-Match".into(), original.etag.clone());
     }
-    if !provider.last_modified.is_empty() {
-        headers.insert("If-Modified-Since".into(), provider.last_modified.clone());
+    if !original.last_modified.is_empty() {
+        headers.insert("If-Modified-Since".into(), original.last_modified.clone());
     }
-    let response = crate::dns_transport::with_bootstrap(|| {
-        crate::fetch::get_via_headers(
-            &provider.url,
-            "LemonVPN-Rules/1",
-            16 * 1024 * 1024,
-            &provider.outbound,
-            &headers,
-        )
-    })?;
-    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+    let response = crate::fetch::get_via_headers_cancellable(
+        &original.url,
+        "LemonVPN-Rules/1",
+        16 * 1024 * 1024,
+        &original.outbound,
+        &headers,
+        Arc::clone(cancel),
+    )?;
+    if cancel.load(Ordering::Acquire) {
         return Err("更新已取消；原内容保持不变".into());
     }
-    if response.status == 304 {
-        let _serial = APPLY.lock().unwrap_or_else(|p| p.into_inner());
-        let active = current();
-        if active.revision != initial.revision {
-            return Err("资源已被编辑".into());
-        }
-        let mut doc = active.document.clone();
-        if let Some(p) = doc.providers.iter_mut().find(|p| p.id == id) {
-            p.updated_at = timestamp();
-        }
-        begin_commit(id, cancel)?;
-        apply(doc)?;
-        return Ok(());
-    }
-    if response.status != 200 {
-        return Err(format!("规则服务器返回 HTTP {}", response.status));
-    }
-    set::compile(&provider, &response.body)?;
-    let hash = crate::sha256::hex(&response.body);
-    if !provider.expected_sha256.is_empty() && !provider.expected_sha256.eq_ignore_ascii_case(&hash)
-    {
-        return Err("规则集 SHA256 不匹配".into());
-    }
-    crate::storage::write_atomic(&directory().join("assets").join(&hash), &response.body)
-        .map_err(|e| e.to_string())?;
+    let next = refreshed_provider(&original, &response)?;
+    let digest = next.accepted_sha256.clone();
+    let changed = digest != original.accepted_sha256;
     let _serial = APPLY.lock().unwrap_or_else(|p| p.into_inner());
-    let active = current();
-    if active.revision != initial.revision {
-        return Err("下载期间资源已被编辑，结果未覆盖新配置".into());
+    let mut document = current().document.clone();
+    begin_commit(id, cancel)?;
+    merge_refreshed_provider(&mut document, &original, next)?;
+    if response.status == 200 {
+        crate::storage::write_atomic(&directory().join("assets").join(digest), &response.body)
+            .map_err(|error| error.to_string())?;
     }
-    if cancel.load(std::sync::atomic::Ordering::Acquire) {
-        return Err("更新已取消；原内容保持不变".into());
+    apply(document)?;
+    Ok(changed)
+}
+
+fn refreshed_provider(
+    original: &Provider,
+    response: &crate::fetch::Response,
+) -> Result<Provider, String> {
+    let mut next = original.clone();
+    match response.status {
+        200 => {
+            let hash = crate::sha256::hex(&response.body);
+            if !original.expected_sha256.is_empty()
+                && !original.expected_sha256.eq_ignore_ascii_case(&hash)
+            {
+                return Err("规则集 SHA256 不匹配".into());
+            }
+            next.etag = response.header("etag").unwrap_or("").to_owned();
+            next.last_modified = response.header("last-modified").unwrap_or("").to_owned();
+            next.accepted_sha256 = hash;
+        }
+        304 if !original.accepted_sha256.is_empty() => {
+            if let Some(value) = response.header("etag") {
+                next.etag = value.to_owned();
+            }
+            if let Some(value) = response.header("last-modified") {
+                next.last_modified = value.to_owned();
+            }
+        }
+        status => return Err(format!("规则服务器返回 HTTP {status}")),
     }
-    provider.etag = response.header("etag").unwrap_or("").to_owned();
-    provider.last_modified = response.header("last-modified").unwrap_or("").to_owned();
-    provider.accepted_sha256 = hash;
-    provider.updated_at = timestamp();
-    let mut document = active.document.clone();
+    next.updated_at = timestamp();
+    Ok(next)
+}
+
+fn merge_refreshed_provider(
+    document: &mut Document,
+    original: &Provider,
+    updated: Provider,
+) -> Result<(), String> {
     let slot = document
         .providers
         .iter_mut()
-        .find(|p| p.id == id)
+        .find(|provider| provider.id == original.id)
         .ok_or("规则集已移除")?;
-    *slot = provider;
-    begin_commit(id, cancel)?;
-    apply(document)?;
+    if slot != original {
+        return Err("下载期间此规则集已被编辑，结果未覆盖新配置".into());
+    }
+    *slot = updated;
     Ok(())
 }
-static CANCELS: OnceLock<Mutex<BTreeMap<String, Arc<std::sync::atomic::AtomicBool>>>> =
-    OnceLock::new();
-fn begin_commit(id: &str, cancel: &std::sync::atomic::AtomicBool) -> Result<(), String> {
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    #[test]
+    fn merges_independent_provider_refreshes_and_rejects_edits_to_the_same_provider() {
+        let first = Provider {
+            id: "first".into(),
+            ..Provider::default()
+        };
+        let second = Provider {
+            id: "second".into(),
+            ..Provider::default()
+        };
+        let mut document = Document {
+            providers: vec![first.clone(), second.clone()],
+            ..Document::default()
+        };
+        let refreshed_first = Provider {
+            updated_at: 10,
+            ..first.clone()
+        };
+        let refreshed_second = Provider {
+            updated_at: 20,
+            ..second.clone()
+        };
+
+        merge_refreshed_provider(&mut document, &first, refreshed_first.clone()).unwrap();
+        merge_refreshed_provider(&mut document, &second, refreshed_second.clone()).unwrap();
+        assert_eq!(document.providers, [refreshed_first, refreshed_second]);
+
+        document.providers[0].url = "https://new.example/rules".into();
+        assert!(merge_refreshed_provider(&mut document, &first, first.clone()).is_err());
+        assert_eq!(document.providers[0].url, "https://new.example/rules");
+    }
+
+    #[test]
+    fn keeps_the_digest_on_304_and_matches_identical_200_bodies() {
+        let body = b"example.test\n".to_vec();
+        let original = Provider {
+            accepted_sha256: crate::sha256::hex(&body),
+            etag: "\"old\"".into(),
+            ..Provider::default()
+        };
+        let mut response = crate::fetch::Response {
+            status: 304,
+            headers: vec![("etag".into(), "\"new\"".into())],
+            body: Vec::new(),
+            download_outbound: None,
+            fetched_url: String::new(),
+        };
+        let unchanged = refreshed_provider(&original, &response).unwrap();
+        assert_eq!(unchanged.accepted_sha256, original.accepted_sha256);
+        assert_eq!(unchanged.etag, "\"new\"");
+        assert!(unchanged.updated_at > 0);
+
+        response.status = 200;
+        response.body = body;
+        assert_eq!(
+            refreshed_provider(&original, &response)
+                .unwrap()
+                .accepted_sha256,
+            original.accepted_sha256
+        );
+        response.body.push(b'\n');
+        assert_ne!(
+            refreshed_provider(&original, &response)
+                .unwrap()
+                .accepted_sha256,
+            original.accepted_sha256
+        );
+    }
+}
+
+fn begin_commit(id: &str, cancel: &Arc<AtomicBool>) -> Result<(), String> {
     let mut updates = UPDATES.get_or_init(Default::default).lock().unwrap();
-    if cancel.load(std::sync::atomic::Ordering::Acquire) {
+    let job = updates
+        .get_mut(id)
+        .filter(|job| {
+            job.cancellation
+                .as_ref()
+                .is_some_and(|flag| Arc::ptr_eq(flag, cancel))
+        })
+        .ok_or("规则集更新任务已结束")?;
+    if cancel.load(Ordering::Acquire) || crate::runtime::stopping() {
         return Err("更新已取消；原内容保持不变".into());
     }
-    if let Some(state) = updates.get_mut(id) {
-        state["state"] = json!("applying");
-    }
+    job.status["state"] = json!("applying");
     Ok(())
 }
+
 pub fn cancel_refresh(id: &str) -> Result<Value, String> {
     let updates = UPDATES.get_or_init(Default::default).lock().unwrap();
-    if !updates.get(id).is_some_and(|v| v["state"] == "running") {
-        return Err("更新已进入应用阶段或已结束，请等待结果".into());
-    }
-    let jobs = CANCELS.get_or_init(Default::default).lock().unwrap();
-    let flag = jobs.get(id).ok_or("规则集未在更新")?;
-    flag.store(true, std::sync::atomic::Ordering::Release);
+    let job = updates
+        .get(id)
+        .filter(|job| job.status["state"] == "running")
+        .ok_or("更新已进入应用阶段或已结束，请等待结果")?;
+    let flag = job.cancellation.as_ref().ok_or("规则集未在更新")?;
+    flag.store(true, Ordering::Release);
     Ok(json!({"cancel_requested":true}))
 }
-pub fn refresh_async(id: &str) -> Result<Value, String> {
-    if !current().document.providers.iter().any(|p| p.id == id) {
-        return Err("规则集不存在".into());
+
+fn finish_refresh(id: &str, cancel: &Arc<AtomicBool>, status: Result<bool, &str>) -> bool {
+    let mut updates = UPDATES.get_or_init(Default::default).lock().unwrap();
+    if let Some(job) = updates.get_mut(id).filter(|job| {
+        job.cancellation
+            .as_ref()
+            .is_some_and(|flag| Arc::ptr_eq(flag, cancel))
+    }) {
+        let cancelled = job.status["state"] == "running"
+            && (cancel.load(Ordering::Acquire) || crate::runtime::stopping());
+        job.status = match status {
+            Ok(changed) => json!({"state":"success","at":timestamp(),"changed":changed}),
+            Err(error) => json!({
+                "state": if cancelled { "cancelled" } else { "failed" },
+                "message": error,
+                "at": timestamp(),
+            }),
+        };
+        job.cancellation = None;
+        return cancelled;
     }
-    let id = id.to_string();
-    let updates = UPDATES.get_or_init(Default::default);
-    let operation;
+    false
+}
+
+pub fn refresh_async(id: &str) -> Result<Value, String> {
+    if !current()
+        .document
+        .providers
+        .iter()
+        .any(|provider| provider.id == id && provider.source == "http")
     {
-        let mut state = updates.lock().unwrap();
-        if state
-            .get(&id)
-            .is_some_and(|v| v["state"] == "running" || v["state"] == "applying")
-        {
+        return Err("远程规则集不存在".into());
+    }
+    let id = id.to_owned();
+    let flag = Arc::new(AtomicBool::new(false));
+    let operation = {
+        let mut jobs = UPDATES.get_or_init(Default::default).lock().unwrap();
+        if jobs.get(&id).is_some_and(|job| job.cancellation.is_some()) {
             return Err("规则集正在更新".into());
         }
-        if state
+        if jobs
             .values()
-            .filter(|v| v["state"] == "running" || v["state"] == "applying")
+            .filter(|job| job.cancellation.is_some())
             .count()
             >= 2
         {
             return Err("已有两个资源正在下载，请稍后更新".into());
         }
-        operation = crate::probes::create_operation("rule_provider_refresh");
-        state.insert(
+        let operation = crate::probes::create_operation("rule_provider_refresh");
+        jobs.insert(
             id.clone(),
-            json!({"state":"running","operation_id":operation}),
+            UpdateJob {
+                status: json!({"state":"running","operation_id":operation}),
+                cancellation: Some(Arc::clone(&flag)),
+            },
         );
+        operation
+    };
+    let (worker, provider, cancel) = (operation.clone(), id.clone(), Arc::clone(&flag));
+    let spawned = std::thread::Builder::new()
+        .name("rules-refresh".into())
+        .spawn(move || {
+            match refresh(&provider, &cancel) {
+                Ok(changed) => {
+                    finish_refresh(&provider, &cancel, Ok(changed));
+                    crate::probes::finish_operation(
+                        &worker,
+                        json!({"id":provider,"changed":changed}).to_string(),
+                    );
+                }
+                Err(error) => {
+                    let cancelled = finish_refresh(&provider, &cancel, Err(&error));
+                    crate::probes::fail_operation(
+                        &worker,
+                        if cancelled {
+                            "cancelled"
+                        } else {
+                            "rule_provider_refresh_failed"
+                        },
+                        &error,
+                    );
+                }
+            }
+            crate::events::emit(
+                "runtime.updated",
+                json!({"reason":"rule_provider_refresh","id":provider}).to_string(),
+            );
+        });
+    if let Err(error) = spawned {
+        let message = error.to_string();
+        finish_refresh(&id, &flag, Err(&message));
+        crate::probes::fail_operation(&operation, "rule_provider_refresh_failed", &message);
+        return Err(message);
     }
-    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    CANCELS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap()
-        .insert(id.clone(), flag.clone());
-    let worker = operation.clone();
-    std::thread::spawn(move || {
-        let result = refresh(&id, &flag);
-        let state = match result {
-            Ok(()) => {
-                crate::probes::finish_operation(
-                    &worker,
-                    json!({"id":id,"changed":true}).to_string(),
-                );
-                json!({"state":"success","at":timestamp()})
-            }
-            Err(error) => {
-                crate::probes::fail_operation(
-                    &worker,
-                    if flag.load(std::sync::atomic::Ordering::Acquire) {
-                        "cancelled"
-                    } else {
-                        "rule_provider_refresh_failed"
-                    },
-                    &error,
-                );
-                json!({"state":if flag.load(std::sync::atomic::Ordering::Acquire){"cancelled"}else{"failed"},"message":error,"at":timestamp()})
-            }
-        };
-        UPDATES
-            .get()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .insert(id.clone(), state);
-        CANCELS.get().unwrap().lock().unwrap().remove(&id);
-        crate::events::emit(
-            "runtime.updated",
-            json!({"reason":"rule_provider_refresh","id":id}).to_string(),
-        );
-    });
-    Ok(
-        serde_json::from_str(&crate::probes::accepted(operation, "rule_provider_refresh").body)
-            .unwrap(),
-    )
+    serde_json::from_str(&crate::probes::accepted(operation, "rule_provider_refresh").body)
+        .map_err(|error| error.to_string())
 }
 pub fn start(shutdown: crate::runtime::Shutdown) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
@@ -690,7 +1005,6 @@ pub fn start(shutdown: crate::runtime::Shutdown) -> std::thread::JoinHandle<()> 
                         state.1 = (state.1 + 1).min(7);
                         state.0 = now + (30u64 << state.1).min(3600) + jitter;
                     }
-                    break;
                 }
             }
         }
@@ -818,8 +1132,7 @@ fn housekeeping() {
     if let Some(updates) = UPDATES.get() {
         updates.lock().unwrap().retain(|id, value| {
             active.document.providers.iter().any(|p| p.id == *id)
-                || value["state"] == "running"
-                || value["state"] == "applying"
+                || value.cancellation.is_some()
         });
     }
     let mut keep = HashSet::from([active.revision.clone()]);

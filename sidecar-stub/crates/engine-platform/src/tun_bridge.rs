@@ -66,12 +66,9 @@ pub fn configuration(router_port: u16, dns_port: u16, password: &str) -> io::Res
         "dns":{"enable":true,"ipv6":true,"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16","fake-ip-range6":"fc00::/18","default-nameserver":["223.5.5.5","1.1.1.1"],"nameserver":[format!("udp://127.0.0.1:{dns_port}")],"respect-rules":false},
         "profile":{"store-selected":false,"store-fake-ip":false},
     });
-    // LAN DNS uses this private endpoint, never the privileged controller.
-    // Reserve both transports before handing the chosen port to Mihomo.
-    let dns_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let local_port = dns_listener.local_addr()?.port();
-    let _dns_udp = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, local_port))?;
-    config["dns"]["listen"] = json!(format!("127.0.0.1:{local_port}"));
+    // LAN DNS uses this private endpoint, independently of the controller.
+    assign_dns_listener(&mut config)?;
+    managed::add_dns_probe_host(&mut config);
     #[cfg(target_os = "linux")]
     {
         // The egress broker owns priorities 8750..8799; capture follows them.
@@ -81,6 +78,12 @@ pub fn configuration(router_port: u16, dns_port: u16, password: &str) -> io::Res
     }
     apply_processes(&mut config, &[])?;
     Ok(config)
+}
+
+pub(crate) fn assign_dns_listener(config: &mut Value) -> io::Result<()> {
+    let port = managed::free_datagram_port()?;
+    config["dns"]["listen"] = json!(format!("127.0.0.1:{port}"));
+    Ok(())
 }
 
 pub fn process_token(name: &str) -> String {
@@ -158,8 +161,27 @@ pub fn apply_processes(config: &mut Value, names: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn start_tun_core(binary: &std::path::Path, directory: PathBuf, config: &mut Value) -> io::Result<CoreProcess> {
+    for attempt in 0..3 {
+        assign_dns_listener(config)?;
+        match CoreProcess::start(binary, directory.clone(), config.clone(), managed::random_secret()?) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempt < 2 => continue,
+            result => return result,
+        }
+    }
+    unreachable!()
+}
+
+fn local_process(process: &Option<CoreProcess>) -> io::Result<&CoreProcess> {
+    process.as_ref().ok_or_else(|| io::Error::other("TUN 内核恢复中"))
+}
+
 enum Owner {
-    Local(CoreProcess),
+    Local {
+        process: Option<CoreProcess>,
+        binary: PathBuf,
+        directory: PathBuf,
+    },
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     Service,
 }
@@ -171,9 +193,9 @@ pub struct TunBridge {
     config: Value,
     dns_settings: DnsSettings,
     process_names: Vec<String>,
-    #[cfg(any(target_os="macos",target_os="linux"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     start_request: Value,
-    #[cfg(any(target_os="macos",target_os="linux"))]
+    retry_at: Instant,
     recovery: Option<String>,
 }
 impl TunBridge {
@@ -212,9 +234,8 @@ impl TunBridge {
                     config,
                     dns_settings: dns_settings.clone(),
                     process_names,
-                    #[cfg(any(target_os="macos",target_os="linux"))]
                     start_request: json!({"action":"start","router_port":router_port,"dns_port":dns_port,"password":password,"dns_settings":dns_settings}),
-                    #[cfg(any(target_os="macos",target_os="linux"))]
+                    retry_at: Instant::now(),
                     recovery: None,
                 });
             }
@@ -225,23 +246,20 @@ impl TunBridge {
                 ));
             }
         }
-        let process = CoreProcess::start(
-            &managed::core_path().ok_or_else(|| io::Error::other("缺少 TUN 兼容内核"))?,
-            directory.join("tun"),
-            config.clone(),
-            managed::random_secret()?,
-        )?;
+        let binary = managed::core_path().ok_or_else(|| io::Error::other("缺少 TUN 兼容内核"))?;
+        let directory = directory.join("tun");
+        let process = start_tun_core(&binary, directory.clone(), &mut config)?;
         Ok(Self {
-            owner: Owner::Local(process),
+            owner: Owner::Local { process: Some(process), binary, directory },
             checked: Instant::now(),
             cached: true,
             stopped: false,
             config,
             dns_settings: dns_settings.clone(),
             process_names,
-            #[cfg(any(target_os="macos",target_os="linux"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             start_request: json!({"action":"start","router_port":router_port,"dns_port":dns_port,"password":password,"dns_settings":dns_settings}),
-            #[cfg(any(target_os="macos",target_os="linux"))]
+            retry_at: Instant::now(),
             recovery: None,
         })
     }
@@ -251,7 +269,7 @@ impl TunBridge {
         let mut next = self.config.clone();
         settings.apply(&mut next);
         match &self.owner {
-            Owner::Local(process) => crate::dns_settings::hot_apply(process,&self.config,&next)?,
+            Owner::Local { process, .. } => crate::dns_settings::hot_apply(local_process(process)?,&self.config,&next)?,
             #[cfg(any(windows, target_os="macos", target_os="linux"))]
             Owner::Service => {
                 let response = send_dns_settings(&settings)
@@ -264,7 +282,7 @@ impl TunBridge {
         }
         self.config = next;
         self.dns_settings = settings.clone();
-        #[cfg(any(target_os="macos",target_os="linux"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         { self.start_request["dns_settings"] = json!(settings); }
         Ok(())
     }
@@ -275,7 +293,7 @@ impl TunBridge {
         let mut next = self.config.clone();
         apply_processes(&mut next, &names)?;
         match &mut self.owner {
-            Owner::Local(process) => process.configure(next.clone())?,
+            Owner::Local { process, .. } => local_process(process)?.configure(next.clone())?,
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Owner::Service => {
                 broker::request(&json!({"action":"process_rules","process_names":names}))?;
@@ -287,12 +305,12 @@ impl TunBridge {
     }
     /// Fixed operation only: never expose an arbitrary privileged controller request.
     pub fn flush_fake_ip(&self)->io::Result<()>{match &self.owner{
-        Owner::Local(process)=>process.request("POST","/cache/fakeip/flush",None).map(|_|()),
+        Owner::Local { process, .. }=>local_process(process)?.request("POST","/cache/fakeip/flush",None).map(|_|()),
         #[cfg(any(windows,target_os="macos",target_os="linux"))]
         Owner::Service=>broker::request(&json!({"action":"flush_fakeip"})).map(|_|()).map_err(|e|io::Error::other(format!("Fake-IP 清理失败，请在 TUN 模式更新旧服务：{e}")))}}
     pub fn flush_dns(&self) -> io::Result<()> {
         match &self.owner {
-            Owner::Local(process) => process
+            Owner::Local { process, .. } => local_process(process)?
                 .request("POST", "/cache/dns/flush", None)
                 .map(|_| ()),
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -307,7 +325,10 @@ impl TunBridge {
     }
     pub fn dns_endpoint(&self) -> io::Result<std::net::SocketAddr> {
         let value = match &self.owner {
-            Owner::Local(_) => self.config["dns"]["listen"].clone(),
+            Owner::Local { process, .. } => {
+                local_process(process)?;
+                self.config["dns"]["listen"].clone()
+            }
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Owner::Service => broker::request(&json!({"action":"dns_endpoint"}))?["address"].clone(),
         };
@@ -324,48 +345,65 @@ impl TunBridge {
             return self.cached;
         }
         self.cached = match &mut self.owner {
-            Owner::Local(process) => process.alive(),
+            Owner::Local { process, binary, directory } => {
+                if process.as_mut().is_some_and(CoreProcess::alive) {
+                    true
+                } else if self.retry_at <= Instant::now() {
+                    process.take();
+                    #[cfg(windows)]
+                    crate::windows::cleanup_stale();
+                    match start_tun_core(binary, directory.clone(), &mut self.config) {
+                        Ok(next) => {
+                            *process = Some(next);
+                            self.recovery = None;
+                            true
+                        }
+                        Err(error) => {
+                            self.recovery = Some(error.to_string());
+                            self.retry_at = Instant::now() + Duration::from_secs(3);
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            }
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Owner::Service => {
-                let response=broker::request(&json!({"action":"status"}));
-                #[cfg(any(target_os="macos",target_os="linux"))]
-                {self.recovery=match &response {
-                    Ok(value)=>value.get("recovering").and_then(Value::as_str).map(str::to_owned),
-                    Err(error)=>Some(error.to_string()),
-                };}
-                let enabled=response.ok().and_then(|v|v.get("enabled").and_then(Value::as_bool)).unwrap_or(false);
-                #[cfg(any(target_os="macos",target_os="linux"))]
-                if !enabled && broker::installed() {
-                    let mut request=self.start_request.clone();
-                    request["process_names"]=json!(self.process_names);
-                    return {
-                        self.recovery=broker_payload(request).err().map(|e|e.to_string());
-                        self.cached=self.recovery.is_none();
-                        self.checked=Instant::now();
-                        self.cached
-                    };
+                let (enabled, recovering) = match broker::request(&json!({"action":"status"})) {
+                    Ok(value) => (
+                        value["enabled"].as_bool() == Some(true),
+                        value["recovering"].as_str().map(str::to_owned),
+                    ),
+                    Err(error) => (false, Some(error.to_string())),
+                };
+                self.recovery = recovering;
+                if !enabled && self.recovery.is_none() && self.retry_at <= Instant::now() && broker::installed() {
+                    let mut request = self.start_request.clone();
+                    request["process_names"] = json!(self.process_names);
+                    self.recovery = broker_payload(request).err().map(|error| error.to_string());
+                    self.retry_at = Instant::now() + Duration::from_secs(3);
+                    self.recovery.is_none()
+                } else {
+                    enabled
                 }
-                enabled
-            },
+            }
         };
         self.checked = Instant::now();
         self.cached
     }
-    pub fn recovery(&self)->Option<&str> {
-        #[cfg(any(target_os="macos",target_os="linux"))]
-        {self.recovery.as_deref()}
-        #[cfg(not(any(target_os="macos",target_os="linux")))]
-        {None}
+    pub fn recovery(&self) -> Option<&str> {
+        self.recovery.as_deref()
     }
     pub fn shutdown(&mut self) -> io::Result<()> {
         if self.stopped {
             return Ok(());
         }
         match &mut self.owner {
-            Owner::Local(process) => {
-                if process.alive() {
-                    process.request("PATCH", "/configs", Some(&json!({"tun":{"enable":false}})))?;
-                }
+            Owner::Local { process, .. } => {
+                process.take();
+                #[cfg(windows)]
+                crate::windows::cleanup_stale();
             }
             #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             Owner::Service => {

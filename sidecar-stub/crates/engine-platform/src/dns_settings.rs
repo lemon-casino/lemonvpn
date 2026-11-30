@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io, net::IpAddr};
 
+const LOCAL_EXCLUSIONS: [&str; 6] =
+    ["localhost", "+.localhost", "+.local", "+.lan", "+.localdomain", "+.home.arpa"];
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct DnsSettings {
@@ -167,12 +170,20 @@ impl DnsSettings {
         config["dns"]["fake-ip-range"] = json!(self.ipv4_range);
         config["dns"]["fake-ip-range6"] = json!(self.ipv6_range);
         config["dns"]["fake-ip-filter-mode"] = json!("blacklist");
-        config["dns"]["fake-ip-filter"] = json!(self.filters);
+        // Built-in exceptions apply at rendering time and use no user filter slots.
+        let filters: Vec<_> = self.filters.iter().map(String::as_str)
+            .chain(config["hosts"][crate::managed::DNS_HEALTH_NAME].as_str()
+                .map(|_| crate::managed::DNS_HEALTH_NAME))
+            .chain(LOCAL_EXCLUSIONS.into_iter().filter(|pattern| {
+                !self.filters.iter().any(|user_filter| user_filter == pattern)
+            }))
+            .collect();
+        config["dns"]["fake-ip-filter"] = json!(filters);
         config["profile"]["store-fake-ip"] = json!(self.store_fake_ip);
         config["rule-providers"] = json!({});
         if !self.address_rules.is_empty() {
             let mut rules = Vec::new();
-            for pattern in &self.filters {
+            for pattern in filters {
                 if let Some(suffix) = pattern.strip_prefix("+.") {
                     rules.push(format!("DOMAIN-SUFFIX,{suffix},real-ip"));
                 } else if pattern.contains('*') || pattern.starts_with('.') {

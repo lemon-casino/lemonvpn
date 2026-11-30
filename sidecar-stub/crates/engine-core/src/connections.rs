@@ -139,6 +139,7 @@ pub struct Counters {
 #[derive(Clone)]
 pub struct Route {
     pub process: Option<crate::platform::process::ProcessInfo>,
+    pub(crate) answer_ips: Arc<[std::net::IpAddr]>,
     pub outbound: String,
     pub chain: Vec<String>,
     pub chain_front_hops: Option<usize>,
@@ -247,6 +248,7 @@ impl Live {
             .and_then(|id| flow.and_then(|flow| flow.link_connection(id)));
         let route = Route {
             process: decision.process.clone(),
+            answer_ips: Arc::clone(&decision.answer_ips),
             outbound: decision.outbound.clone(),
             chain: decision.selection_path(),
             chain_front_hops: match &decision.target {

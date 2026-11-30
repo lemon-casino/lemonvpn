@@ -26,10 +26,23 @@ async function freePort() {
   return port;
 }
 
+async function inspectorReady(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/json/version`, {
+      signal: AbortSignal.timeout(500)
+    });
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
 async function run(check, timeout = 15000, expectedExit = 0) {
   const debugPort = await freePort();
   const enginePort = await freePort();
   const child = spawn(exe, [], {
+    stdio: ['ignore', 'ignore', 'pipe'],
     windowsHide: true,
     env: {
       ...process.env,
@@ -50,12 +63,10 @@ async function run(check, timeout = 15000, expectedExit = 0) {
     child.on('exit', code => resolve(code));
   });
   let browser;
+  let failed = false;
   try {
-    const deadline = Date.now() + 8000;
-    while (true) {
-      try {
-        if ((await fetch(`http://127.0.0.1:${debugPort}/json/version`)).ok) break;
-      } catch { /* WebView2 is starting. */ }
+    const deadline = Date.now() + Math.min(12000, timeout - 2000);
+    while (!(await inspectorReady(debugPort))) {
       assert.ok(Date.now() < deadline, 'Native WebView inspector did not start');
       await new Promise(resolve => setTimeout(resolve, 75));
     }
@@ -66,15 +77,27 @@ async function run(check, timeout = 15000, expectedExit = 0) {
     page ??= await context.waitForEvent('page', {timeout: 3000});
     await page.waitForURL(/tauri\.localhost/, {timeout: 4000});
     await check(page, enginePort, child);
+  } catch (error) {
+    failed = true;
+    child.kill();
+    throw error;
   } finally {
     await browser?.close().catch(() => {});
     const code = await exited;
     await writeFile(join(folder, `run-${enginePort}.log`), logs);
-    if (expectedExit === 'terminated') {
-      assert.ok(child.killed, 'The isolated host was deliberately terminated');
-      assert.notEqual(code, 0, logs);
-    } else {
-      assert.equal(code, expectedExit, logs);
+    // The next run reuses the WebView data directory and needs its own browser process.
+    const deadline = Date.now() + 5000;
+    while (await inspectorReady(debugPort)) {
+      assert.ok(Date.now() < deadline, 'Previous WebView inspector did not exit');
+      await new Promise(resolve => setTimeout(resolve, 75));
+    }
+    if (!failed) {
+      if (expectedExit === 'terminated') {
+        assert.ok(child.killed, 'The isolated host was deliberately terminated');
+        assert.notEqual(code, 0, logs);
+      } else {
+        assert.equal(code, expectedExit, logs);
+      }
     }
   }
 }
@@ -114,6 +137,8 @@ await run(async (page, enginePort) => {
   const identity = await fetch(`http://127.0.0.1:${enginePort}/health`).then(response => response.json());
   const duplicate = spawn(exe, [], {windowsHide: true, env: {
     ...process.env, LEMONVPN_DATA_DIR: join(folder, 'engine'),
+    WEBVIEW2_USER_DATA_FOLDER: join(folder, 'webview'),
+    LEMONVPN_SMOKE: '1', LEMONVPN_OPEN_LOGS: '0',
     LEMONVPN_ENGINE: sidecar, LEMONVPN_ENGINE_PORT: String(enginePort)
   }});
   duplicate.stdout.resume(); duplicate.stderr.resume();
@@ -139,10 +164,24 @@ await run(async (page, enginePort) => {
 }, 20000);
 
 await run(async page => {
-  await page.locator('.rp-top .rp-brand').waitFor();
-  await page.waitForFunction(async () =>
-    !navigator.serviceWorker.controller && (await navigator.serviceWorker.getRegistrations()).length === 0
-  );
+  const deadline = Date.now() + 10000;
+  while (true) {
+    try {
+      await page.waitForLoadState('domcontentloaded', {timeout: 3000});
+      await page.waitForFunction(async () =>
+        !navigator.serviceWorker.controller && (await navigator.serviceWorker.getRegistrations()).length === 0,
+        null,
+        {timeout: 3000}
+      );
+      await page.locator('.rp-top .rp-brand').waitFor({timeout: 3000});
+      break;
+    } catch (error) {
+      if (Date.now() >= deadline || !/Execution context was destroyed|navigation|Target closed/i.test(String(error))) {
+        throw error;
+      }
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
   const state = await page.evaluate(async () => ({
     keys: await caches.keys(),
     preference: localStorage.getItem('native-upgrade-probe'),

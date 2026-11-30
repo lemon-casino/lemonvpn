@@ -33,20 +33,61 @@ fn handle_inner(
 ) -> io::Result<()> {
     let headers = proxy::read_headers(&mut client)?;
     drop(headers_permit);
+    let Some(line_end) = headers.windows(2).position(|w| w == b"\r\n") else {
+        return respond(&mut client, 400, r#"{"error":"bad_request"}"#);
+    };
+    let Ok(request_line) = std::str::from_utf8(&headers[..line_end]) else {
+        return respond(&mut client, 400, r#"{"error":"bad_request"}"#);
+    };
+    let request_line = request_line.to_string();
     let text = String::from_utf8_lossy(&headers).into_owned();
-    let request_line = text.split("\r\n").next().unwrap_or("").to_string();
 
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let target = parts.next().unwrap_or("").to_string();
     let version = parts.next().unwrap_or("HTTP/1.1").to_string();
-    let management=!lan && target.starts_with('/');
-    let _permit=if management {crate::admission::api()} else {crate::admission::proxy()};
-    if _permit.is_none(){return respond(&mut client,503,r#"{"error":"connection_limit"}"#);}
-
     if method.is_empty() || target.is_empty() {
         return respond(&mut client, 400, r#"{"error":"bad_request"}"#);
     }
+
+    let path = path_of(&target);
+    if !lan
+        && method == "GET"
+        && path == "/health"
+        && (target.starts_with('/') || local_api_authority(&text))
+    {
+        return respond(&mut client, 200, &health());
+    }
+    if !lan && method == "GET" && matches!(target.as_str(), "/health/lan" | "/health/dns") {
+        let healthy = if target == "/health/lan" {
+            crate::lan::healthy()
+        } else {
+            crate::dns_server::healthy()
+        };
+        return if healthy {
+            respond(&mut client, 200, r#"{"ready":true}"#)
+        } else {
+            respond(&mut client, 503, r#"{"ready":false}"#)
+        };
+    }
+    if !lan && method == "GET" && target == "/health/kernel" {
+        return match crate::compat::protocol_health() {
+            Ok(()) => respond(&mut client, 200, r#"{"ready":true}"#),
+            Err(_) => respond(&mut client, 503, r#"{"ready":false}"#),
+        };
+    }
+    let management = !lan && target.starts_with('/');
+    let streaming = management && method == "GET" && matches!(path, "/api/v1/logs" | "/api/v1/events");
+    let _permit = if streaming {
+        // Each stream acquires its own admission slot after request validation.
+        None
+    } else {
+        let permit = if management { crate::admission::api() } else { crate::admission::proxy() };
+        if permit.is_none() {
+            return respond(&mut client, 503, r#"{"error":"connection_limit"}"#);
+        }
+        permit
+    };
 
     if lan {
         if target.starts_with('/')
@@ -74,10 +115,6 @@ fn handle_inner(
                 );
             }
         }
-    }
-
-    if !lan && method == "GET" && path_of(&target) == "/health" {
-        return respond(&mut client, 200, &health());
     }
 
     // The desktop WebView runs on its own origin, so its API calls are
@@ -175,7 +212,10 @@ fn handle_inner(
                 return respond(
                     &mut client,
                     502,
-                    &format!(r#"{{"error":"connect_failed","detail":"{err}"}}"#),
+                    &format!(
+                        r#"{{"error":"connect_failed","detail":"{}"}}"#,
+                        crate::json::escape(&err.to_string())
+                    ),
                 );
             }
         };
@@ -213,7 +253,10 @@ fn handle_inner(
             return respond(
                 &mut client,
                 502,
-                &format!(r#"{{"error":"connect_failed","detail":"{err}"}}"#),
+                &format!(
+                    r#"{{"error":"connect_failed","detail":"{}"}}"#,
+                    crate::json::escape(&err.to_string())
+                ),
             );
         }
     };
@@ -241,7 +284,7 @@ fn handle_inner(
     let rest = if lan {
         cleaned.as_bytes()
     } else {
-        &headers[request_line.len() + 2..]
+        &headers[line_end + 2..]
     };
     let mut request = Vec::with_capacity(rewritten.len() + rest.len());
     request.extend_from_slice(rewritten.as_bytes());

@@ -50,6 +50,10 @@ impl Budget {
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
+    pub(crate) fn observe(mut self, cancellation: Arc<AtomicBool>) -> Self {
+        self.parents.push(cancellation);
+        self
+    }
     pub fn enter(&self) -> Scope {
         Scope(CURRENT.with(|v| v.replace(Some(self.clone()))))
     }
@@ -68,7 +72,7 @@ pub(crate) fn remaining(default: Duration) -> io::Result<Duration> {
         None => Ok(default),
     })
 }
-fn scoped() -> bool {
+pub(crate) fn scoped() -> bool {
     CURRENT.with(|v| v.borrow().is_some())
 }
 pub(crate) fn cancelled() -> bool {

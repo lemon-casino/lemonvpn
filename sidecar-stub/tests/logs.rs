@@ -8,16 +8,25 @@ use std::thread;
 use std::time::Duration;
 
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+static NEXT_DATA_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct Engine {
     child: Child,
     port: u16,
+    data_dir: std::path::PathBuf,
 }
 
 impl Engine {
     fn start() -> Engine {
+        let data_dir = std::env::temp_dir().join(format!(
+            "lemonvpn-logs-test-{}-{}",
+            std::process::id(),
+            NEXT_DATA_DIR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&data_dir).expect("创建测试数据目录");
         let mut child = Command::new(env!("CARGO_BIN_EXE_lemonvpn-engine-stub"))
             .env("LEMONVPN_ENGINE_PORT", "0")
+            .env("LEMONVPN_DATA_DIR", &data_dir)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -50,7 +59,7 @@ impl Engine {
             }
         });
 
-        Engine { child, port }
+        Engine { child, port, data_dir }
     }
 
     fn pid(&self) -> u32 {
@@ -100,6 +109,7 @@ impl Drop for Engine {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.data_dir);
     }
 }
 
@@ -243,10 +253,7 @@ fn the_stream_starts_with_ready_then_a_log_record() {
     let engine = Engine::start();
     let (mut reader, ready) = open_stream(&engine, "", None);
     assert!(
-        ready.data.contains(&format!(
-            "\"instance_id\":\"lemonvpn-{}\"",
-            engine.pid()
-        )),
+        ready.data.contains(&format!(r#""instance_id":"lemonvpn-{}-"#, engine.pid())),
         "ready data: {}",
         ready.data
     );

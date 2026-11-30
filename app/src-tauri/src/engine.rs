@@ -11,7 +11,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Port the engine listens on unless `LEMONVPN_ENGINE_PORT` overrides it.
@@ -28,6 +28,7 @@ const ENGINE_EXIT_PORT_IN_USE: i32 = 3;
 
 /// Lines kept for the log window; the oldest are dropped first.
 const LOG_CAPACITY: usize = 500;
+static JOURNAL: OnceLock<Option<lemonvpn_engine_platform::diagnostics::Journal>> = OnceLock::new();
 
 /// Restart attempts before the supervisor gives up and turns the proxy off.
 const MAX_RESTARTS: u32 = 5;
@@ -72,6 +73,13 @@ pub struct Engine {
 impl Engine {
     /// Builds the supervisor and performs the first start.
     pub fn start(resources: PathBuf) -> Self {
+        JOURNAL.get_or_init(|| {
+            lemonvpn_engine_platform::diagnostics::Journal::new(
+                crate::instance::data_dir().join("logs"),
+                "desktop",
+            )
+            .ok()
+        });
         Self::start_configured(
             port_from_env(), resolve_engine_path(), Some(crate::instance::data_dir()), Some(resources),
         )
@@ -161,13 +169,16 @@ impl Engine {
                         state: "running".to_string(),
                         detail: format!("{} 已在 127.0.0.1:{port} 就绪", path.display()),
                     },
-                    Err(HealthFailure::PortInUse) => EngineStatus {
-                        state: "port_in_use".to_string(),
-                        detail: format!(
-                            "127.0.0.1:{port} 已被其他进程占用,本次启动的 {} 无法绑定该端口",
-                            path.display()
-                        ),
-                    },
+                    Err(HealthFailure::PortInUse) => {
+                        self.owned_datapath.store(false, Ordering::SeqCst);
+                        EngineStatus {
+                            state: "port_in_use".to_string(),
+                            detail: format!(
+                                "127.0.0.1:{port} 已被其他进程占用,本次启动的 {} 无法绑定该端口",
+                                path.display()
+                            ),
+                        }
+                    }
                     Err(HealthFailure::ChildExited(code)) => EngineStatus {
                         state: "unhealthy".to_string(),
                         detail: match code {
@@ -329,7 +340,7 @@ impl Engine {
             return false;
         }
         self.spawn_once();
-        false
+        self.status().state == "port_in_use"
     }
 
     fn child_state(&self) -> ChildState {
@@ -363,13 +374,26 @@ impl Engine {
     /// The recent engine output, oldest first.
     pub fn logs(&self) -> String {
         let logs = self.logs.lock().unwrap();
-        logs.iter()
+        let memory=logs.iter()
             .map(String::as_str)
             .collect::<Vec<_>>()
-            .join("\n")
+            .join("\n");
+        drop(logs);
+        let warnings=self.data_dir.as_ref().map(|dir|lemonvpn_engine_platform::diagnostics::tail(&dir.join("logs"),"engine")).unwrap_or_default();
+        if warnings.is_empty(){memory}else{format!("{memory}\n\n--- 引擎警告与错误（包含历史记录） ---\n{warnings}")}
     }
 
     fn log(&self, line: impl AsRef<str>) {
+        let line = line.as_ref();
+        if let Some(journal) = JOURNAL.get().and_then(Option::as_ref) {
+            journal.append(serde_json::json!({
+                "unix_ms": std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+                "message": line,
+            }));
+        }
         push_line(&self.logs, self.started, line);
     }
 
@@ -688,6 +712,35 @@ mod tests {
         assert!(!engine.tick(|| {}));
         assert_eq!(engine.status().state, "port_in_use");
         foreign_server.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn supervisor_reports_a_port_conflict_during_restart_once() {
+        let directory =
+            std::env::temp_dir().join(format!("lemonvpn-restart-conflict-{}", std::process::id()));
+        let port = TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let engine = Engine::start_at(port, Some(sidecar()), Some(directory));
+        assert_eq!(engine.status().state, "running");
+        {
+            let mut child = engine.child.lock().unwrap();
+            let child = child.as_mut().unwrap();
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+
+        let mut occupying_listener = None;
+        assert!(engine.tick(|| {
+            occupying_listener = Some(TcpListener::bind(("127.0.0.1", port)).unwrap());
+        }));
+        assert_eq!(engine.status().state, "port_in_use");
+        assert!(!engine.owned_datapath());
+        assert!(!engine.tick(|| panic!("unexpected second exit notification")));
+        drop(occupying_listener);
     }
 
     /// Serves one canned HTTP response, then closes.

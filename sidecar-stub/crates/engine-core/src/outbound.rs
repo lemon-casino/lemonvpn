@@ -37,6 +37,13 @@ pub fn connect_via(
     host: &str,
     port: u16,
 ) -> io::Result<TcpStream> {
+    if let Some(encoded) = node.link.as_deref().and_then(|link| link.strip_prefix("mihomo://")) {
+        let value = crate::share::decode_native(encoded).map_err(io::Error::other)?;
+        crate::share::validate_native_dialer(&value).map_err(io::Error::other)?;
+        if !crate::compat::available() {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "此节点需要 Mihomo 协议内核"));
+        }
+    }
     if crate::compat::available() {
         return crate::compat::connect(Some(node), Some(address), host, port);
     }

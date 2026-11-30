@@ -31,8 +31,40 @@ struct Setting {
 struct State {
     backend: Backend,
     owner_pid: u32,
+    #[serde(default)]
+    owner_boot_id: Option<String>,
+    #[serde(default)]
+    owner_start_time: Option<u64>,
     server: String,
     settings: Vec<Setting>,
+}
+
+fn current_boot_id() -> Option<String> {
+    fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn proc_start_time(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after = stat.rsplit_once(')')?.1;
+    after.split_whitespace().nth(19)?.parse::<u64>().ok()
+}
+
+fn owner_alive(state: &State) -> bool {
+    if let (Some(saved_boot), Some(boot)) = (&state.owner_boot_id, current_boot_id()) {
+        if saved_boot != &boot {
+            return false;
+        }
+    }
+    if !Path::new(&format!("/proc/{}", state.owner_pid)).exists() {
+        return false;
+    }
+    if let Some(saved_start) = state.owner_start_time {
+        return proc_start_time(state.owner_pid) == Some(saved_start);
+    }
+    true
 }
 const ABSENT: &str = "__LEMONVPN_ABSENT_8f502__";
 
@@ -312,11 +344,15 @@ pub fn enable(server: &str) -> Result<(), String> {
                 backend,
                 settings: values,
                 owner_pid: std::process::id(),
+                owner_boot_id: current_boot_id(),
+                owner_start_time: proc_start_time(std::process::id()),
                 server: server.to_owned(),
             }
         }
     };
     state.owner_pid = std::process::id();
+    state.owner_boot_id = current_boot_id();
+    state.owner_start_time = proc_start_time(std::process::id());
     state.server = server.to_owned();
     // Preserve each original value across a restart/port change.
     for (schema, key, value) in settings(&state.backend, &host, port)? {
@@ -423,7 +459,7 @@ pub fn disable_owned(server: &str, owner: u32) -> Result<(), String> {
 pub fn recover_stale() -> Result<(), String> {
     let _lock = LOCK.lock().unwrap();
     if let Some(state) = load()? {
-        let alive = Path::new(&format!("/proc/{}", state.owner_pid)).exists();
+        let alive = owner_alive(&state);
         let address: SocketAddr = state.server.parse().map_err(|_| "无效代理快照")?;
         if !alive
             && address.ip().is_loopback()

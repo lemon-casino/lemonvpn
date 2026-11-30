@@ -6,9 +6,11 @@ changes are made. Existing output directories are never overwritten.
 """
 import argparse
 import base64
+import ipaddress
 import json
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 def quoted(value):
@@ -20,9 +22,29 @@ def encoded(value):
 
 
 def endpoint(value):
+    value = value.strip()
+    value, _, _ = value.partition('#')
+    value = value.strip()
     if '://' in value:
-        return value
-    return 'udp://' + value + ('' if ':' in value else ':53')
+        scheme, tail = value.split('://', 1)
+    else:
+        scheme, tail = 'udp', value
+    authority, separator, suffix = tail.partition('/')
+    host, query_separator, query = authority.partition('?')
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv6Address):
+        host = f'[{host}]'
+    authority = host + query_separator + query
+    result = f'{scheme}://{authority}{separator}{suffix}'
+    parsed = urlsplit(result)
+    if not parsed.hostname:
+        raise ValueError('DNS 地址缺少主机')
+    if parsed.port is None and scheme.lower() in ('udp', 'tcp'):
+        result = f'{scheme}://{host}:53{query_separator}{query}{separator}{suffix}'
+    return result
 
 
 def split_rule(text):
@@ -34,13 +56,16 @@ def split_rule(text):
         elif character == ')':
             depth -= 1
         elif character == ',' and depth == 0:
-            parts.append(text[start:i])
+            parts.append(text[start:i].strip())
             start = i + 1
-    parts.append(text[start:])
-    tail = ',no-resolve' if parts[-1] == 'no-resolve' else ''
-    if tail:
-        parts.pop()
+    parts.append(text[start:].strip())
+    modifiers = []
+    while len(parts) > 2 and parts[-1] in ('no-resolve', 'src'):
+        modifiers.append(parts.pop())
+    if len(parts) < 2:
+        raise ValueError(f'规则格式无效: {text}')
     target = parts.pop()
+    tail = ',no-resolve' if 'no-resolve' in modifiers else ''
     return ','.join(parts) + tail, target
 
 
@@ -91,12 +116,15 @@ def convert(source, output, enhance_dns=False):
     document = {'schema': 1, 'providers': [], 'resolvers': [], 'pools': [], 'policies': [], 'bindings': [], 'cache': {'capacity': 4096, 'max_bytes': 16777216, 'negative': True, 'stale_seconds': 30, 'prefetch': True}, 'bootstrap': []}
     runs = []
     fallback = 'direct'
+    known_outbounds = {'direct', 'block', *names}
     for row in source.get('rules', []):
         condition, target = split_rule(row)
         target = {'DIRECT': 'direct', 'REJECT': 'block'}.get(target, target)
+        if target not in known_outbounds:
+            raise ValueError(f'规则引用了不存在的出站: {target}')
         if condition == 'MATCH':
             fallback = target
-            continue
+            break
         if not runs or runs[-1][0] != target:
             runs.append((target, []))
         runs[-1][1].append(condition)
@@ -117,9 +145,11 @@ def convert(source, output, enhance_dns=False):
                 document['resolvers'].append({'id': rid, 'name': url, 'url': url, 'outbound': 'direct', 'timeout_ms': 3000})
             members.append(resolver_ids[url])
         document['pools'].append({'id': identity, 'name': name, 'members': list(dict.fromkeys(members)), 'strategy': 'race'})
-    pool('migrated-default', '默认解析 · 旧 nameserver', dns['nameserver'])
-    pool('migrated-fallback', '境外备用 · 旧 fallback', dns['fallback'])
-    document['pools'][0]['failover'] = 'migrated-fallback'
+    pool('migrated-default', '默认解析 · 旧 nameserver', dns.get('nameserver') or [])
+    fallback_servers = dns.get('fallback') or []
+    if fallback_servers:
+        pool('migrated-fallback', '境外备用 · 旧 fallback', fallback_servers)
+        document['pools'][0]['failover'] = 'migrated-fallback'
     for i, (condition, urls) in enumerate(dns.get('nameserver-policy', {}).items()):
         identity = f'migrated-dns-{i+1:02}'
         pool(identity, '解析策略 ' + condition, urls if isinstance(urls, list) else [urls])
@@ -139,12 +169,12 @@ def convert(source, output, enhance_dns=False):
             policy['address_mode'] = 'real-ip'
     document['policies'].sort(key=lambda policy: policy['condition'] not in tunnel_conditions)
     document['bootstrap'] = [endpoint(s) for s in dns.get('default-nameserver', ['223.5.5.5'])]
-    if enhance_dns:
-        proxy = next(g['name'] for g in groups if g['type'] == 'select')
+    default_group = next((g['name'] for g in groups if g.get('type') == 'select'), groups[0]['name'] if groups else None)
+    if enhance_dns and default_group:
         ids = []
         for brand, host, ip in [('cloudflare', 'cloudflare-dns.com', '1.1.1.1'), ('google', 'dns.google', '8.8.8.8')]:
             identity = 'migration-doh-' + brand
-            document['resolvers'].append({'id': identity, 'name': '境外 DoH · ' + brand, 'url': f'https://{host}/dns-query', 'bootstrap': [ip], 'outbound': proxy, 'timeout_ms': 8000})
+            document['resolvers'].append({'id': identity, 'name': '境外 DoH · ' + brand, 'url': f'https://{host}/dns-query', 'bootstrap': [ip], 'outbound': default_group, 'timeout_ms': 8000})
             ids.append(identity)
         foreign = {p['pool'] for p in document['policies'] if 'geolocation-!cn' in p['condition']}
         for p in document['pools']:
@@ -155,9 +185,9 @@ def convert(source, output, enhance_dns=False):
     report = {'nodes': len(nodes), 'original_groups': len(groups), 'helper_groups': 2, 'original_rules': len(source.get('rules', [])), 'ordered_rule_sets': len(runs), 'dns_resolvers': len(document['resolvers']), 'dns_pools': len(document['pools']), 'dns_policies': len(document['policies']), 'fake_ip_exclusions': len(settings['filters']), 'notes': ['内联节点为配置快照；原订阅更新来源需要单独确认。', '旧自动选择转换为 LemonVPN 延迟策略，探测 URL/容差/间隔需人工复核。', '不迁移正在写入的 cache.db；跨版本映射恢复仍需一致性快照演练。', '未复制外部控制 API、宿主路由或防火墙，部署与切换单独处理。']}
     if enhance_dns:
         report['notes'].append('境外与故障备用解析改用策略代理上的 Cloudflare/Google DoH；国内与隧道例外保留原解析配置。')
-    proxy = next(g['name'] for g in groups if g['type'] == 'select')
     geodata = {'settings': {kind: {'urls': [f'https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/{kind}.dat', f'https://fastly.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/{kind}.dat']} for kind in ['geoip', 'geosite']}, 'source_override': True}
-    geodata['settings'].update({'download': {'route': 'group', 'group_id': 'group-' + proxy}, 'verify_checksum': True, 'auto_update': {'enabled': True, 'interval_hours': 24}})
+    download_route = {'route': 'group', 'group_id': 'group-' + default_group} if default_group else {'route': 'direct'}
+    geodata['settings'].update({'download': download_route, 'verify_checksum': True, 'auto_update': {'enabled': True, 'interval_hours': 24}})
     output.mkdir(mode=0o700, parents=False, exist_ok=False)
     for name, data in {'geodata-settings.json': json.dumps(geodata, ensure_ascii=False, indent=2)+'\n', 'providers.conf': '\n'.join(entries)+'\n', 'config.dae': '\n'.join(text)+'\n', 'rules-document.json': json.dumps(document, ensure_ascii=False, indent=2)+'\n', 'dns-settings.json': json.dumps(settings, ensure_ascii=False, indent=2)+'\n', 'migration-report.json': json.dumps(report, ensure_ascii=False, indent=2)+'\n'}.items():
         file = output / name

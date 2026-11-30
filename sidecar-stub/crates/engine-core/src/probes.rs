@@ -27,6 +27,104 @@ const MAX_OPERATIONS: usize = 64;
 const MAX_SAMPLES: usize = 10;
 const MAX_MEMBERS_PER_JOB: usize = 16;
 const MAX_RESULTS_PER_JOB: usize = 64;
+const JOB_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_PROBE_JOBS: usize = 16;
+static PROBE_TARGETS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+
+fn run_probe_job(
+    target: String,
+    work: impl FnOnce(&crate::io_budget::Budget) -> String + Send + 'static,
+) -> Result<Accepted, (u16, &'static str, String)> {
+    struct Reservation(String);
+    impl Drop for Reservation {
+        fn drop(&mut self) {
+            if let Some(targets) = PROBE_TARGETS.lock().unwrap().as_mut() {
+                targets.remove(&self.0);
+            }
+        }
+    }
+    {
+        let mut state = PROBE_TARGETS.lock().unwrap();
+        let targets = state.get_or_insert_with(Default::default);
+        if targets.contains(&target) {
+            return Err((409, "state_conflict", "该目标已有探测正在运行".into()));
+        }
+        if targets.len() >= MAX_PROBE_JOBS {
+            return Err((429, "rate_limited", "探测任务已达并发上限".into()));
+        }
+        targets.insert(target.clone());
+    }
+    let reservation = Reservation(target);
+    let operation = create_operation("probe");
+    let worker_id = operation.clone();
+    let worker = thread::Builder::new()
+        .name("probe-job".into())
+        .spawn(move || {
+            let budget = crate::io_budget::Budget::new(JOB_TIMEOUT);
+            let _scope = budget.enter();
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let worker_budget = budget.clone();
+            let spawned = thread::Builder::new()
+                .name("probe-worker".into())
+                .spawn(move || {
+                    let _reservation = reservation;
+                    let _scope = worker_budget.enter();
+                    let _ = sender.send(work(&worker_budget));
+                });
+            if let Err(error) = spawned {
+                fail_operation(&worker_id, "internal_error", &error.to_string());
+                return;
+            }
+            match receiver.recv_timeout(budget.remaining().unwrap_or_default()) {
+                Ok(result) if budget.remaining().is_ok() => finish_operation(&worker_id, result),
+                Ok(_) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    budget.cancel();
+                    if crate::runtime::stopping() {
+                        fail_operation(&worker_id, "cancelled", "引擎正在退出");
+                    } else {
+                        fail_operation(&worker_id, "probe_timeout", "探测超过 15 秒");
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    fail_operation(&worker_id, "internal_error", "探测线程异常结束");
+                }
+            }
+        });
+    if let Err(error) = worker {
+        fail_operation(&operation, "internal_error", &error.to_string());
+        return Err((500, "internal_error", error.to_string()));
+    }
+    Ok(accepted(operation, "probe"))
+}
+
+fn probe_members(
+    nodes: &[config::Node],
+    budget: &crate::io_budget::Budget,
+    probe: impl Fn(&config::Node) -> Vec<String> + Sync,
+) -> Vec<String> {
+    const MEMBERS_IN_FLIGHT: usize = 4;
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+    let results = Mutex::new(vec![Vec::new(); nodes.len()]);
+    thread::scope(|scope| {
+        for _ in 0..nodes.len().min(MEMBERS_IN_FLIGHT) {
+            scope.spawn(|| {
+                let _scope = budget.enter();
+                while budget.remaining().is_ok() {
+                    let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(node) = nodes.get(index) else { break };
+                    let rows = probe(node);
+                    results.lock().unwrap()[index] = rows;
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .collect()
+}
 // Verify a complete proxy path, including TLS and the expected HTTP status.
 // A port accepting TCP or a gateway returning an error is not usable proxy RTT.
 const HTTP_HOST: &str = "www.gstatic.com";
@@ -234,41 +332,44 @@ fn start_node(
         )
     })?;
 
-    let id = create_operation("probe");
-    let outcome = probe(&node, kind, version);
-    let observed_at = state::iso8601(SystemTime::now());
-    record_health(
-        &node_id,
-        kind,
-        outcome.ip_version,
-        warmth,
-        outcome.state,
-        outcome.latency,
-        &outcome.error,
-        version,
-    );
-    let row = row_json(
-        &node_id,
-        &node_id,
-        kind,
-        outcome.purpose,
-        warmth,
-        &outcome,
-        &observed_at,
-    );
-    let result = format!(
-        concat!(
-            r#"{{"target":{{"type":"node","node_id":"{}"}},"#,
-            r#""selection_changed":{{"tcp":false,"udp":false}},"#,
-            r#""selection_before":{{"tcp":null,"udp":null}},"#,
-            r#""selection_after":{{"tcp":null,"udp":null}},"#,
-            r#""results":[{}]}}"#
-        ),
-        json::escape(&node_id),
-        row
-    );
-    finish_operation(&id, result);
-    Ok(accepted(id, "probe"))
+    let kind = kind.to_owned();
+    run_probe_job(format!("node:{}", node.name), move |budget| {
+        let outcome = probe(&node, &kind, version);
+        if budget.remaining().is_err() {
+            return String::new();
+        }
+        let observed_at = state::iso8601(SystemTime::now());
+        record_health(
+            &node_id,
+            &kind,
+            outcome.ip_version,
+            warmth,
+            outcome.state,
+            outcome.latency,
+            &outcome.error,
+            version,
+        );
+        let row = row_json(
+            &node_id,
+            &node_id,
+            &kind,
+            outcome.purpose,
+            warmth,
+            &outcome,
+            &observed_at,
+        );
+        format!(
+            concat!(
+                r#"{{"target":{{"type":"node","node_id":"{}"}},"#,
+                r#""selection_changed":{{"tcp":false,"udp":false}},"#,
+                r#""selection_before":{{"tcp":null,"udp":null}},"#,
+                r#""selection_after":{{"tcp":null,"udp":null}},"#,
+                r#""results":[{}]}}"#
+            ),
+            json::escape(&node_id),
+            row
+        )
+    })
 }
 
 fn start_group(
@@ -280,28 +381,7 @@ fn start_group(
 ) -> Result<Accepted, (u16, &'static str, String)> {
     let group_id = field(target, "group_id")
         .ok_or_else(|| (400, "invalid_request", "target.group_id 缺失".to_owned()))?;
-    let members = members_spec(body)?;
-    let snapshot = config::group_snapshot(&group_id).ok_or_else(|| {
-        (
-            404,
-            "resource_not_found",
-            "this engine has no such group".to_owned(),
-        )
-    })?;
-    let selected: Vec<String> = match members {
-        Members::Direct | Members::Leaves => snapshot.members.clone(),
-        Members::Ids(ids) => ids
-            .iter()
-            .filter_map(|id| {
-                let name = id.strip_prefix("node-").unwrap_or(id);
-                snapshot
-                    .members
-                    .iter()
-                    .find(|member| *member == name)
-                    .cloned()
-            })
-            .collect(),
-    };
+    let selected = group_nodes(&group_id, members_spec(body)?)?;
     if selected.is_empty() {
         return Err((422, "unsupported_value", "分组没有可探测的成员".to_owned()));
     }
@@ -314,63 +394,84 @@ fn start_group(
     }
 
     let selection = udp::selection(&group_id);
-    let id = create_operation("probe");
-    let operation_id = id.clone();
     let target = json::escape(&group_id);
     let kind = kind.to_owned();
-    thread::spawn(move || {
-        let mut rows = Vec::with_capacity(selected.len());
-        for member in selected {
-            let member_id = format!("node-{member}");
-            let Some(node) = config::node(&member_id) else {
-                continue;
-            };
-            let outcome = probe(&node, kind.as_str(), version);
-            let observed_at = state::iso8601(SystemTime::now());
-            record_health(
-                &member_id,
-                &kind,
-                outcome.ip_version,
-                warmth,
-                outcome.state,
-                outcome.latency,
-                &outcome.error,
-                version,
-            );
-            rows.push(row_json(
-                &member_id,
-                &member_id,
-                &kind,
-                outcome.purpose,
-                warmth,
-                &outcome,
-                &observed_at,
-            ));
-        }
-        let after = udp::selection(&group_id);
-        let result = format!(
-            concat!(
-                r#"{{"target":{{"type":"group","group_id":"{}"}},"#,
-                r#""selection_changed":{{"tcp":{},"udp":{}}},"#,
-                r#""selection_before":{},"selection_after":{},"#,
-                r#""results":[{}]}}"#
-            ),
-            target,
-            selection["tcp"] != after["tcp"],
-            selection["udp"] != after["udp"],
-            selection,
-            after,
-            rows.join(",")
-        );
-        finish_operation(&operation_id, result);
-    });
-    Ok(accepted(id, "probe"))
+    run_probe_job(
+        format!(
+            "group:{}",
+            group_id.strip_prefix("group-").unwrap_or(&group_id)
+        ),
+        move |budget| {
+            let rows = probe_members(&selected, budget, |node| {
+                let member_id = format!("node-{}", node.name);
+                let outcome = probe(node, kind.as_str(), version);
+                if budget.remaining().is_err() {
+                    return Vec::new();
+                }
+                let observed_at = state::iso8601(SystemTime::now());
+                record_health(
+                    &member_id,
+                    &kind,
+                    outcome.ip_version,
+                    warmth,
+                    outcome.state,
+                    outcome.latency,
+                    &outcome.error,
+                    version,
+                );
+                vec![row_json(
+                    &member_id,
+                    &member_id,
+                    &kind,
+                    outcome.purpose,
+                    warmth,
+                    &outcome,
+                    &observed_at,
+                )]
+            });
+            if budget.remaining().is_err() {
+                return String::new();
+            }
+            let after = udp::selection(&group_id);
+            format!(
+                concat!(
+                    r#"{{"target":{{"type":"group","group_id":"{}"}},"#,
+                    r#""selection_changed":{{"tcp":{},"udp":{}}},"#,
+                    r#""selection_before":{},"selection_after":{},"#,
+                    r#""results":[{}]}}"#
+                ),
+                target,
+                selection["tcp"] != after["tcp"],
+                selection["udp"] != after["udp"],
+                selection,
+                after,
+                rows.join(",")
+            )
+        },
+    )
 }
 
 enum Members {
     Direct,
     Leaves,
     Ids(Vec<String>),
+}
+
+fn group_nodes(
+    group: &str,
+    members: Members,
+) -> Result<Vec<config::Node>, (u16, &'static str, String)> {
+    match members {
+        Members::Direct => config::probe_group_nodes(group, false, None),
+        Members::Leaves => config::probe_group_nodes(group, true, None),
+        Members::Ids(ids) => {
+            let selected: Vec<_> = ids
+                .into_iter()
+                .map(|id| id.strip_prefix("node-").unwrap_or(&id).to_owned())
+                .collect();
+            config::probe_group_nodes(group, false, Some(&selected))
+        }
+    }
 }
 
 fn members_spec(body: &str) -> Result<Members, (u16, &'static str, String)> {
@@ -407,6 +508,7 @@ fn probe(node: &config::Node, kind: &str, version: &'static str) -> Outcome {
     };
     // A failure of just one address family does not prove the entire node unavailable.
     if kind == "http"
+        && crate::io_budget::remaining(JOB_TIMEOUT).is_ok()
         && outcome.state != "unknown"
         && (version == "any" || outcome.state == "healthy")
     {
@@ -453,7 +555,10 @@ fn probe_tcp(node: &config::Node, version: &'static str) -> Outcome {
         let address = SocketAddr::new(ip, node.port);
         let family = if ip.is_ipv4() { "ipv4" } else { "ipv6" };
         let started = Instant::now();
-        match crate::platform::current().connect_tcp(address, CONNECT_TIMEOUT) {
+        let Ok(timeout) = crate::io_budget::remaining(CONNECT_TIMEOUT) else {
+            break;
+        };
+        match crate::platform::current().connect_tcp(address, timeout) {
             Ok(stream) => {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
                 return Outcome {
@@ -487,17 +592,20 @@ fn probe_http(node: &config::Node, version: &'static str) -> Outcome {
 
     let mut last = None;
     for ip in addresses {
+        if crate::io_budget::remaining(CONNECT_TIMEOUT).is_err() {
+            break;
+        }
         let family = if ip.is_ipv4() { "ipv4" } else { "ipv6" };
         let started = Instant::now();
         let attempt = outbound::connect_via(node, &ip.to_string(), HTTP_HOST, HTTP_PORT)
         .and_then(|stream| {
-            stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-            stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+            let budget = crate::io_budget::Budget::new(CONNECT_TIMEOUT);
+            let _scope = budget.enter();
             let server_name = rustls::pki_types::ServerName::try_from(HTTP_HOST)
                 .map_err(|_| io::Error::other("代理探测主机名无效"))?;
             let connection = rustls::ClientConnection::new(crate::fetch::tls_config().clone(), server_name)
                 .map_err(|_| io::Error::other("代理探测 TLS 初始化失败"))?;
-            let mut stream = rustls::StreamOwned::new(connection, stream);
+            let mut stream = rustls::StreamOwned::new(connection, crate::io_budget::Stream(stream));
             let request = format!(
                 "GET {HTTP_PATH} HTTP/1.1\r\nHost: {HTTP_HOST}\r\nUser-Agent: lemonvpn-probe\r\nConnection: close\r\n\r\n"
             );
@@ -540,10 +648,45 @@ fn validate_http_probe_status(status: &[u8]) -> io::Result<()> {
     }
 }
 
-fn probe_dns(node: &config::Node, version: &'static str) -> Outcome {
-    let Some(upstream) = config::upstreams().into_iter().next() else {
-        return unresolved(version, "dns", "没有配置 DNS 上游".to_owned());
+fn dns_probe_target(protocol: &str) -> (String, u16) {
+    let upstreams = config::upstreams();
+    if let Some(upstream) = upstreams
+        .iter()
+        .find(|u| u.protocol == protocol && u.port != 0 && !u.host.is_empty())
+    {
+        return (upstream.host.clone(), upstream.port);
+    }
+    let resolvers = &crate::rules_runtime::current().document.resolvers;
+    let resolver_target = |want: &str| {
+        resolvers.iter().find_map(|r| {
+            let url = url::Url::parse(&r.url).ok()?;
+            if url.scheme() != want {
+                return None;
+            }
+            let host = url.host_str()?.trim_matches(['[', ']']);
+            let port = url.port().unwrap_or(53);
+            (!host.is_empty() && port != 0).then(|| (host.to_owned(), port))
+        })
     };
+    if let Some(target) = resolver_target(protocol) {
+        return target;
+    }
+    if protocol == "tcp" {
+        if let Some(upstream) = upstreams
+            .iter()
+            .find(|u| u.protocol == "udp" && u.port != 0 && !u.host.is_empty())
+        {
+            return (upstream.host.clone(), upstream.port);
+        }
+        if let Some(target) = resolver_target("udp") {
+            return target;
+        }
+    }
+    ("223.5.5.5".to_owned(), 53)
+}
+
+fn probe_dns(node: &config::Node, version: &'static str) -> Outcome {
+    let (upstream_host, upstream_port) = dns_probe_target("tcp");
     let addresses = match addresses(&node.host, version) {
         Ok(addresses) => addresses,
         Err(error) => return unresolved(version, "dns", error),
@@ -551,12 +694,16 @@ fn probe_dns(node: &config::Node, version: &'static str) -> Outcome {
 
     let mut last = None;
     for ip in addresses {
+        if crate::io_budget::remaining(CONNECT_TIMEOUT).is_err() {
+            break;
+        }
         let family = if ip.is_ipv4() { "ipv4" } else { "ipv6" };
         let started = Instant::now();
-        let attempt = outbound::connect_via(node, &ip.to_string(), &upstream.host, upstream.port)
-            .and_then(|mut stream| {
-                stream.set_read_timeout(Some(CONNECT_TIMEOUT))?;
-                stream.set_write_timeout(Some(CONNECT_TIMEOUT))?;
+        let attempt = outbound::connect_via(node, &ip.to_string(), &upstream_host, upstream_port)
+            .and_then(|stream| {
+                let budget = crate::io_budget::Budget::new(CONNECT_TIMEOUT);
+                let _scope = budget.enter();
+                let mut stream = crate::io_budget::Stream(stream);
                 let query = dns_query(DNS_NAME);
                 let mut framed = Vec::with_capacity(query.len() + 2);
                 framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
@@ -811,7 +958,7 @@ pub fn create_operation(kind: &'static str) -> String {
     let mut store = store();
     prune(&mut store);
     store.next += 1;
-    let id = format!("op-{}", store.next);
+    let id = format!("op-{}-{}", state::instance_id(), store.next);
     store.operations.push(Operation {
         id: id.clone(),
         kind,

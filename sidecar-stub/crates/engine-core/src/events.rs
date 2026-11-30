@@ -176,31 +176,30 @@ pub struct Subscription {
 impl Subscription {
     /// The next matching event, or `None` when `timeout` elapses. Events
     /// filtered out by `kinds` advance the cursor without being delivered.
-    pub fn next(&mut self, timeout: Duration) -> Option<Event> {
+    pub fn next(&mut self, timeout: Duration) -> Result<Option<Event>, SubscribeError> {
         let (lock, cvar) = bus();
         let mut bus = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let deadline = Instant::now() + timeout;
         loop {
-            let candidate = bus
-                .events
-                .iter()
-                .find(|event| event.seq >= self.cursor)
-                .map(|event| (event.seq, event.kind, event.data.clone(), event.at));
-            if let Some((seq, kind, data, at)) = candidate {
-                self.cursor = seq + 1;
-                if self.kinds.is_empty() || self.kinds.contains(&kind) {
-                    return Some(Event {
-                        seq,
-                        kind,
-                        data,
-                        at,
-                    });
+            let oldest = bus.events.front().map_or(bus.next, |event| event.seq);
+            let Some(offset) = self.cursor.checked_sub(oldest) else {
+                return Err(SubscribeError::Expired);
+            };
+            if let Some(event) = bus.events.get(offset as usize) {
+                self.cursor = event.seq + 1;
+                if self.kinds.is_empty() || self.kinds.contains(&event.kind) {
+                    return Ok(Some(Event {
+                        seq: event.seq,
+                        kind: event.kind,
+                        data: event.data.clone(),
+                        at: event.at,
+                    }));
                 }
                 continue;
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                return None;
+                return Ok(None);
             }
             let (guard, _) = cvar
                 .wait_timeout(bus, remaining)
@@ -274,7 +273,18 @@ mod tests {
     }
 
     fn drain(subscription: &mut super::Subscription) -> Option<Event> {
-        subscription.next(Duration::from_millis(1))
+        subscription.next(Duration::from_millis(1)).unwrap()
+    }
+
+    #[test]
+    fn regression_live_event_stream_reports_a_gap() {
+        let _guard = serial();
+        let mut subscription = subscribe(None, Vec::new()).unwrap();
+        for _ in 0..=super::MAX_EVENTS {
+            super::emit("runtime.updated", "{}".into());
+        }
+        assert!(matches!(subscription.next(Duration::ZERO), Err(super::SubscribeError::Expired)));
+        assert!(matches!(subscribe(Some(&subscription.ready_id), Vec::new()), Err(super::SubscribeError::Expired)));
     }
 
     #[test]
@@ -294,8 +304,8 @@ mod tests {
     #[test]
     fn a_fresh_stream_starts_at_the_head() {
         let _guard = serial();
-        super::emit("runtime.updated", "{}".to_string());
-        let mut subscription = subscribe(None, Vec::new()).unwrap();
+        super::emit("test.fresh.head", "{}".to_string());
+        let mut subscription = subscribe(None, vec!["test.fresh.head"]).unwrap();
         assert!(drain(&mut subscription).is_none());
     }
 

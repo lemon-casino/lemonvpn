@@ -6,8 +6,8 @@ use serde_json::Value;
 use std::process::{Child, Stdio};
 use std::{
     fs,
-    io::{self, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    io::{self, BufRead, BufReader, Read, Write},
+    net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -73,6 +73,23 @@ pub fn free_port() -> io::Result<u16> {
     Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
 }
 
+/// Select a port available for both transports before handing it to Mihomo.
+pub fn free_datagram_port() -> io::Result<u16> {
+    for _ in 0..8 {
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = tcp.local_addr()?.port();
+        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(_) => return Ok(port),
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AddrInUse,
+        "无法分配内核 TCP/UDP 端口",
+    ))
+}
+
 pub fn private_dir(path: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(windows)]
@@ -130,6 +147,7 @@ pub struct CoreProcess {
     secret: String,
     directory: PathBuf,
     persistent_dns: AtomicBool,
+    tun: bool,
 }
 unsafe impl Send for CoreProcess {}
 
@@ -144,6 +162,7 @@ impl CoreProcess {
         let api_port = free_port()?;
         config["external-controller"] = format!("127.0.0.1:{api_port}").into();
         config["secret"] = secret.clone().into();
+        let tun = config["tun"]["enable"].as_bool() == Some(true);
         let file = directory.join("runtime.json");
         fs::write(&file, serde_json::to_vec(&config)?)?;
         #[cfg(not(windows))]
@@ -164,12 +183,7 @@ impl CoreProcess {
             command.process_group(0);
         }
         #[cfg(windows)]
-        let mut child = Child::spawn(
-            binary,
-            &directory,
-            &file,
-            config["tun"]["enable"].as_bool() == Some(true),
-        )?;
+        let mut child = Child::spawn(binary, &directory, &file, tun)?;
         #[cfg(not(windows))]
         let child = command.spawn()?;
         #[cfg(windows)]
@@ -205,47 +219,239 @@ impl CoreProcess {
             api_port,
             secret,
             directory,
+            tun,
             persistent_dns: AtomicBool::new(
                 config["profile"]["store-fake-ip"].as_bool() == Some(true),
             ),
         };
         let deadline = Instant::now() + Duration::from_secs(12);
+        let mut last_error: Option<io::Error> = None;
         while Instant::now() < deadline {
             if process.child.try_wait()?.is_some() {
                 return Err(io::Error::other(
                     "兼容内核启动失败；TUN 需要安装管理员服务，或检查配置与端口",
                 ));
             }
-            if process.request("GET", "/version", None).is_ok() {
-                return Ok(process);
+            if process
+                .probe_controller(remaining(deadline)?.min(Duration::from_millis(350)))
+                .is_ok()
+            {
+                match process.verify_tun(&config) {
+                    Ok(()) => return Ok(process),
+                    Err(error) => {
+                        // Mihomo exposes the controller before Windows finishes
+                        // creating the adapter. Allow that to use the startup
+                        // deadline, while still retrying DNS port conflicts promptly.
+                        if error.kind() != io::ErrorKind::WouldBlock
+                            && last_error.as_ref().is_some_and(|last| last.kind() == error.kind())
+                        {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                    }
+                }
             }
             thread::sleep(Duration::from_millis(50));
         }
-        Err(io::Error::new(io::ErrorKind::TimedOut, "兼容内核启动超时"))
+        Err(last_error
+            .unwrap_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "兼容内核启动超时")))
     }
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> io::Result<String> {
         api(self.api_port, &self.secret, method, path, body)
     }
+    pub fn probe_controller(&self, timeout: Duration) -> io::Result<()> {
+        let version = api_with_timeout(
+            self.api_port,
+            &self.secret,
+            "GET",
+            "/version",
+            None,
+            timeout,
+        )?;
+        let version: Value = serde_json::from_str(&version)?;
+        if version["version"].as_str().is_none_or(str::is_empty) {
+            return Err(invalid_response());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn verify_tun(&self, config: &Value) -> io::Result<()> {
+        if config["tun"]["enable"].as_bool() != Some(true) {
+            return Ok(());
+        }
+        let state = api_with_timeout(
+            self.api_port,
+            &self.secret,
+            "GET",
+            "/configs",
+            None,
+            PROBE_TIMEOUT,
+        )?;
+        let state: Value = serde_json::from_str(&state)?;
+        if state["tun"]["enable"].as_bool() != Some(true) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Mihomo 未启动 TUN 适配器",
+            ));
+        }
+        let dns = config["dns"]["listen"]
+            .as_str()
+            .and_then(|address| address.parse().ok())
+            .filter(|address: &SocketAddr| address.ip().is_loopback())
+            .ok_or_else(|| io::Error::other("TUN 本地 DNS 地址无效"))?;
+        probe_dns(dns).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("TUN 本地 DNS 未就绪：{error}"),
+            )
+        })
+    }
+
     /// Reloads must retain the private controller and its authentication.
     pub fn configure(&self, config: Value) -> io::Result<()> {
-        self.configure_with_force(config,true)
+        self.configure_with_force(config, true)
     }
     /// Preserve identical listeners while changing the protocol roster.
-    pub fn configure_incremental(&self,config:Value)->io::Result<()>{self.configure_with_force(config,false)}
-    fn configure_with_force(&self, mut config: Value, force:bool) -> io::Result<()> {
+    pub fn configure_incremental(&self, config: Value) -> io::Result<()> {
+        self.configure_with_force(config, false)
+    }
+    fn configure_with_force(&self, mut config: Value, force: bool) -> io::Result<()> {
         config["external-controller"] = format!("127.0.0.1:{}", self.api_port).into();
         config["secret"] = self.secret.clone().into();
         self.request(
             "PUT",
-            if force {"/configs?force=true"} else {"/configs?force=false"},
+            if force {
+                "/configs?force=true"
+            } else {
+                "/configs?force=false"
+            },
             Some(&serde_json::json!({"payload":config.to_string()})),
         )?;
+        self.verify_tun(&config)?;
         self.persistent_dns.store(
             config["profile"]["store-fake-ip"].as_bool() == Some(true),
             Ordering::Relaxed,
         );
         Ok(())
     }
+    pub fn probe_socks_listener(&self, port: u16, password: &str) -> io::Result<()> {
+        probe_socks(port, password)?;
+        #[cfg(any(windows, target_os = "linux"))]
+        self.verify_udp_owner(port)?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn verify_udp_owner(&self, port: u16) -> io::Result<()> {
+        use windows_sys::Win32::{
+            Foundation::ERROR_INSUFFICIENT_BUFFER,
+            NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID},
+            Networking::WinSock::AF_INET,
+        };
+        // MIB_UDPTABLE_OWNER_PID is a count followed by three u32s per row.
+        let mut size = 0;
+        let mut table: Vec<u32> = Vec::new();
+        for _ in 0..3 {
+            let ptr = if table.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                table.as_mut_ptr().cast()
+            };
+            let status = unsafe {
+                GetExtendedUdpTable(ptr, &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0)
+            };
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                if size > 16 * 1024 * 1024 {
+                    return Err(io::Error::other("系统 UDP 端口列表过大"));
+                }
+                table.resize((size as usize).div_ceil(4), 0);
+                continue;
+            }
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status as i32));
+            }
+            let (count, rows) = table.split_first().ok_or_else(invalid_response)?;
+            let fields = rows
+                .get(..(*count as usize).saturating_mul(3))
+                .ok_or_else(invalid_response)?;
+            let mut listeners = fields.chunks_exact(3).filter(|row| {
+                let local = Ipv4Addr::from(row[0].to_ne_bytes());
+                (local.is_unspecified() || local == Ipv4Addr::LOCALHOST)
+                    && u16::from_be(row[1] as u16) == port
+            });
+            return match listeners.next() {
+                Some(row)
+                    if row[2] == self.child.id()
+                        && listeners.all(|row| row[2] == self.child.id()) =>
+                {
+                    Ok(())
+                }
+                _ => Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    "Mihomo UDP 监听器未就绪或端口已被占用",
+                )),
+            };
+        }
+        Err(io::Error::other("无法读取 Mihomo UDP 监听器"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn verify_udp_owner(&self, port: u16) -> io::Result<()> {
+        let process = PathBuf::from(format!("/proc/{}", self.child.id()));
+        let table = fs::read_to_string(process.join("net/udp"))?;
+        let mut sockets = std::collections::HashSet::new();
+        for line in table.lines().skip(1) {
+            let mut fields = line.split_whitespace();
+            let Some((ip, local_port)) = fields.nth(1).and_then(|addr| addr.split_once(':')) else {
+                continue;
+            };
+            let loopback = u32::from_str_radix(ip, 16).is_ok_and(|address| {
+                matches!(
+                    Ipv4Addr::from(address.to_ne_bytes()),
+                    Ipv4Addr::LOCALHOST | Ipv4Addr::UNSPECIFIED
+                )
+            });
+            if loopback && u16::from_str_radix(local_port, 16) == Ok(port) {
+                if let Some(inode) = fields.nth(7) {
+                    sockets.insert(format!("socket:[{inode}]"));
+                }
+            }
+        }
+        if sockets.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrNotAvailable,
+                "Mihomo UDP 监听器未就绪",
+            ));
+        }
+        for file in fs::read_dir(process.join("fd"))? {
+            if let Ok(link) = file.and_then(|file| fs::read_link(file.path())) {
+                sockets.remove(link.to_string_lossy().as_ref());
+            }
+        }
+        if !sockets.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                "Mihomo UDP 监听端口已被占用",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn terminate_failed_tun(&mut self) {
+        if self.alive() {
+            unsafe { libc::killpg(self.child.id() as i32, libc::SIGTERM) };
+            let limit = Instant::now() + Duration::from_millis(600);
+            while self.alive() && Instant::now() < limit {
+                thread::sleep(Duration::from_millis(20));
+            }
+            if self.alive() {
+                unsafe { libc::killpg(self.child.id() as i32, libc::SIGKILL) };
+            }
+            let _ = self.child.wait();
+        }
+    }
+
     pub fn alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
     }
@@ -254,11 +460,13 @@ impl CoreProcess {
 impl Drop for CoreProcess {
     fn drop(&mut self) {
         // Request graceful adapter/DNS/route cleanup before the owned process exits.
-        let _ = self.request(
-            "PATCH",
-            "/configs",
-            Some(&serde_json::json!({"tun":{"enable":false}})),
-        );
+        if self.tun && self.alive() {
+            let _ = self.request(
+                "PATCH",
+                "/configs",
+                Some(&serde_json::json!({"tun":{"enable":false}})),
+            );
+        }
         if self.persistent_dns.load(Ordering::Relaxed) && self.alive() {
             #[cfg(windows)]
             if let Some(helper) = resource_path("lemonvpn-service.exe") {
@@ -315,6 +523,90 @@ impl Drop for CoreProcess {
     }
 }
 
+const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+
+pub const SOCKS_USER: &str = "lemonvpn-core";
+
+pub fn socks_handshake(stream: &mut (impl Read + Write), password: &str) -> io::Result<()> {
+    stream.write_all(&[5, 1, 2])?;
+    let mut reply = [0; 2];
+    stream.read_exact(&mut reply)?;
+    if reply != [5, 2] {
+        return Err(io::Error::other("Mihomo SOCKS 监听器握手失败"));
+    }
+    let mut auth = Vec::with_capacity(3 + SOCKS_USER.len() + password.len());
+    auth.extend_from_slice(&[1, SOCKS_USER.len() as u8]);
+    auth.extend_from_slice(SOCKS_USER.as_bytes());
+    auth.push(u8::try_from(password.len()).map_err(|_| io::Error::other("SOCKS 凭证无效"))?);
+    auth.extend_from_slice(password.as_bytes());
+    stream.write_all(&auth)?;
+    stream.read_exact(&mut reply)?;
+    if reply != [1, 0] {
+        return Err(io::Error::other("Mihomo SOCKS 监听器身份校验失败"));
+    }
+    Ok(())
+}
+
+pub fn probe_socks(port: u16, password: &str) -> io::Result<()> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let mut stream = TcpStream::connect_timeout(&address, PROBE_TIMEOUT)?;
+    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
+    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    socks_handshake(&mut stream, password)
+}
+
+pub(crate) const DNS_HEALTH_NAME: &str = "lemonvpn-kernel-health.invalid";
+
+pub(crate) fn add_dns_probe_host(config: &mut Value) {
+    config["hosts"][DNS_HEALTH_NAME] = "127.0.0.1".into();
+    config["dns"]["use-hosts"] = true.into();
+}
+
+fn probe_dns(address: SocketAddr) -> io::Result<()> {
+    let mut query = vec![0x4c, 0x56, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in DNS_HEALTH_NAME.split('.') {
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    udp.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    udp.set_write_timeout(Some(PROBE_TIMEOUT))?;
+    udp.connect(address)?;
+    udp.send(&query)?;
+    let mut response = [0; 512];
+    let size = udp.recv(&mut response)?;
+    validate_dns_probe(&response[..size], &query)?;
+
+    let mut tcp = TcpStream::connect_timeout(&address, PROBE_TIMEOUT)?;
+    tcp.set_read_timeout(Some(PROBE_TIMEOUT))?;
+    tcp.set_write_timeout(Some(PROBE_TIMEOUT))?;
+    let mut length = (query.len() as u16).to_be_bytes();
+    tcp.write_all(&length)?;
+    tcp.write_all(&query)?;
+    tcp.read_exact(&mut length)?;
+    let length = usize::from(u16::from_be_bytes(length));
+    if length > response.len() {
+        return Err(invalid_response());
+    }
+    tcp.read_exact(&mut response[..length])?;
+    validate_dns_probe(&response[..length], &query)
+}
+
+fn validate_dns_probe(response: &[u8], query: &[u8]) -> io::Result<()> {
+    if response.len() < query.len() + 16
+        || response[..2] != query[..2]
+        || response[2] & 0x82 != 0x80
+        || response[3] & 0x0f != 0
+        || response[4..8] != [0, 1, 0, 1]
+        || response[12..query.len()] != query[12..]
+        || !response.ends_with(&[0, 4, 127, 0, 0, 1])
+    {
+        return Err(io::Error::other("Mihomo DNS 健康查询响应无效"));
+    }
+    Ok(())
+}
+
 pub fn api(
     port: u16,
     secret: &str,
@@ -322,47 +614,245 @@ pub fn api(
     path: &str,
     value: Option<&Value>,
 ) -> io::Result<String> {
+    api_with_timeout(port, secret, method, path, value, Duration::from_secs(3))
+}
+
+fn api_with_timeout(
+    port: u16,
+    secret: &str,
+    method: &str,
+    path: &str,
+    value: Option<&Value>,
+    timeout: Duration,
+) -> io::Result<String> {
+    let deadline = Instant::now() + timeout;
     let mut socket = TcpStream::connect_timeout(
         &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(350),
+        timeout.min(Duration::from_millis(350)),
     )?;
-    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
-    socket.set_write_timeout(Some(Duration::from_secs(3)))?;
+    socket.set_write_timeout(Some(remaining(deadline)?))?;
     let body = value.map(Value::to_string).unwrap_or_default();
     write!(socket, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
-    let mut bytes = Vec::new();
-    socket.take(2 * 1024 * 1024).read_to_end(&mut bytes)?;
-    let response = String::from_utf8_lossy(&bytes);
-    let (head, body) = response
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| io::Error::other("内核 API 响应无效"))?;
-    let code = head.split_whitespace().nth(1).unwrap_or("");
-    if !code.starts_with('2') {
+    read_response(BufReader::new(DeadlineReader { socket, deadline }))
+}
+
+fn remaining(deadline: Instant) -> io::Result<Duration> {
+    let time = deadline.saturating_duration_since(Instant::now());
+    if time.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "内核响应超时"));
+    }
+    Ok(time)
+}
+
+struct DeadlineReader {
+    socket: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.socket
+            .set_read_timeout(Some(remaining(self.deadline)?))?;
+        self.socket.read(buffer)
+    }
+}
+
+const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+fn invalid_response() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "内核 API 响应无效或超出上限")
+}
+
+fn read_line(reader: &mut impl BufRead, budget: &mut usize) -> io::Result<String> {
+    let mut line = Vec::new();
+    let size = reader.take(*budget as u64).read_until(b'\n', &mut line)?;
+    *budget -= size;
+    let line = line.strip_suffix(b"\r\n").ok_or_else(invalid_response)?;
+    String::from_utf8(line.to_vec()).map_err(|_| invalid_response())
+}
+
+fn read_response(mut reader: impl BufRead) -> io::Result<String> {
+    let mut header_budget = 16 * 1024;
+    let status = read_line(&mut reader, &mut header_budget)?;
+    let mut fields = status.split_whitespace();
+    if !matches!(fields.next(), Some("HTTP/1.0" | "HTTP/1.1")) {
+        return Err(invalid_response());
+    }
+    let code: u16 = fields
+        .next()
+        .filter(|code| code.len() == 3)
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(invalid_response)?;
+    if !(200..300).contains(&code) {
         return Err(io::Error::other(format!("内核 API 返回 HTTP {code}")));
     }
-    if head
-        .to_ascii_lowercase()
-        .contains("transfer-encoding: chunked")
-    {
-        let mut result = String::new();
-        let mut data = body;
-        while let Some((size, rest)) = data.split_once("\r\n") {
-            let length = usize::from_str_radix(size.split(';').next().unwrap_or(""), 16)
-                .map_err(|_| io::Error::other("无效分块"))?;
-            if length == 0 {
+
+    let mut length = None;
+    let mut chunked = false;
+    loop {
+        let line = read_line(&mut reader, &mut header_budget)?;
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(invalid_response)?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let size: usize = value.trim().parse().map_err(|_| invalid_response())?;
+            if size > MAX_RESPONSE || length.replace(size).is_some() {
+                return Err(invalid_response());
+            }
+        } else if name.eq_ignore_ascii_case("Transfer-Encoding") {
+            if chunked || !value.trim().eq_ignore_ascii_case("chunked") {
+                return Err(invalid_response());
+            }
+            chunked = true;
+        }
+    }
+    if chunked && length.is_some() {
+        return Err(invalid_response());
+    }
+    if matches!(code, 204 | 205) {
+        return Ok(String::new());
+    }
+    let mut body = Vec::new();
+    if chunked {
+        let mut framing_budget = MAX_RESPONSE;
+        loop {
+            let line = read_line(&mut reader, &mut framing_budget)?;
+            let size = line.split(';').next().unwrap();
+            let size = usize::from_str_radix(size, 16).map_err(|_| invalid_response())?;
+            if size == 0 {
+                let mut trailer_budget = 16 * 1024;
+                while !read_line(&mut reader, &mut trailer_budget)?.is_empty() {}
                 break;
             }
-            result.push_str(
-                rest.get(..length)
-                    .ok_or_else(|| io::Error::other("截断分块"))?,
-            );
-            data = rest
-                .get(length + 2..)
-                .ok_or_else(|| io::Error::other("截断分块"))?;
+            if size > MAX_RESPONSE - body.len() {
+                return Err(invalid_response());
+            }
+            let start = body.len();
+            body.resize(start + size, 0);
+            reader.read_exact(&mut body[start..])?;
+            let mut delimiter = [0; 2];
+            reader.read_exact(&mut delimiter)?;
+            if delimiter != *b"\r\n" {
+                return Err(invalid_response());
+            }
         }
-        return Ok(result);
+    } else if let Some(size) = length {
+        body.resize(size, 0);
+        reader.read_exact(&mut body)?;
+    } else {
+        reader
+            .take((MAX_RESPONSE + 1) as u64)
+            .read_to_end(&mut body)?;
+        if body.len() > MAX_RESPONSE {
+            return Err(invalid_response());
+        }
     }
-    Ok(body.to_owned())
+    String::from_utf8(body).map_err(|_| invalid_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pinned_kernel_checks_datapath_endpoints() {
+        let Some(binary) = std::env::var_os("LEMONVPN_PINNED_KERNEL_TEST") else {
+            return;
+        };
+        let binary = PathBuf::from(binary);
+        let directory =
+            std::env::temp_dir().join(format!("lemonvpn-kernel-test-{}", random_secret().unwrap()));
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let _directory = Remove(directory.clone());
+        let mut config = crate::tun_bridge::configuration(
+            free_port().unwrap(),
+            free_datagram_port().unwrap(),
+            &random_secret().unwrap(),
+        )
+        .unwrap();
+        crate::dns_settings::DnsSettings::default().apply(&mut config);
+        config["tun"]["enable"] = false.into();
+        let dns = config["dns"]["listen"].as_str().unwrap().parse().unwrap();
+        let core = CoreProcess::start(&binary, directory, config.clone(), random_secret().unwrap())
+            .unwrap();
+        probe_dns(dns).unwrap();
+
+        // Mihomo acknowledges these reloads even when the data socket did not bind.
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let udp_port = free_datagram_port().unwrap();
+        #[cfg(windows)]
+        let udp = {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET};
+            let socket =
+                socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+            let exclusive = 1i32;
+            // A normal Windows UDP socket may share the port with SO_REUSEADDR.
+            assert_eq!(
+                unsafe {
+                    setsockopt(
+                        socket.as_raw_socket() as _,
+                        SOL_SOCKET,
+                        -5,
+                        (&exclusive as *const i32).cast(),
+                        4,
+                    )
+                },
+                0
+            );
+            socket
+                .bind(&SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)).into())
+                .unwrap();
+            socket
+        };
+        #[cfg(not(windows))]
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, udp_port)).unwrap();
+        let password = random_secret().unwrap();
+        for (kind, port) in [("TCP", tcp.local_addr().unwrap().port()), ("UDP", udp_port)] {
+            let listener = serde_json::json!({
+                "name":"fixture","type":"socks","listen":"127.0.0.1","port":port,"proxy":"DIRECT","udp":true,
+                "users":[{"username":SOCKS_USER,"password":password}]
+            });
+            config["listeners"] = serde_json::json!([listener]);
+            core.configure_incremental(config.clone()).unwrap();
+            // Some kernels retain the TCP half even after the UDP bind fails.
+            // Verify ownership where the platform exposes it.
+            if kind == "TCP" || cfg!(any(windows, target_os = "linux")) {
+                assert!(
+                    core.probe_socks_listener(port, &password).is_err(),
+                    "{kind} port {port} was already occupied"
+                );
+            }
+        }
+        drop(udp);
+        config["listeners"][0]["port"] = free_datagram_port().unwrap().into();
+        core.configure_incremental(config.clone()).unwrap();
+        let available = config["listeners"][0]["port"].as_u64().unwrap() as u16;
+        core.probe_socks_listener(available, &password).unwrap();
+        probe_dns(dns).unwrap();
+    }
+
+    #[test]
+    fn controller_checks_framing_before_decoding_utf8() {
+        let split_utf8 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\n\xe4\r\n2\r\n\xb8\xad\r\n0\r\nX-End: yes\r\n\r\n";
+        assert_eq!(read_response(&split_utf8[..]).unwrap(), "中");
+        assert!(read_response(&b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{}"[..]).is_err());
+        assert!(read_response(
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n"[..]
+        )
+        .is_err());
+        assert!(read_response(&b"HTTP/1.1 200 OK\r\nContent-Length: 2097153\r\n\r\n"[..]).is_err());
+        assert_eq!(
+            read_response(&b"HTTP/1.1 204 No Content\r\n\r\n"[..]).unwrap(),
+            ""
+        );
+    }
 }
 
 pub fn uplink_name() -> Option<String> {

@@ -68,7 +68,7 @@ static SUSPENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the datapath refuses new inbound connections right now.
 pub fn suspended() -> bool {
-    SUSPENDED.load(Ordering::Relaxed)
+    SUSPENDED.load(Ordering::Acquire)
 }
 
 pub fn runtime_state() -> &'static str {
@@ -92,7 +92,7 @@ pub fn start_reload(client: &mut TcpStream, cors: &str) -> io::Result<()> {
 }
 
 pub fn start_suspend(client: &mut TcpStream, cors: &str) -> io::Result<()> {
-    SUSPENDED.store(true, Ordering::Relaxed);
+    SUSPENDED.store(true, Ordering::Release);
     crate::logs::info(
         "engine::runtime",
         "Datapath suspended: new inbound connections are refused.",
@@ -104,7 +104,7 @@ pub fn start_suspend(client: &mut TcpStream, cors: &str) -> io::Result<()> {
 }
 
 pub fn start_resume(client: &mut TcpStream, cors: &str) -> io::Result<()> {
-    SUSPENDED.store(false, Ordering::Relaxed);
+    SUSPENDED.store(false, Ordering::Release);
     crate::logs::info("engine::runtime", "Datapath resumed.", None);
     let id = probes::create_operation("resume");
     probes::finish_operation(&id, r#"{"runtime_state":"running"}"#.to_owned());
@@ -421,6 +421,40 @@ fn group_name_of(id: &str) -> Option<String> {
     id.strip_prefix("group-").map(str::to_owned)
 }
 
+// The caller holds the routing publication lock through persistence and
+// the epoch update so new decisions see the two together.
+fn update_selection(group: &str, network: &str, member: Option<&str>) -> io::Result<usize> {
+    let mut selections = selections();
+    let mut next = selections.clone();
+    let mut changed = Vec::with_capacity(2);
+    for kind in ["tcp", "udp"] {
+        if network != "both" && network != kind {
+            continue;
+        }
+        let key = format!("{kind}:{group}");
+        if next.get(&key).map(String::as_str) == member {
+            continue;
+        }
+        match member {
+            Some(member) => {
+                next.insert(key, member.to_owned());
+            }
+            None => {
+                next.remove(&key);
+            }
+        }
+        changed.push(kind);
+    }
+    if changed.is_empty() {
+        return Ok(0);
+    }
+    save_selections(&next)?;
+    *selections = next;
+    drop(selections);
+    let network = if changed.len() == 2 { "both" } else { changed[0] };
+    Ok(connections::selection_changed(group, network))
+}
+
 pub fn select(client: &mut TcpStream, cors: &str, id: &str, body: &str) -> io::Result<()> {
     let Some(name) = group_name_of(id) else {
         return fail(client, cors, 404, "resource_not_found", "没有这个组");
@@ -441,32 +475,14 @@ pub fn select(client: &mut TcpStream, cors: &str, id: &str, body: &str) -> io::R
     }
     // Serialize selection changes with route decisions/config publication. The
     // epoch also rejects an outbound dial that began before this selection.
-    let manual = config::with_current(|config| {
+    let manual = config::with_selection_update(|config| {
         let group = config.groups.iter().find(|group| group.name == name)?;
         let selector = matches!(group.policy, config::Policy::Selector);
         if !group.members.contains(&member_name) {
             return Some(Ok((false, selector, 0)));
         }
-        let mut selections = selections();
-        let mut next = selections.clone();
-        let mut changed = false;
-        for kind in ["tcp", "udp"] {
-            if network == "both" || network == kind {
-                let previous = next.insert(format!("{kind}:{name}"), member_name.clone());
-                changed |= previous.as_ref() != Some(&member_name);
-            }
-        }
-        if changed {
-            if let Err(e) = save_selections(&next) { return Some(Err(e)); }
-            *selections = next;
-        }
-        drop(selections);
-        let interrupted = if changed {
-            connections::selection_changed(&name, &network)
-        } else {
-            0
-        };
-        Some(Ok((true, selector, interrupted)))
+        Some(update_selection(&name, &network, Some(&member_name))
+            .map(|interrupted| (true, selector, interrupted)))
     });
     let Some(manual) = manual else {
         return fail(client, cors, 404, "resource_not_found", "没有这个组");
@@ -519,26 +535,9 @@ pub fn clear_selection(
             "network 只接受 tcp/udp/both",
         );
     }
-    let interrupted = config::with_current(|config| {
+    let interrupted = config::with_selection_update(|config| {
         config.groups.iter().find(|group| group.name == name)?;
-        let mut selections = selections();
-        let mut next = selections.clone();
-        let mut changed = false;
-        for kind in ["tcp", "udp"] {
-            if network == "both" || network == kind {
-                changed |= next.remove(&format!("{kind}:{name}")).is_some();
-            }
-        }
-        if changed {
-            if let Err(e) = save_selections(&next) { return Some(Err(e)); }
-            *selections = next;
-        }
-        drop(selections);
-        Some(Ok(if changed {
-            connections::selection_changed(&name, network)
-        } else {
-            0
-        }))
+        Some(update_selection(&name, network, None))
     });
     let Some(interrupted) = interrupted else {
         return fail(client, cors, 404, "resource_not_found", "没有这个组");
@@ -1058,6 +1057,12 @@ pub fn close_connection(client: &mut TcpStream, cors: &str, id: &str) -> io::Res
 }
 
 #[cfg(test)]
+pub(crate) fn test_settings_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::{etag_matches, parse_ops};
     use std::net::{TcpListener, TcpStream};
@@ -1100,6 +1105,7 @@ mod tests {
 
     #[test]
     fn patch_settings_round_trips_into_the_snapshot() {
+        let _settings_guard = super::test_settings_lock();
         let (mut client, server) = socket_pair();
         drop(server);
         super::patch_settings(

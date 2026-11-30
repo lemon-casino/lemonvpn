@@ -8,7 +8,7 @@ import {kernelBinaryName, verifyPeMachine} from './engine-artifacts.mjs';
 import {download} from './download.mjs';
 const hash=bytes=>createHash('sha256').update(bytes).digest('hex');
 const psQuote=s=>`'${s.replaceAll("'","''")}'`;
-const loadPins=repoRoot=>Object.fromEntries(readFileSync(join(repoRoot,'pins.env'),'utf8').split(/\r?\n/).filter(line=>/^[A-Z_0-9]+=/.test(line)).map(line=>line.split('=',2)));
+const loadPins=repoRoot=>Object.fromEntries(readFileSync(join(repoRoot,'pins.env'),'utf8').split(/\r?\n/).filter(line=>/^[A-Z_0-9]+=/.test(line)).map(line=>{const at=line.indexOf('=');return [line.slice(0,at),line.slice(at+1)];}));
 async function fetchPinned(cache,version,asset,assetSha){
   mkdirSync(cache,{recursive:true});
   const archive=join(cache,asset);

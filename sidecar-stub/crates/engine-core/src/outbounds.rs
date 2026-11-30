@@ -5,7 +5,7 @@
 //! connections they carried without counting the same bytes twice, so the sum
 //! of the rows stays equal to the runtime totals.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -22,30 +22,65 @@ pub struct Counters {
     errors: AtomicU64,
 }
 
-struct Entry {
-    kind: &'static str,
-    counters: Arc<Counters>,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Totals {
+    active: u64,
+    total: u64,
+    upload: u64,
+    download: u64,
+    errors: u64,
 }
 
-static OUTBOUNDS: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
+impl Totals {
+    fn add(&mut self, counters: &Counters) {
+        self.active += counters.active.load(Ordering::Relaxed);
+        self.total = self.total.saturating_add(counters.total.load(Ordering::Relaxed));
+        self.upload = self.upload.saturating_add(counters.upload.load(Ordering::Relaxed));
+        self.download = self.download.saturating_add(counters.download.load(Ordering::Relaxed));
+        self.errors = self.errors.saturating_add(counters.errors.load(Ordering::Relaxed));
+    }
+}
 
-fn registry() -> MutexGuard<'static, BTreeMap<String, Entry>> {
+type Key = (String, &'static str);
+
+#[derive(Default)]
+struct Registry {
+    entries: BTreeMap<Key, Arc<Counters>>,
+    configured: BTreeSet<Key>,
+    retired: Totals,
+}
+
+impl Registry {
+    fn entry(&mut self, name: &str, kind: &'static str) -> Arc<Counters> {
+        Arc::clone(self.entries.entry((name.to_owned(), kind)).or_default())
+    }
+
+    fn retire_unused(&mut self) {
+        let retired = &mut self.retired;
+        let configured = &self.configured;
+        self.entries.retain(|key, counters| {
+            if configured.contains(key) || Arc::strong_count(counters) != 1 {
+                return true;
+            }
+            retired.add(counters);
+            false
+        });
+    }
+}
+
+static OUTBOUNDS: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> MutexGuard<'static, Registry> {
     OUTBOUNDS
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-fn entry(entries: &mut BTreeMap<String, Entry>, name: &str, kind: &'static str) -> Arc<Counters> {
-    let entry = entries.entry(name.to_owned()).or_insert_with(|| Entry {
-        kind,
-        counters: Arc::new(Counters::default()),
-    });
-    // A reload can turn a name into another kind; the newest decision knows best.
-    if entry.kind != kind {
-        entry.kind = kind;
-    }
-    Arc::clone(&entry.counters)
+pub(crate) fn catalog_changed(seed: &[Key]) {
+    let mut registry = registry();
+    registry.configured = seed.iter().cloned().collect();
+    registry.retire_unused();
 }
 
 /// A cheap byte counter for the tunnel's two directions.
@@ -69,7 +104,8 @@ pub struct Meter {
 
 impl Meter {
     pub fn open(decision: &config::Decision) -> Meter {
-        let counters = entry(&mut registry(), &decision.outbound, kind_of(decision));
+        let mut registry = registry();
+        let counters = registry.entry(&decision.outbound, kind_of(decision));
         counters.active.fetch_add(1, Ordering::Relaxed);
         counters.total.fetch_add(1, Ordering::Relaxed);
         Meter {
@@ -93,7 +129,7 @@ pub fn record_error(decision: &config::Decision) {
     if decision.blocked() {
         return;
     }
-    entry(&mut registry(), &decision.outbound, kind_of(decision))
+    registry().entry(&decision.outbound, kind_of(decision))
         .errors
         .fetch_add(1, Ordering::Relaxed);
 }
@@ -113,26 +149,42 @@ fn kind_of(decision: &config::Decision) -> &'static str {
 }
 
 /// Every outbound the configuration names appears, with zeros when unused.
-pub fn snapshot(seed: &[(String, &'static str)]) -> String {
-    let mut entries = registry();
-    for (name, kind) in seed {
-        entry(&mut entries, name, kind);
-    }
-    let rows = entries
-        .iter()
-        .map(|(name, entry)| {
+pub fn snapshot(seed: &[Key]) -> String {
+    let configured: BTreeSet<_> = seed.iter().collect();
+    let (rows, retired) = {
+        let mut registry = registry();
+        registry.retire_unused();
+        let rows = configured.iter().map(|&key| {
+            let mut totals = Totals::default();
+            if let Some(counters) = registry.entries.get(key) {
+                totals.add(counters);
+            }
+            (key, totals)
+        }).collect::<Vec<_>>();
+        let mut retired = registry.retired;
+        for (key, counters) in &registry.entries {
+            if !configured.contains(key) {
+                retired.add(counters);
+            }
+        }
+        (rows, retired)
+    };
+    let retired_key = (retired_name(seed), "builtin");
+    let rows = rows.into_iter()
+        .chain((retired != Totals::default()).then_some((&retired_key, retired)))
+        .map(|((name, kind), counters)| {
             format!(
                 concat!(
                     r#"{{"name":"{}","kind":"{}","active_connections":{},"#,
                     r#""total_connections":"{}","upload_bytes":"{}","download_bytes":"{}","errors":"{}"}}"#
                 ),
                 json::escape(name),
-                entry.kind,
-                entry.counters.active.load(Ordering::Relaxed),
-                entry.counters.total.load(Ordering::Relaxed),
-                entry.counters.upload.load(Ordering::Relaxed),
-                entry.counters.download.load(Ordering::Relaxed),
-                entry.counters.errors.load(Ordering::Relaxed),
+                kind,
+                counters.active,
+                counters.total,
+                counters.upload,
+                counters.download,
+                counters.errors,
             )
         })
         .collect::<Vec<_>>()
@@ -144,9 +196,38 @@ pub fn snapshot(seed: &[(String, &'static str)]) -> String {
     )
 }
 
+fn retired_name(seed: &[Key]) -> String {
+    let names: BTreeSet<_> = seed.iter().map(|(name, _)| name.as_str()).collect();
+    let label = "已移除出站";
+    if !names.contains(label) {
+        return label.to_owned();
+    }
+    (2..)
+        .map(|index| format!("{label} #{index}"))
+        .find(|candidate| !names.contains(candidate.as_str()))
+        .expect("finite outbound names")
+}
+
 #[cfg(test)]
 mod tests {
     use super::snapshot;
+
+    #[test]
+    fn regression_removed_outbound_totals_do_not_transfer_to_a_reused_name() {
+        let mut registry = super::Registry::default();
+        let current = ("reused".to_owned(), "group");
+        registry.configured.insert(current.clone());
+        let previous = registry.entry("reused", "node");
+        previous.download.store(42, super::Ordering::Relaxed);
+        let new = registry.entry(&current.0, current.1);
+        assert_eq!(new.download.load(super::Ordering::Relaxed), 0);
+        registry.retire_unused();
+        assert_eq!(registry.retired.download, 0);
+        drop(previous);
+        registry.retire_unused();
+        assert_eq!(registry.retired.download, 42);
+        assert_eq!(registry.entries.len(), 1);
+    }
 
     #[test]
     fn reports_seeded_outbounds_with_their_counters() {

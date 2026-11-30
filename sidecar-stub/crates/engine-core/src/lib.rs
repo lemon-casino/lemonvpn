@@ -14,6 +14,7 @@ mod connections;
 mod control;
 mod crypto;
 mod dns;
+mod dns_local;
 mod dial;
 mod io_budget;
 mod dns_settings;

@@ -13,6 +13,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 mod memory;
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+mod service_install;
+pub mod cpu;
+pub mod local_dns;
+pub mod diagnostics;
+pub mod protocol_cleanup;
 pub mod lan;
 pub mod udp_reply;
 pub mod dns_artifact;

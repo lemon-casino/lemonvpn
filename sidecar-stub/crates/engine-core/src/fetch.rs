@@ -93,6 +93,18 @@ pub(crate) fn get_via_headers(
     };
     download(url, user_agent, max_bytes, &route, headers)
 }
+pub(crate) fn get_via_headers_cancellable(
+    url: &str,
+    user_agent: &str,
+    max_bytes: usize,
+    outbound: &str,
+    headers: &BTreeMap<String, String>,
+    cancel: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<Response, String> {
+    let budget = crate::io_budget::Budget::new(Duration::from_secs(120)).observe(cancel);
+    let _scope = budget.enter();
+    get_via_headers(url, user_agent, max_bytes, outbound, headers)
+}
 pub(crate) fn get_routed(
     url: &str,
     user_agent: &str,
@@ -176,9 +188,7 @@ fn download_inner(
         let mut response = None;
         let mut failure = None;
         for attempt in 0..ATTEMPTS {
-            if crate::runtime::stopping() {
-                return Err("引擎正在退出，下载已取消".into());
-            }
+            check_download()?;
             match once(&url, user_agent, max_bytes, route, &headers, attempt) {
                 Ok(value)
                     if matches!(value.status, 408 | 429 | 500 | 502 | 503 | 504)
@@ -189,19 +199,20 @@ fn download_inner(
                         .and_then(|v| v.parse::<u64>().ok())
                         .unwrap_or(1)
                         .min(2);
-                    std::thread::sleep(Duration::from_secs(delay));
+                    retry_delay(Duration::from_secs(delay))?;
                 }
                 Ok(value) => {
                     response = Some(value);
                     break;
                 }
                 Err(error) => {
+                    check_download()?;
                     let retry = error.retryable;
                     failure = Some(error.message);
                     if !retry || attempt + 1 == ATTEMPTS {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    retry_delay(Duration::from_millis(150))?;
                 }
             }
         }
@@ -239,6 +250,24 @@ fn download_inner(
     }
     Err("下载重定向次数超过上限".into())
 }
+
+fn check_download() -> Result<(), String> {
+    if crate::runtime::stopping() || crate::io_budget::cancelled() {
+        return Err("下载已取消".into());
+    }
+    crate::io_budget::remaining(TIMEOUT)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+fn retry_delay(delay: Duration) -> Result<(), String> {
+    let end = std::time::Instant::now() + delay;
+    while let Some(remaining) = end.checked_duration_since(std::time::Instant::now()) {
+        check_download()?;
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    Ok(())
+}
 fn direct(host: &str, port: u16, attempt: usize) -> io::Result<TcpStream> {
     let ips = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![ip]
@@ -254,6 +283,7 @@ fn direct(host: &str, port: u16, attempt: usize) -> io::Result<TcpStream> {
     let mut error = io::Error::new(io::ErrorKind::NotConnected, "下载连接不可用");
     for index in 0..ips.len().min(8) {
         let ip = ips[(index + attempt) % ips.len()];
+        check_download().map_err(io::Error::other)?;
         match crate::proxy::dial(&ip.to_string(), port) {
             Ok(socket) => return Ok(socket),
             Err(e) => error = e,
@@ -297,10 +327,14 @@ fn once(
     let port = url
         .port_or_known_default()
         .ok_or_else(|| Failure::invalid("下载端口无效"))?;
-    let (mut socket, download_outbound, decision) =
+    let (socket, download_outbound, decision) =
         connect(route, host, port, attempt).map_err(|e| Failure::io("连接下载服务器失败", e))?;
     let transport_error = |label: &str, error: io::Error| {
-        if let Some(decision) = &decision { crate::config::infrastructure_failure(decision, &error); }
+        if !crate::io_budget::cancelled() {
+            if let Some(decision) = &decision {
+                crate::config::infrastructure_failure(decision, &error);
+            }
+        }
         Failure::io(label, error)
     };
     socket
@@ -330,6 +364,30 @@ fn once(
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect::<String>();
     let request=format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n{extra}\r\n");
+    let mut response = if crate::io_budget::scoped() {
+        exchange_http(
+            crate::io_budget::Stream(socket),
+            url,
+            host,
+            &request,
+            max_bytes,
+            transport_error,
+        )?
+    } else {
+        exchange_http(socket, url, host, &request, max_bytes, transport_error)?
+    };
+    response.download_outbound = download_outbound;
+    Ok(response)
+}
+
+fn exchange_http(
+    mut socket: impl Read + Write,
+    url: &url::Url,
+    host: &str,
+    request: &str,
+    max_bytes: usize,
+    transport_error: impl Fn(&str, io::Error) -> Failure,
+) -> Result<Response, Failure> {
     if url.scheme() == "https" {
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| Failure::invalid("下载 TLS 主机名无效"))?;
@@ -347,9 +405,7 @@ fn once(
         stream
             .flush()
             .map_err(|e| transport_error("发送下载请求失败", e))?;
-        let mut response = read_response(&mut stream, max_bytes)?;
-        response.download_outbound = download_outbound;
-        Ok(response)
+        read_response(&mut stream, max_bytes)
     } else {
         socket
             .write_all(request.as_bytes())
@@ -357,9 +413,7 @@ fn once(
         socket
             .flush()
             .map_err(|e| transport_error("发送下载请求失败", e))?;
-        let mut response = read_response(&mut socket, max_bytes)?;
-        response.download_outbound = download_outbound;
-        Ok(response)
+        read_response(&mut socket, max_bytes)
     }
 }
 pub(crate) fn tls_config() -> &'static Arc<ClientConfig> {
@@ -577,4 +631,63 @@ pub fn user_info(response: &Response) -> Option<UserInfo> {
         }
     }
     Some(info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        net::TcpListener,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+
+    #[test]
+    fn cancels_a_stalled_http_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/rules", listener.local_addr().unwrap());
+        let (headers_sent, headers_ready) = mpsc::channel();
+        let (release_server, server_done) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 32\r\n\r\n")
+                .unwrap();
+            headers_sent.send(()).unwrap();
+            let _ = server_done.recv_timeout(Duration::from_secs(5));
+        });
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let token = Arc::clone(&cancelled);
+        let (finished, result) = mpsc::channel();
+        let downloader = thread::spawn(move || {
+            let download = get_via_headers_cancellable(
+                &url,
+                "LemonVPN-Rules/1",
+                1024,
+                "direct",
+                &BTreeMap::new(),
+                token,
+            );
+            let _ = finished.send(download.err());
+        });
+        headers_ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        cancelled.store(true, Ordering::Release);
+        let outcome = result.recv_timeout(Duration::from_secs(2));
+        let _ = release_server.send(());
+        server.join().unwrap();
+        downloader.join().unwrap();
+        assert_eq!(outcome.unwrap().as_deref(), Some("下载已取消"));
+    }
 }

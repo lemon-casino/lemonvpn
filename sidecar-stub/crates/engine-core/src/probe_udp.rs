@@ -4,14 +4,12 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use super::{
-    config, state, Accepted, Members, Outcome, CONNECT_TIMEOUT, DNS_NAME, MAX_MEMBERS_PER_JOB,
+    config, state, Accepted, Outcome, CONNECT_TIMEOUT, DNS_NAME, MAX_MEMBERS_PER_JOB,
     MAX_RESULTS_PER_JOB,
 };
 
 pub(super) fn probe(node: &config::Node, version: &'static str) -> Outcome {
-    let Some(upstream) = config::upstreams().into_iter().next() else {
-        return super::unresolved(version, "dns", "没有配置 DNS 上游".to_owned());
-    };
+    let (upstream_host, upstream_port) = super::dns_probe_target("udp");
     let addresses = match super::addresses(&node.host, version) {
         Ok(addresses) => addresses,
         Err(error) => return super::unresolved(version, "dns", error),
@@ -19,7 +17,7 @@ pub(super) fn probe(node: &config::Node, version: &'static str) -> Outcome {
     let query = super::dns_query(DNS_NAME);
     let mut last = None;
     for address in addresses {
-        if crate::runtime::stopping() {
+        if crate::runtime::stopping() || crate::io_budget::remaining(CONNECT_TIMEOUT).is_err() {
             break;
         }
         let family = if address.is_ipv4() { "ipv4" } else { "ipv6" };
@@ -28,19 +26,17 @@ pub(super) fn probe(node: &config::Node, version: &'static str) -> Outcome {
             let relay = crate::compat::Datagram::open_probe(
                 node,
                 &address.to_string(),
-                &upstream.host,
-                upstream.port,
+                &upstream_host,
+                upstream_port,
             )?;
             relay.send(&query)?;
             let deadline = Instant::now() + CONNECT_TIMEOUT;
             let mut response = [0u8; 4096];
             loop {
-                if crate::runtime::stopping() {
-                    return Err(io::Error::new(io::ErrorKind::Interrupted, "引擎正在退出"));
-                }
+                crate::io_budget::remaining(CONNECT_TIMEOUT)?;
                 match relay.recv(&mut response) {
                     Ok((length, _, port)) => {
-                        if port == upstream.port
+                        if port == upstream_port
                             && length >= 12
                             && response[..2] == query[..2]
                             && response[2] & 0x80 != 0
@@ -79,14 +75,16 @@ pub(super) fn probe(node: &config::Node, version: &'static str) -> Outcome {
             purpose: "dns",
         };
         if outcome.state == "healthy" {
-            crate::group_policy::probe_result(node, "udp", true, outcome.latency);
+            if crate::io_budget::remaining(CONNECT_TIMEOUT).is_ok() {
+                crate::group_policy::probe_result(node, "udp", true, outcome.latency);
+            }
             return outcome;
         }
         last = Some(outcome);
     }
     let outcome =
         last.unwrap_or_else(|| super::unresolved(version, "dns", "节点没有可用地址".to_owned()));
-    if version == "any" {
+    if version == "any" && crate::io_budget::remaining(CONNECT_TIMEOUT).is_ok() {
         crate::group_policy::probe_result(node, "udp", false, None);
     }
     outcome
@@ -126,25 +124,7 @@ pub(super) fn start(
         "group" => {
             let id = super::field(target, "group_id")
                 .ok_or_else(|| (400, "invalid_request", "缺少 group_id".to_owned()))?;
-            let snapshot = config::group_snapshot(&id)
-                .ok_or_else(|| (404, "resource_not_found", "没有这个组".to_owned()))?;
-            let names = match super::members_spec(body)? {
-                Members::Direct | Members::Leaves => snapshot.members,
-                Members::Ids(ids) => {
-                    let names: Vec<String> = ids
-                        .into_iter()
-                        .map(|id| id.strip_prefix("node-").unwrap_or(&id).to_owned())
-                        .collect();
-                    if names.iter().any(|name| !snapshot.members.contains(name)) {
-                        return Err((422, "unsupported_value", "探测成员不在该组内".to_owned()));
-                    }
-                    names
-                }
-            };
-            let nodes = names
-                .iter()
-                .filter_map(|name| config::node(&format!("node-{name}")))
-                .collect();
+            let nodes = super::group_nodes(&id, super::members_spec(body)?)?;
             (id, nodes, true)
         }
         _ => return Err((422, "unsupported_value", "探测只支持 node/group".to_owned())),
@@ -173,21 +153,29 @@ pub(super) fn start(
         .into_iter()
         .filter(|value| transports.iter().any(|chosen| chosen == value))
         .collect();
-    let id = super::create_operation("probe");
-    let operation = id.clone();
-    thread::spawn(move || {
-        let mut rows = Vec::new();
-        for node in nodes {
+    let reservation = if group {
+        format!(
+            "group:{}",
+            target_id.strip_prefix("group-").unwrap_or(&target_id)
+        )
+    } else {
+        format!("node:{}", nodes[0].name)
+    };
+    super::run_probe_job(reservation, move |budget| {
+        let rows = super::probe_members(&nodes, budget, |node| {
+            let mut rows = Vec::new();
             for transport in &transports {
-                if crate::runtime::stopping() {
-                    super::fail_operation(&operation, "cancelled", "引擎正在退出");
-                    return;
+                if budget.remaining().is_err() {
+                    break;
                 }
                 let outcome = if *transport == "udp" {
-                    probe(&node, version)
+                    probe(node, version)
                 } else {
-                    super::probe(&node, "dns", version)
+                    super::probe(node, "dns", version)
                 };
+                if budget.remaining().is_err() {
+                    break;
+                }
                 let node_id = format!("node-{}", node.name);
                 let observed = state::iso8601(SystemTime::now());
                 super::record_network_health(
@@ -204,19 +192,21 @@ pub(super) fn start(
                     &node_id, &node_id, transport, "dns", "dns", warmth, &outcome, &observed,
                 ));
             }
+            rows
+        });
+        if budget.remaining().is_err() {
+            return String::new();
         }
         let after = if group {
             selection(&target_id)
         } else {
             before.clone()
         };
-        let result = format!(
+        format!(
             r#"{{"target":{target},"selection_changed":{{"tcp":{},"udp":{}}},"selection_before":{before},"selection_after":{after},"results":[{}]}}"#,
             before["tcp"] != after["tcp"],
             before["udp"] != after["udp"],
             rows.join(",")
-        );
-        super::finish_operation(&operation, result);
-    });
-    Ok(super::accepted(id, "probe"))
+        )
+    })
 }

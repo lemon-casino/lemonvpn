@@ -21,6 +21,7 @@ const origin = createServer(socket => {
 await new Promise(resolve => origin.listen(0, '127.0.0.1', resolve));
 const target = origin.address().port;
 const engine = spawn(join(root, 'app/src-tauri/binaries/lemonvpn-engine-stub-x86_64-pc-windows-msvc.exe'), [], {
+  stdio: ['ignore', 'ignore', 'pipe'],
   windowsHide: true, env: {...process.env, LEMONVPN_ENGINE_PORT: '0', LEMONVPN_DATA_DIR: folder, LEMONVPN_PARENT_PID: String(process.pid)}
 });
 let logs = '', port;

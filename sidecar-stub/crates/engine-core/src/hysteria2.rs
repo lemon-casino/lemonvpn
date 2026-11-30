@@ -242,13 +242,14 @@ async fn run_job(
         .await
         .map_err(|e| io_err("Hysteria2 连接", e))?;
     let preface = authenticate(&conn, &password).await?;
-    let (mut send, recv) = conn
+    let (mut send, mut recv) = conn
         .open_bi()
         .await
         .map_err(|e| io_err("Hysteria2 目标流", e))?;
     send.write_all(&encode_tcp_request(&target_string(&host, port)))
         .await
         .map_err(|e| io_err("Hysteria2 目标请求", e))?;
+    read_tcp_response(&mut recv).await?;
 
     inner.set_nonblocking(true)?;
     let socket = tokio::net::TcpStream::from_std(inner)?;
@@ -467,6 +468,41 @@ async fn read_varint_stream(recv: &mut quinn::RecvStream) -> io::Result<u64> {
     Ok(value)
 }
 
+async fn read_tcp_response(recv: &mut quinn::RecvStream) -> io::Result<()> {
+    let mut status = [0u8; 1];
+    read_exact(recv, &mut status).await?;
+    let msg_len = read_varint_stream(recv).await?;
+    if msg_len > 4096 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hysteria2 目标响应消息过长",
+        ));
+    }
+    let mut msg = vec![0u8; msg_len as usize];
+    if !msg.is_empty() {
+        read_exact(recv, &mut msg).await?;
+    }
+    let padding_len = read_varint_stream(recv).await?;
+    if padding_len > 65536 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Hysteria2 目标响应填充过长",
+        ));
+    }
+    if padding_len > 0 {
+        skip_bytes(recv, padding_len).await?;
+    }
+    if status[0] != 0 {
+        let text = String::from_utf8_lossy(&msg);
+        return Err(io::Error::other(if text.is_empty() {
+            format!("Hysteria2 目标连接失败 (status={})", status[0])
+        } else {
+            format!("Hysteria2 目标连接失败 (status={}): {text}", status[0])
+        }));
+    }
+    Ok(())
+}
+
 async fn skip_bytes(recv: &mut quinn::RecvStream, mut n: u64) -> io::Result<()> {
     let mut buf = [0u8; 512];
     while n > 0 {
@@ -519,7 +555,18 @@ pub(super) fn read_prefixed_int(
     let mut shift = 0u32;
     loop {
         let b = take(cursor, 1)?[0];
-        value += ((b & 0x7f) as u64) << shift;
+        let term = ((b & 0x7f) as u64).checked_shl(shift).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "QPACK prefixed integer overflow",
+            )
+        })?;
+        value = value.checked_add(term).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "QPACK prefixed integer overflow",
+            )
+        })?;
         if b & 0x80 == 0 {
             return Ok(value);
         }
@@ -1334,6 +1381,8 @@ mod tests {
         let pad_len = read_varint_stream(&mut recv).await.unwrap() as usize;
         let mut pad = vec![0u8; pad_len];
         recv.read_exact(&mut pad).await.unwrap();
+        // Valid Hysteria2 TCP response header: status=0, msg_len=0, padding_len=0.
+        send.write_all(&[0u8, 0u8, 0u8]).await.unwrap();
         let mut data = Vec::new();
         let mut buf = [0u8; 4096];
         loop {
