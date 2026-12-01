@@ -46,10 +46,23 @@ async fn autostart_set(enabled: bool) -> Result<integration::Status, String> {
         .await
         .map_err(|e| e.to_string())?
 }
+#[cfg(windows)]
+fn main_hwnd(app: &tauri::AppHandle) -> isize {
+    app.get_webview_window("main")
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize)
+        .unwrap_or(0)
+}
+#[cfg(not(windows))]
+fn main_hwnd(_app: &tauri::AppHandle) -> isize {
+    0
+}
+
 #[tauri::command]
 async fn windows_service_install(app:tauri::AppHandle)->Result<integration::Status,String>{
     let directory=app.path().resource_dir().map_err(|e|e.to_string())?;
-    tauri::async_runtime::spawn_blocking(move||integration::service_action(&directory,true)).await.map_err(|e|e.to_string())?
+    let hwnd=main_hwnd(&app);
+    tauri::async_runtime::spawn_blocking(move||integration::service_action_with_parent(&directory,true,hwnd)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn windows_service_remove(app:tauri::AppHandle)->Result<integration::Status,String>{
@@ -58,13 +71,14 @@ async fn windows_service_remove(app:tauri::AppHandle)->Result<integration::Statu
         .filter(|engine| engine.status().state == "running" && engine.owned_datapath())
         .map(|engine| engine.port());
     let directory=app.path().resource_dir().map_err(|e|e.to_string())?;
+    let hwnd=main_hwnd(&app);
     tauri::async_runtime::spawn_blocking(move|| {
         if let Some(port)=stop_port {
             if let Err(err)=set_tun(port,false) {
                 eprintln!("lemonvpn: 卸载服务前关闭 TUN 失败: {err}");
             }
         }
-        integration::service_action(&directory,false)
+        integration::service_action_with_parent(&directory,false,hwnd)
     }).await.map_err(|e|e.to_string())?
 }
 

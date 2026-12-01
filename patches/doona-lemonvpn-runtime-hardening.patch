@@ -713,7 +713,23 @@ diff --git a/src/shell/WindowControls.tsx b/src/shell/WindowControls.tsx
 diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
 --- a/src/shell/DesktopControls.tsx
 +++ b/src/shell/DesktopControls.tsx
-@@ -31,11 +31,13 @@ export function DesktopControls() {
+@@ -5,6 +5,7 @@ import {useCapabilities, useTun} from '../store';
+ import {lanAvailable, tunAvailable, useDesktopStatus} from '../store/desktop';
+ import {desktop, hasDesktop, invokeDesktop} from '../desktop';
+ import {getApi} from '../api';
++import {ApiError} from '../api/error';
+ import {useResource} from '../store/resource';
+ import {useAction} from '../store/action';
+ import {href} from './route';
+@@ -20,6 +21,7 @@ export function DesktopControls() {
+   const lan = useResource({key: ['lanSettings'], every: 10000, fetch: signal => api.lanSettings!(signal)}, {enabled: lanUsable});
+   const lanAction = useAction<'set'>({shared: 'lan-settings', rethrow: true});
+   const [proxyBusy, setProxyBusy] = useState(false);
++  const [tunRepairing, setTunRepairing] = useState(false);
+   const [error, setError] = useState<Error | null>(null);
+   const [errorCard, setErrorCard] = useState('tun');
+   useEffect(() => {
+@@ -31,23 +33,45 @@ export function DesktopControls() {
      return () => window.removeEventListener('lemonvpn:desktop-error', receive);
    }, []);
    const changeProxy = async () => {
@@ -728,7 +744,40 @@ diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
      } catch (error) {
        setError(error instanceof Error ? error : new Error(String(error)));
      } finally {
-@@ -64,6 +66,9 @@ export function DesktopControls() {
+       setProxyBusy(false);
+     }
+   };
+   const changeTun = async () => {
++    if (tunRepairing) return;
++    const nextEnabled = !tun.data?.enabled;
+     setErrorCard('tun');
+     setError(null);
+     try {
+-      await tun.set(!tun.data?.enabled);
++      await tun.set(nextEnabled);
+     } catch (error) {
++      if (
++        nextEnabled &&
++        hasDesktop &&
++        error instanceof ApiError &&
++        error.code === 'admin_required'
++      ) {
++        setTunRepairing(true);
++        try {
++          await invokeDesktop('windows_service_install');
++          await tun.set(true);
++          return;
++        } catch (repairError) {
++          setError(repairError instanceof Error ? repairError : new Error(String(repairError)));
++          return;
++        } finally {
++          setTunRepairing(false);
++        }
++      }
+       setError(error instanceof Error ? error : new Error(String(error)));
+     }
+   };
+@@ -64,6 +90,9 @@ export function DesktopControls() {
      }
    };
    if (!proxyUsable && !tunUsable && !lanUsable) return null;
@@ -738,7 +787,16 @@ diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
    return (
      <div className="rp-desktop-controls">
        <div className="rp-desktop-control-grid">
-@@ -123,10 +128,10 @@ export function DesktopControls() {
+@@ -110,7 +139,7 @@ export function DesktopControls() {
+             appearance="plain"
+             className="rp-desktop-toggle"
+             isSelected={tun.data?.enabled === true}
+-            isDisabled={!tun.data || tun.busy}
++            isDisabled={!tun.data || tun.busy || tunRepairing}
+             onPress={() => void changeTun()}
+           >
+             <span className="rp-desktop-toggle-top">
+@@ -123,10 +152,10 @@ export function DesktopControls() {
          )}
        </div>
        {proxy.data?.scope === 'session' && <p className="rp-note">{t('desktop.proxySessionHelp')}</p>}
@@ -865,7 +923,7 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
  import {useT} from '../../i18n';
  import {ApiError} from '../../api/error';
  import {Button, Card, ErrorMessage, InlineAlert, Switch, Toolbar} from '../../ui/ui';
-@@ -25,12 +25,22 @@ export function TunSettingsCard() {
+@@ -25,34 +25,52 @@ export function TunSettingsCard() {
    const [actionError, setActionError] = useState<Error | null>(null);
    const [restarting, setRestarting] = useState(false);
    const [service, setService] = useState<ServiceStatus>();
@@ -893,16 +951,55 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
    if (!available) return null;
  
    const status = tun.data;
-@@ -40,6 +50,8 @@ export function TunSettingsCard() {
-       await tun.set(enabled);
+-  const toggle = async (enabled: boolean) => {
++  const repair = async (enableAfter = false) => {
+     setActionError(null);
++    setRestarting(true);
+     try {
+-      await tun.set(enabled);
++      const next = await invokeDesktop<ServiceStatus>('windows_service_install');
++      setService(next);
++      if (enableAfter) await tun.set(true);
++      tun.refetch();
      } catch (error) {
        setActionError(error instanceof Error ? error : new Error(String(error)));
++      void refreshService();
++    } finally {
++      setRestarting(false);
+     }
+   };
+-  const repair = async (enableAfter = false) => {
++  const toggle = async (enabled: boolean) => {
++    if (enabled && desktopService && service && (!service.service_installed || service.service_update_required)) {
++      await repair(true);
++      return;
++    }
+     setActionError(null);
+-    setRestarting(true);
+     try {
+-      setService(await invokeDesktop<ServiceStatus>('windows_service_install'));
+-      if (enableAfter) await tun.set(true);
+-      tun.refetch();
+-      setRestarting(false);
++      await tun.set(enabled);
+     } catch (error) {
+       setActionError(error instanceof Error ? error : new Error(String(error)));
+-      setRestarting(false);
 +    } finally {
 +      if (desktopService) void refreshService();
      }
    };
-   const repair = async (enableAfter = false) => {
-@@ -100,14 +112,16 @@ export function TunSettingsCard() {
+   const admin = actionError instanceof ApiError && actionError.code === 'admin_required';
+@@ -73,7 +90,7 @@ export function TunSettingsCard() {
+     <Card level={2} title={t(card.titleKey)} titleId={card.headingId}>
+       <span className="rp-label">{t('settings.tunHelp')}</span>
+       <ErrorMessage error={tun.error} onRetry={tun.refetch} />
+-      <ErrorMessage error={actionError} />
++      {actionError && <InlineAlert>{actionError.message}</InlineAlert>}
+       {status?.recovering && <InlineAlert>{status.recovering}</InlineAlert>}
+       <Toolbar>
+         <div className="rp-contents">
+@@ -100,14 +117,16 @@ export function TunSettingsCard() {
            <Toolbar>
              <span className="rp-label">
                {t(
@@ -925,6 +1022,14 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
                {t(service?.service_installed ? 'desktop.serviceRepair' : 'desktop.serviceInstall')}
              </Button>
              {service?.service_installed && (
+@@ -119,6 +138,6 @@ export function TunSettingsCard() {
+           <p className="rp-note">{t('desktop.serviceHelp')}</p>
+         </div>
+       )}
+-      {admin && <InlineAlert>{desktopService ? t('desktop.serviceHelp') : t('settings.tunDesktopHelp')}</InlineAlert>}
++      {admin && !desktopService && <InlineAlert>{t('settings.tunDesktopHelp')}</InlineAlert>}
+     </Card>
+   );
 diff --git a/src/features/settings/nav.ts b/src/features/settings/nav.ts
 --- a/src/features/settings/nav.ts
 +++ b/src/features/settings/nav.ts

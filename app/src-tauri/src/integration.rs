@@ -233,21 +233,60 @@ fn autostart_value() -> Option<String> {
 }
 
 pub fn service_action(resources: &Path, install: bool) -> Result<Status, String> {
+    service_action_with_parent(resources, install, 0)
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> std::path::PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+pub fn service_action_with_parent(
+    resources: &Path,
+    install: bool,
+    parent_hwnd: isize,
+) -> Result<Status, String> {
+    #[cfg(not(windows))]
+    let _ = parent_hwnd;
     #[cfg(windows)]
     unsafe {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{GetExitCodeProcess, WaitForSingleObject},
+            Foundation::{CloseHandle, ERROR_CANCELLED, HWND, S_FALSE, S_OK},
+            System::{
+                Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+                Threading::{GetExitCodeProcess, WaitForSingleObject},
+            },
             UI::{
-                Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+                Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
                 WindowsAndMessaging::SW_HIDE,
             },
         };
-        let executable = resources.join("lemonvpn-service.exe");
-        if !executable.is_file() {
+        let resource_dir = strip_verbatim_prefix(resources);
+        let candidate = resource_dir.join("lemonvpn-service.exe");
+        let executable = if candidate.is_file() {
+            candidate
+        } else if let Some(fallback) = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(strip_verbatim_prefix))
+            .map(|dir| dir.join("lemonvpn-service.exe"))
+            .filter(|path| path.is_file())
+        {
+            fallback
+        } else {
             return Err("安装包缺少 TUN 服务程序".into());
-        }
+        };
+        let work_dir = executable
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or(resource_dir);
         let params = if install {
             format!(
                 "--install --owner-sid {}",
@@ -256,8 +295,27 @@ pub fn service_action(resources: &Path, install: bool) -> Result<Status, String>
         } else {
             "--uninstall".into()
         };
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let hr = CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        );
+        let _com = ComGuard(hr == S_OK || hr == S_FALSE);
+
         let verb = wide("runas");
         let file: Vec<_> = executable
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
+        let dir: Vec<_> = work_dir
             .as_os_str()
             .encode_wide()
             .chain(Some(0))
@@ -265,16 +323,19 @@ pub fn service_action(resources: &Path, install: bool) -> Result<Status, String>
         let parameters = wide(&params);
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of_val(&info) as u32;
-        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.hwnd = parent_hwnd as HWND;
         info.lpVerb = verb.as_ptr();
         info.lpFile = file.as_ptr();
         info.lpParameters = parameters.as_ptr();
+        info.lpDirectory = dir.as_ptr();
         info.nShow = SW_HIDE;
         if ShellExecuteExW(&mut info) == 0 {
-            return Err(format!(
-                "未能完成管理员授权：{}",
-                std::io::Error::last_os_error()
-            ));
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+                return Err("已取消管理员授权，TUN 服务未更新".into());
+            }
+            return Err(format!("未能完成管理员授权：{err}"));
         }
         // The helper owns installation; closing a UAC prompt does not restart the UI.
         let waited =
