@@ -165,9 +165,12 @@ impl InstanceGuard {
         }
     }
 }
-#[cfg(unix)]
 impl Drop for InstanceGuard {
     fn drop(&mut self) {
+        let _ = self._file.seek(SeekFrom::Start(0));
+        let _ = self._file.set_len(0);
+        let _ = self._file.flush();
+        #[cfg(unix)]
         if let Some(activation) = &mut self.activation {
             activation.close_path();
         }
@@ -199,8 +202,8 @@ unsafe extern "system" fn show_owned_window(
     expected_pid: isize,
 ) -> i32 {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        AllowSetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
-        ShowWindow, SW_RESTORE,
+        AllowSetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
     };
     let mut pid = 0;
     GetWindowThreadProcessId(window, &mut pid);
@@ -213,7 +216,14 @@ unsafe extern "system" fn show_owned_window(
         return 1;
     }
     AllowSetForegroundWindow(pid);
-    ShowWindow(window, SW_RESTORE);
+    ShowWindow(
+        window,
+        if IsIconic(window) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        },
+    );
     SetForegroundWindow(window);
     0
 }

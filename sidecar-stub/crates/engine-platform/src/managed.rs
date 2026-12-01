@@ -181,6 +181,21 @@ impl CoreProcess {
             use std::os::unix::process::CommandExt;
             // A dedicated process group lets Drop reach helper children too.
             command.process_group(0);
+            #[cfg(target_os = "linux")]
+            {
+                let parent_pid = unsafe { libc::getpid() };
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                            return Err(io::Error::last_os_error());
+                        }
+                        if libc::getppid() != parent_pid {
+                            libc::raise(libc::SIGKILL);
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         #[cfg(windows)]
         let mut child = Child::spawn(binary, &directory, &file, tun)?;

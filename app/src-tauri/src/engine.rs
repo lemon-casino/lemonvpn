@@ -156,9 +156,29 @@ impl Engine {
                     let logs = Arc::clone(&self.logs);
                     let started = self.started;
                     std::thread::spawn(move || {
-                        for line in BufReader::new(stderr).lines() {
-                            let Ok(line) = line else { break };
-                            push_line(&logs, started, line);
+                        const MAX_LINE_BYTES: usize = 64 * 1024;
+                        let mut reader = BufReader::new(stderr);
+                        let mut buf = Vec::new();
+                        loop {
+                            buf.clear();
+                            match reader
+                                .by_ref()
+                                .take(MAX_LINE_BYTES as u64)
+                                .read_until(b'\n', &mut buf)
+                            {
+                                Ok(0) => break,
+                                Ok(_) => {
+                                    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                                        buf.pop();
+                                    }
+                                    let line = String::from_utf8_lossy(&buf).into_owned();
+                                    push_line(&logs, started, line);
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue
+                                }
+                                Err(_) => break,
+                            }
                         }
                     });
                 }
@@ -206,8 +226,7 @@ impl Engine {
                 } else {
                     // A failed health check must not leave a live child holding
                     // the port while the supervisor starts another process.
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                 }
                 *self.status.lock().unwrap() = status;
             }
@@ -256,8 +275,7 @@ impl Engine {
                 // Kill only the child we spawned. A different process answering
                 // on this port is never sent TUN/API commands or adopted.
                 if let Some(mut child) = self.child.lock().unwrap().take() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child(&mut child);
                 }
                 if matches!(health, Probe::Foreign) {
                     self.owned_datapath.store(false, Ordering::SeqCst);
@@ -407,8 +425,7 @@ impl Engine {
         }
         let _lifecycle = self.lifecycle.lock().unwrap();
         if let Some(mut child) = self.child.lock().unwrap().take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_child(&mut child);
         }
         *self.status.lock().unwrap() = EngineStatus {
             state: "stopped".to_string(),
@@ -614,6 +631,39 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
+}
+
+#[cfg(unix)]
+fn terminate_child(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGTERM: i32 = 15;
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    let pid = child.id() as i32;
+    if pid > 0 {
+        unsafe {
+            kill(pid, SIGTERM);
+        }
+    }
+    let deadline = Instant::now() + Duration::from_millis(2500);
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => break,
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn terminate_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[cfg(windows)]

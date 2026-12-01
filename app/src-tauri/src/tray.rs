@@ -12,7 +12,7 @@ use std::{
 use tauri::{
     image::Image,
     menu::{CheckMenuItem, CheckMenuItemBuilder, MenuBuilder, MenuItem, PredefinedMenuItem},
-    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager,
 };
 pub const TUN_ID: &str = "tray_tun";
@@ -70,13 +70,16 @@ pub fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             if let TrayIconEvent::Click {
-                button: MouseButton::Left,
+                button,
+                button_state,
                 ..
             } = event
             {
-                show_main(tray.app_handle());
+                if button == MouseButton::Left && button_state == MouseButtonState::Up {
+                    show_main(tray.app_handle());
+                }
+                refresh(tray.app_handle());
             }
-            refresh(tray.app_handle());
         })
         .build(app);
     let available = match icon {
@@ -198,29 +201,45 @@ pub fn refresh(app: &tauri::AppHandle) {
                 None
             };
             if !ui.stopped() {
-                let mut last = ui.last.lock().unwrap();
-                if !ui.busy.load(Ordering::Acquire) {
-                    let previous = *last;
-                    let values = (
-                        running && proxy.enabled,
-                        running && proxy.supported,
-                        running
-                            && tun
-                                .as_ref()
-                                .map(|v| v["enabled"].as_bool() == Some(true))
-                                .unwrap_or(previous.is_some_and(|v| v.2)),
-                        running
-                            && tun
-                                .as_ref()
-                                .is_some_and(|v| v["supported"].as_bool() == Some(true)),
-                    );
-                    if last.as_ref() != Some(&values) {
-                        let _ = ui.proxy.set_checked(values.0);
-                        let _ = ui.proxy.set_enabled(values.1);
-                        let _ = ui.tun.set_checked(values.2);
-                        let _ = ui.tun.set_enabled(values.3);
-                        *last = Some(values);
+                let update = {
+                    let mut last = ui.last.lock().unwrap();
+                    if !ui.busy.load(Ordering::Acquire) {
+                        let previous = *last;
+                        let values = (
+                            running && proxy.enabled,
+                            running && proxy.supported,
+                            running
+                                && tun
+                                    .as_ref()
+                                    .map(|v| v["enabled"].as_bool() == Some(true))
+                                    .unwrap_or(previous.is_some_and(|v| v.2)),
+                            running
+                                && tun
+                                    .as_ref()
+                                    .is_some_and(|v| v["supported"].as_bool() == Some(true)),
+                        );
+                        if last.as_ref() != Some(&values) {
+                            *last = Some(values);
+                            Some(values)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
                     }
+                };
+                if let Some(values) = update {
+                    let target = handle.clone();
+                    let _ = handle.run_on_main_thread(move || {
+                        if let Some(ui) = target.try_state::<TrayUi>() {
+                            if !ui.stopped() && !ui.busy.load(Ordering::Acquire) {
+                                let _ = ui.proxy.set_checked(values.0);
+                                let _ = ui.proxy.set_enabled(values.1);
+                                let _ = ui.tun.set_checked(values.2);
+                                let _ = ui.tun.set_enabled(values.3);
+                            }
+                        }
+                    });
                 }
             }
             if ui.stopped() || !ui.refresh_pending.swap(false, Ordering::AcqRel) {
@@ -245,8 +264,8 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
         return;
     }
     {
-        let last = ui.last.lock().unwrap();
-        if let Some(previous) = *last {
+        let previous = *ui.last.lock().unwrap();
+        if let Some(previous) = previous {
             // Native check items toggle on click. Keep the confirmed state while
             // authorization and the engine operation are still in progress.
             let _ = ui.proxy.set_checked(previous.0);

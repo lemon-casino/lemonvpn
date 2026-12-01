@@ -35,9 +35,17 @@ const LOGS_WINDOW: &str = "logs";
 const ENABLE_TUN_ARG: &str = "--enable-tun";
 
 #[tauri::command]
-fn windows_integration_status()->integration::Status {integration::status()}
+async fn windows_integration_status() -> Result<integration::Status, String> {
+    tauri::async_runtime::spawn_blocking(integration::status)
+        .await
+        .map_err(|e| e.to_string())
+}
 #[tauri::command]
-fn autostart_set(enabled:bool)->Result<integration::Status,String>{integration::set_autostart(enabled)}
+async fn autostart_set(enabled: bool) -> Result<integration::Status, String> {
+    tauri::async_runtime::spawn_blocking(move || integration::set_autostart(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
 #[tauri::command]
 async fn windows_service_install(app:tauri::AppHandle)->Result<integration::Status,String>{
     let directory=app.path().resource_dir().map_err(|e|e.to_string())?;
@@ -66,8 +74,10 @@ fn engine_status(engine: tauri::State<'_, Engine>) -> EngineStatus {
 }
 
 #[tauri::command]
-fn engine_logs(engine: tauri::State<'_, Engine>) -> String {
-    engine.logs()
+async fn engine_logs(app: tauri::AppHandle) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || app.state::<Engine>().logs())
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(not(any(target_os="linux",target_os="macos")))]
@@ -98,27 +108,16 @@ fn log_page_ready() {
 
 /// Turns the system proxy on (pointing at this engine) or restores whatever
 /// was configured before it.
-#[cfg(not(any(target_os="linux",target_os="macos")))]
 #[tauri::command]
-fn proxy_set(
-    enabled: bool,
-    engine: tauri::State<'_, Engine>,
-    app:tauri::AppHandle,
-) -> Result<proxy::ProxyStatus, String> {
-    set_system_proxy(&engine, enabled)?;
-    tray::refresh(&app);
-    Ok(proxy_for_port(engine.port()))
-}
-
-#[cfg(any(target_os="linux",target_os="macos"))]
-#[tauri::command]
-async fn proxy_set(enabled:bool,app:tauri::AppHandle)->Result<proxy::ProxyStatus,String> {
-    tauri::async_runtime::spawn_blocking(move|| {
-        let engine=app.state::<Engine>();
-        set_system_proxy(&engine,enabled)?;
+async fn proxy_set(enabled: bool, app: tauri::AppHandle) -> Result<proxy::ProxyStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = app.state::<Engine>();
+        set_system_proxy(&engine, enabled)?;
         tray::refresh(&app);
         Ok(proxy_for_port(engine.port()))
-    }).await.map_err(|e|e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn set_system_proxy(engine: &Engine, enabled: bool) -> Result<(), String> {
@@ -230,39 +229,72 @@ fn show_error(_title: &str, text: &str) {
 /// Restarts the shell elevated. The current process exits so its engine lets go
 /// of the port; the new one waits for the port and turns TUN on.
 #[tauri::command]
-fn tun_relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
+async fn tun_relaunch_as_admin(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let exe = std::env::current_exe().map_err(|err| format!("读取程序路径失败：{err}"))?;
-        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-        let file: Vec<u16> = exe
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        let params: Vec<u16> = format!("{ENABLE_TUN_ARG}\0").encode_utf16().collect();
-        let result = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                verb.as_ptr(),
-                file.as_ptr(),
-                params.as_ptr(),
-                std::ptr::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        let code = result as isize;
-        if code <= 32 {
-            return Err(format!("无法以管理员身份启动（ShellExecuteW 返回 {code}）"));
-        }
-        app.exit(0);
-        Ok(())
+        tauri::async_runtime::spawn_blocking(move || {
+            let exe =
+                std::env::current_exe().map_err(|err| format!("读取程序路径失败：{err}"))?;
+            let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+            let file: Vec<u16> = exe
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let params: Vec<u16> = format!("{ENABLE_TUN_ARG}\0").encode_utf16().collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    params.as_ptr(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            let code = result as isize;
+            if code <= 32 {
+                return Err(format!("无法以管理员身份启动（ShellExecuteW 返回 {code}）"));
+            }
+            app.exit(0);
+            Ok(())
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
     #[cfg(not(windows))]
     {
         let _ = app;
         Err("请在 TUN 模式中安装或修复平台服务，无需以管理员身份重启应用".to_string())
     }
+}
+
+fn open_external_url(url: String) {
+    std::thread::spawn(move || {
+        #[cfg(windows)]
+        {
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+            unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }
+    });
 }
 
 fn show_main(app: &tauri::AppHandle) {
@@ -332,6 +364,7 @@ fn install_events(handle: &tauri::AppHandle) {
 /// window does not depend on doona having a desktop log route (D6).
 fn open_logs(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(LOGS_WINDOW) {
+        let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
         return;
@@ -565,6 +598,12 @@ fn main() {
                         tauri::http::header::CACHE_CONTROL,
                         tauri::http::HeaderValue::from_static("no-store"),
                     );
+                })
+                .on_new_window(|url, _| {
+                    if matches!(url.scheme(), "http" | "https") {
+                        open_external_url(url.to_string());
+                    }
+                    tauri::webview::NewWindowResponse::Deny
                 });
             // Only an explicit smoke run can expose a loopback inspector. The
             // test harness uses the actual packaged WebView and an isolated profile.

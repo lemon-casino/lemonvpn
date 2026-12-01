@@ -699,3 +699,437 @@ diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
 +  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover.",
 +  "rule.ipAutoDetected": "IP detected; matches the destination IP."
  }
+diff --git a/src/shell/WindowControls.tsx b/src/shell/WindowControls.tsx
+--- a/src/shell/WindowControls.tsx
++++ b/src/shell/WindowControls.tsx
+@@ -9,6 +9,7 @@ const act = (action: string) => invokeDesktop<boolean>('window_action', {action}
+ const draggable = (event: MouseEvent<HTMLElement>) =>
+   framelessDesktop &&
+   event.target instanceof Element &&
++  event.currentTarget.contains(event.target) &&
+   !event.target.closest('a, button, input, textarea, select, [contenteditable], [role="button"], [data-window-controls]');
+ 
+ export const titlebarDrag = {
+diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
+--- a/src/shell/DesktopControls.tsx
++++ b/src/shell/DesktopControls.tsx
+@@ -31,11 +31,13 @@ export function DesktopControls() {
+     return () => window.removeEventListener('lemonvpn:desktop-error', receive);
+   }, []);
+   const changeProxy = async () => {
++    if (proxyBusy) return;
+     setProxyBusy(true);
++    setErrorCard('desktop');
+     setError(null);
+     try {
+       await invokeDesktop('proxy_set', {enabled: !proxy.data?.enabled});
+-      proxy.refetch();
++      await proxy.refetch();
+     } catch (error) {
+       setError(error instanceof Error ? error : new Error(String(error)));
+     } finally {
+@@ -64,6 +66,9 @@ export function DesktopControls() {
+     }
+   };
+   if (!proxyUsable && !tunUsable && !lanUsable) return null;
++  const proxyError = proxyUsable ? (proxy.error ?? (proxy.data?.error ? new Error(proxy.data.error) : null)) : null;
++  const activeError = error ?? proxyError ?? (lanUsable ? lan.error : null) ?? (tunUsable ? tun.error : null);
++  const activeErrorCard = error ? errorCard : proxyError ? 'desktop' : lanUsable && lan.error ? 'lan' : 'tun';
+   return (
+     <div className="rp-desktop-controls">
+       <div className="rp-desktop-control-grid">
+@@ -123,10 +128,10 @@ export function DesktopControls() {
+         )}
+       </div>
+       {proxy.data?.scope === 'session' && <p className="rp-note">{t('desktop.proxySessionHelp')}</p>}
+-      {(error || (lanUsable && lan.error) || (tunUsable && tun.error)) && (
++      {activeError && (
+         <div className="rp-desktop-control-error" role="alert">
+-          <span>{(error ?? lan.error ?? tun.error)?.message}</span>
+-          <Link href={href('settings', {card: error ? errorCard : lan.error ? 'lan' : 'tun'})}>{t('nav.settings')}</Link>
++          <span>{activeError.message}</span>
++          <Link href={href('settings', {card: activeErrorCard})}>{t('nav.settings')}</Link>
+         </div>
+       )}
+     </div>
+diff --git a/src/desktop.ts b/src/desktop.ts
+--- a/src/desktop.ts
++++ b/src/desktop.ts
+@@ -16,16 +16,26 @@ export const hasDesktop = !!desktop;
+ export const framelessDesktop = desktop?.platform === 'windows';
+ export const appName = 'LemonVPN';
+ 
++const editableTarget = (event: Event) => {
++  const target = event.target instanceof Element ? event.target : event.target instanceof Node ? event.target.parentElement : null;
++  return !!target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-editor');
++};
++
+ if (hasDesktop && typeof document !== 'undefined') {
+   document.documentElement.classList.add('lemonvpn-desktop');
+   if (framelessDesktop) document.documentElement.classList.add('lemonvpn-frameless');
+-  document.addEventListener('contextmenu', event => event.preventDefault(), {capture: true});
++  // Editing and copying configuration still work; page labels and charts do not acquire browser selections or menus.
++  document.addEventListener(
++    'contextmenu',
++    event => {
++      if (!editableTarget(event)) event.preventDefault();
++    },
++    {capture: true}
++  );
+   document.addEventListener(
+     'selectstart',
+     event => {
+-      const target = event.target instanceof Element ? event.target : event.target instanceof Node ? event.target.parentElement : null;
+-      // Editing and copying configuration still work; page labels and charts do not acquire browser selections.
+-      if (!target?.closest('input, textarea, [contenteditable]:not([contenteditable="false"]), .cm-editor')) event.preventDefault();
++      if (!editableTarget(event)) event.preventDefault();
+     },
+     {capture: true}
+   );
+diff --git a/src/features/settings/Settings.tsx b/src/features/settings/Settings.tsx
+--- a/src/features/settings/Settings.tsx
++++ b/src/features/settings/Settings.tsx
+@@ -98,7 +98,7 @@ export function Settings({query}: PageProps) {
+     dialogBlocked,
+     dialogDiscards,
+     deleteHelp
+-  } = useSettingsPage(hasDesktop ? '' : query);
++  } = useSettingsPage(query);
+   const profileFormId = useId();
+   const mirrorHelpId = useId();
+   const countryFlagsHelpId = useId();
+diff --git a/src/features/settings/useBackendForm.ts b/src/features/settings/useBackendForm.ts
+--- a/src/features/settings/useBackendForm.ts
++++ b/src/features/settings/useBackendForm.ts
+@@ -12,6 +12,7 @@ import {readSettings} from '../../shell/preferences';
+ import {useDraftGuard} from '../../shell/draft';
+ import {parseHash, replaceAddress, replaceRoute} from '../../shell/route';
+ import {defaultRoute, type RoutePath} from '../../shell/routes';
++import {hasDesktop} from '../../desktop';
+ import {useConnectionTest} from './connectionTest';
+ import {cardHeadingId} from './nav';
+ import type {ConnectionDocs} from './view';
+@@ -49,7 +50,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+   const [lastQuery, setLastQuery] = useState<string | null>(null);
+   if (lastQuery !== query) {
+     setLastQuery(query);
+-    const pair = readPairing(query);
++    const pair = hasDesktop ? null : readPairing(query);
+     if (pair) {
+       setPaired(true);
+       setApi(pair.api);
+@@ -58,6 +59,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+     }
+   }
+   useEffect(() => {
++    if (hasDesktop) return;
+     const params = new URLSearchParams(query);
+     if (params.has('api')) {
+       params.delete('api');
+@@ -108,7 +110,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+       clearTimeout(stop);
+     };
+   }, [card, field]);
+-  const params = new URLSearchParams(query);
++  const params = new URLSearchParams(hasDesktop ? '' : query);
+   const loginProfile = params.get('profile');
+   const [changedLogin, setChangedLogin] = useState(false);
+   const loginApi = params.get('endpoint');
+@@ -126,7 +128,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+   }, [cancelProbe]);
+   // A pairing link drops the test in flight; its result was cleared with the pairing.
+   useLayoutEffect(() => {
+-    if (readPairing(query)) cancelProbe();
++    if (!hasDesktop && readPairing(query)) cancelProbe();
+   }, [query, cancelProbe]);
+   // How the backend in the address field signs in, as its public discovery says: read for the saved backend when the
+   // page opens and again by each connection test. A password backend has no bearer to paste, so its field is hidden.
+diff --git a/src/store/runtime.ts b/src/store/runtime.ts
+--- a/src/store/runtime.ts
++++ b/src/store/runtime.ts
+@@ -86,7 +86,7 @@ export function useTun(enabled = true) {
+   const api = getApi();
+   const resource = useResource({key: ['tun'], fetch: signal => api.tun(signal)}, {enabled});
+   const {refetch} = resource;
+-  const {busy, run} = useAction<'set'>({rethrow: true});
++  const {busy, run} = useAction<'set'>({rethrow: true, shared: 'tun'});
+   const set = useCallback(
+     (next: boolean) =>
+       run('set', async signal => {
+diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSettings.tsx
+--- a/src/features/settings/TunSettings.tsx
++++ b/src/features/settings/TunSettings.tsx
+@@ -1,4 +1,4 @@
+-import {useEffect, useState} from 'react';
++import {useCallback, useEffect, useState} from 'react';
+ import {useT} from '../../i18n';
+ import {ApiError} from '../../api/error';
+ import {Button, Card, ErrorMessage, InlineAlert, Switch, Toolbar} from '../../ui/ui';
+@@ -25,12 +25,22 @@ export function TunSettingsCard() {
+   const [actionError, setActionError] = useState<Error | null>(null);
+   const [restarting, setRestarting] = useState(false);
+   const [service, setService] = useState<ServiceStatus>();
+-  useEffect(() => {
+-    if (desktopService)
+-      void invokeDesktop<ServiceStatus>('windows_integration_status')
+-        .then(setService)
+-        .catch(() => undefined);
++  const refreshService = useCallback(async (isActive: () => boolean = () => true) => {
++    if (!desktopService) return;
++    try {
++      const status = await invokeDesktop<ServiceStatus>('windows_integration_status');
++      if (isActive()) setService(status);
++    } catch {
++      // Ignore transient desktop status lookup errors; the controls stay usable.
++    }
+   }, []);
++  useEffect(() => {
++    let active = true;
++    void refreshService(() => active);
++    return () => {
++      active = false;
++    };
++  }, [refreshService]);
+   if (!available) return null;
+ 
+   const status = tun.data;
+@@ -40,6 +50,8 @@ export function TunSettingsCard() {
+       await tun.set(enabled);
+     } catch (error) {
+       setActionError(error instanceof Error ? error : new Error(String(error)));
++    } finally {
++      if (desktopService) void refreshService();
+     }
+   };
+   const repair = async (enableAfter = false) => {
+@@ -100,14 +112,16 @@ export function TunSettingsCard() {
+           <Toolbar>
+             <span className="rp-label">
+               {t(
+-                service?.service_update_required
+-                  ? 'desktop.serviceUpdateRequired'
+-                  : service?.service_installed
+-                    ? 'desktop.serviceInstalled'
+-                    : 'desktop.serviceMissing'
++                !service
++                  ? 'ui.loading'
++                  : service.service_update_required
++                    ? 'desktop.serviceUpdateRequired'
++                    : service.service_installed
++                      ? 'desktop.serviceInstalled'
++                      : 'desktop.serviceMissing'
+               )}
+             </span>
+-            <Button isPending={restarting} isDisabled={tun.busy || status?.enabled === true} onPress={() => void repair(admin)}>
++            <Button isPending={restarting} isDisabled={!service || tun.busy || status?.enabled === true} onPress={() => void repair(admin)}>
+               {t(service?.service_installed ? 'desktop.serviceRepair' : 'desktop.serviceInstall')}
+             </Button>
+             {service?.service_installed && (
+diff --git a/src/features/settings/nav.ts b/src/features/settings/nav.ts
+--- a/src/features/settings/nav.ts
++++ b/src/features/settings/nav.ts
+@@ -80,7 +80,14 @@ type SettingsFieldId =
+   | 'geodataAutoUpdate'
+   | 'geodataUpdate'
+   | 'geodataReset';
+-type SettingsField = {id: SettingsFieldId; card: SettingsCardId; labelKey: Key; aliases?: readonly string[]; sources?: true};
++type SettingsField = {
++  id: SettingsFieldId;
++  card: SettingsCardId;
++  labelKey: Key;
++  aliases?: readonly string[];
++  sources?: true;
++  target?: {route: 'rules'; params: Record<string, string>};
++};
+ export const settingsFields: ReadonlyArray<SettingsField> = [
+   {id: 'profile', card: 'backend', labelKey: 'settings.profile'},
+   {id: 'addProfile', card: 'backend', labelKey: 'settings.addProfile'},
+@@ -108,13 +115,13 @@ export const settingsFields: ReadonlyArray<SettingsField> = [
+   {id: 'probeFamily', card: 'probes', labelKey: 'settings.probeFamily', aliases: ['ipv4', 'ipv6']},
+   {id: 'probeWarmth', card: 'probes', labelKey: 'settings.probeWarmth'},
+   {id: 'probeMembers', card: 'probes', labelKey: 'settings.probeMembers'},
+-  {id: 'geodataSource', card: 'geodata', labelKey: 'settings.geodataSource', sources: true},
+-  {id: 'geodataCustomUrls', card: 'geodata', labelKey: 'settings.geodataCustomUrls', sources: true},
+-  {id: 'geodataRoute', card: 'geodata', labelKey: 'settings.geodataRoute', sources: true},
+-  {id: 'geodataChecksum', card: 'geodata', labelKey: 'settings.geodataVerifyChecksum', sources: true},
+-  {id: 'geodataAutoUpdate', card: 'geodata', labelKey: 'settings.geodataAutoUpdate', sources: true},
+-  {id: 'geodataUpdate', card: 'geodata', labelKey: 'settings.geodataUpdateNow'},
+-  {id: 'geodataReset', card: 'geodata', labelKey: 'settings.geodataReset'}
++  {id: 'geodataSource', card: 'geodata', labelKey: 'settings.geodataSource', sources: true, target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataCustomUrls', card: 'geodata', labelKey: 'settings.geodataCustomUrls', sources: true, target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataRoute', card: 'geodata', labelKey: 'settings.geodataRoute', sources: true, target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataChecksum', card: 'geodata', labelKey: 'settings.geodataVerifyChecksum', sources: true, target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataAutoUpdate', card: 'geodata', labelKey: 'settings.geodataAutoUpdate', sources: true, target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataUpdate', card: 'geodata', labelKey: 'settings.geodataUpdateNow', target: {route: 'rules', params: {tab: 'geo'}}},
++  {id: 'geodataReset', card: 'geodata', labelKey: 'settings.geodataReset', target: {route: 'rules', params: {tab: 'geo'}}}
+ ];
+ 
+ // The runtime card's field labels by runtime settings field, for the card and for search; the card shows the fields
+diff --git a/src/shell/search/view.ts b/src/shell/search/view.ts
+--- a/src/shell/search/view.ts
++++ b/src/shell/search/view.ts
+@@ -101,14 +101,15 @@ export function settingsEntries(capabilities: Capabilities | undefined, t: Trans
+   return [...settingsFields.filter(field => !field.sources || sources), ...runtimeFields].flatMap(field => {
+     const card = cards.get(field.card);
+     if (!card) return [];
++    const target = 'target' in field ? field.target : undefined;
+     return [
+       entry(
+         [...labels(t, field.labelKey), ...(field.aliases ?? [])],
+         `setting:${field.id}`,
+         t(field.labelKey),
+         t(card.titleKey),
+-        'settings',
+-        within('', {card: field.card, field: field.id})
++        target ? target.route : 'settings',
++        within('', target ? target.params : {card: field.card, field: field.id})
+       )
+     ];
+   });
+diff --git a/src/shell/search/view.test.ts b/src/shell/search/view.test.ts
+--- a/src/shell/search/view.test.ts
++++ b/src/shell/search/view.test.ts
+@@ -259,7 +259,11 @@ describe('settings, features and aliases', () => {
+     expect(settings.map(hit => hit.id).sort()).toEqual(ids.map(id => `setting:${id}`).sort());
+     for (const field of settingsFields) {
+       const hit = settings.find(item => item.id === `setting:${field.id}`)!;
+-      expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
++      if (field.target) {
++        expect([hit.route, new URLSearchParams(hit.query).get('tab')]).toEqual([field.target.route, field.target.params.tab]);
++      } else {
++        expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
++      }
+     }
+   });
+ 
+diff --git a/src/features/settings/LanSettings.tsx b/src/features/settings/LanSettings.tsx
+--- a/src/features/settings/LanSettings.tsx
++++ b/src/features/settings/LanSettings.tsx
+@@ -66,7 +66,13 @@ export function LanSettingsCard() {
+   if (settings && !choices.some(choice => choice.id === settings.bind_address)) choices.push({id: settings.bind_address, label: settings.bind_address});
+   return (
+     <Card level={2} title={t('lan.title')} titleId="settings-lan" note={t('lan.scope')}>
+-      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
++      <ErrorMessage
++        error={resource.error ?? action.error}
++        onRetry={() => {
++          action.setError(null);
++          resource.refetch();
++        }}
++      />
+       {!settings || !data ? (
+         <Empty>{t('ui.loading')}</Empty>
+       ) : (
+@@ -139,6 +145,7 @@ export function LanSettingsCard() {
+               isDisabled={busy}
+               onPress={() => {
+                 setDraft(null);
++                action.setError(null);
+                 guard.clear();
+                 resource.refetch();
+               }}
+diff --git a/src/features/dns/FakeIpSettings.tsx b/src/features/dns/FakeIpSettings.tsx
+--- a/src/features/dns/FakeIpSettings.tsx
++++ b/src/features/dns/FakeIpSettings.tsx
+@@ -78,7 +78,13 @@ export function FakeIpSettings() {
+   const filterError = filters.length > 256 ? t('dns.fakeIpFilterError') : undefined;
+   return (
+     <Card title={t('dns.fakeIpTitle')} note={t('dns.fakeIpScope')}>
+-      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
++      <ErrorMessage
++        error={resource.error ?? action.error}
++        onRetry={() => {
++          action.setError(null);
++          resource.refetch();
++        }}
++      />
+       {!settings || !data ? (
+         <Empty>{t('ui.loading')}</Empty>
+       ) : (
+@@ -158,6 +164,7 @@ export function FakeIpSettings() {
+               isDisabled={busy || !draft}
+               onPress={() => {
+                 setDraft(null);
++                action.setError(null);
+                 guard.clear();
+                 resource.refetch();
+               }}
+diff --git a/src/features/overview/desktopView.ts b/src/features/overview/desktopView.ts
+--- a/src/features/overview/desktopView.ts
++++ b/src/features/overview/desktopView.ts
+@@ -35,7 +35,7 @@ export function desktopDatapathFields(status: DesktopStatus, proxy: DesktopProxy
+   return [
+     [t('desktop.mode'), mode],
+     [t('desktop.mixed'), status.mixed.address ?? '—'],
+-    [t('desktop.systemProxy'), !proxy ? '—' : proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
++    [t('desktop.systemProxy'), !proxy ? '—' : proxy.supported === false || proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
+     [t('desktop.tun'), status.tun.supported === false ? t('ov.unavailable') : t(status.tun.enabled ? 'desktop.enabled' : 'desktop.disabled')],
+     ...(status.tun.enabled
+       ? ([
+diff --git a/src/api/client.ts b/src/api/client.ts
+--- a/src/api/client.ts
++++ b/src/api/client.ts
+@@ -245,23 +245,25 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+     while (true) {
+       await wait(delay, signal);
+       let response: Response;
++      let operation: OperationState;
+       try {
+         response = await send(url, {headers, cache: 'no-store', signal});
++        if (!response.ok) {
++          const error = await responseError(response);
++          // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
++          if (!error.transient) throw error;
++          dropped = 0;
++          delay = error.retryAfter!;
++          continue;
++        }
++        operation = await response.json();
+         dropped = 0;
+       } catch (error) {
+-        // A dropped connection says nothing about the accepted operation; ask again a few times before giving up.
+-        if (signal?.aborted || ++dropped > 3) throw error;
++        // Definitive HTTP errors fail immediately; dropped connections or truncated bodies ask again before giving up.
++        if (signal?.aborted || (error instanceof ApiError && error.status > 0 && !error.transient) || ++dropped > 3) throw error;
+         delay = Math.min(delay * 2, 30);
+         continue;
+       }
+-      if (!response.ok) {
+-        const error = await responseError(response);
+-        // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
+-        if (!error.transient) throw error;
+-        delay = error.retryAfter!;
+-        continue;
+-      }
+-      const operation: OperationState = await response.json();
+       if (operationDone(operation.status)) return operation;
+       delay = retryAfter(response);
+     }
+@@ -307,11 +309,13 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+             throw error;
+           }
+           if (!response.body) throw clientError(response.status, 'empty_stream', 'Response has no event stream', 'ui.errNoStream');
++          let sawReady = false;
+           await readSse(
+             response.body,
+             frame => {
+               if (frame.id !== undefined) cursor = frame.id;
+               if (frame.event === 'stream.ready') {
++                sawReady = true;
+                 backoff = 1;
+                 onConnectionChange?.(true);
+               }
+@@ -329,7 +333,12 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+             alive
+           );
+           onConnectionChange?.(false);
+-          await wait(retryAfter(response), signal);
++          if (sawReady) {
++            await wait(retryAfter(response), signal);
++          } else {
++            await wait(Math.max(backoff, retryAfter(response)), signal);
++            backoff = Math.min(backoff * 2, 30);
++          }
+         } catch (error) {
+           if (signal?.aborted) throw error;
+           // An oversized frame would arrive again on resuming, so it ends the stream like a definitive 4xx.
