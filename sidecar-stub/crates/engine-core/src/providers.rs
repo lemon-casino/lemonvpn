@@ -337,7 +337,7 @@ fn unix_field(value: &str) -> Option<SystemTime> {
     value
         .parse::<u64>()
         .ok()
-        .map(|seconds| UNIX_EPOCH + Duration::from_secs(seconds))
+        .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)))
 }
 
 fn number(value: Option<u64>) -> String {
@@ -651,6 +651,14 @@ pub fn one(id: &str) -> Option<String> {
         .map(provider_json)
 }
 
+fn redact_url(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(format!("{}/…", parsed.origin().ascii_serialization()))
+}
+
 fn provider_json(provider: &Provider) -> String {
     let traffic = match &provider.traffic {
         Some(traffic) => format!(
@@ -680,7 +688,8 @@ fn provider_json(provider: &Provider) -> String {
         provider
             .url
             .as_deref()
-            .map(json::quoted)
+            .and_then(redact_url)
+            .map(|value| json::quoted(&value))
             .unwrap_or_else(|| "null".to_owned()),
         active_nodes(provider).count(),
         timestamp(provider.updated_at.filter(|time| *time > UNIX_EPOCH)),
@@ -835,6 +844,13 @@ pub fn update(id: &str, body: &str) -> Result<String, (u16, &'static str, String
         .iter()
         .position(|provider| provider.name == id)
         .ok_or_else(|| (404, "resource_not_found", "订阅不存在".to_owned()))?;
+    if providers[index].kind != "subscription" {
+        return Err((
+            422,
+            "unsupported_value",
+            "只有订阅可以修改设置".to_owned(),
+        ));
+    }
     if providers[index].refreshing {
         return Err((
             409,
@@ -962,11 +978,15 @@ pub(crate) fn remove_provider_checked(
     let after = collect_nodes(&store, existing);
     // A duplicate title can acquire another ID when an earlier source is removed.
     // Refuse that ambiguous write rather than silently redirecting references.
-    let unchanged = before
+    let remaining: Vec<_> = before
         .iter()
         .filter(|n| n.provider.as_deref() != Some(id))
-        .zip(&after)
-        .all(|(a, b)| a.name == b.name && a.link == b.link && a.provider == b.provider);
+        .collect();
+    let unchanged = remaining.len() == after.len()
+        && remaining
+            .iter()
+            .zip(&after)
+            .all(|(a, b)| a.name == b.name && a.link == b.link && a.provider == b.provider);
     if !unchanged {
         *store = previous;
         return Err((

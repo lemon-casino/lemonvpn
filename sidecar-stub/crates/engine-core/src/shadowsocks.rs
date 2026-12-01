@@ -57,15 +57,23 @@ pub fn ss(
     let send_key =
         crypto::hkdf_sha1(&send_salt, &master_key, SS_SUBKEY_INFO, key_len).map_err(invalid)?;
     let addr = encode_addr(host, port);
+    let mut send_nonce = [0u8; NONCE_LEN];
+    let sealed_addr = seal_chunks(cipher, &send_key, &mut send_nonce, &addr)?;
+    let mut preface = Vec::with_capacity(send_salt.len() + sealed_addr.len());
+    preface.extend_from_slice(&send_salt);
+    preface.extend_from_slice(&sealed_addr);
 
-    // No handshake bytes: the salt is the stream's first write, and the
-    // server answers only after the first payload chunk, so both timeouts
-    // are the pump's from the start.
-    let sock = crate::proxy::dial(node_host, node_port)?;
+    // Send the salt and target address eagerly so server-speaks-first
+    // protocols (SSH, SMTP, MySQL, FTP) do not deadlock waiting for the
+    // client's first write.
+    let mut sock = crate::proxy::dial(node_host, node_port)?;
+    sock.set_write_timeout(Some(Duration::from_secs(10)))?;
+    sock.write_all(&preface)?;
+    sock.flush()?;
     sock.set_read_timeout(Some(HANDSHAKE_TIMEOUT))?;
     sock.set_write_timeout(None)?;
     tunnel::bridge(SsStream::new(
-        sock, cipher, master_key, send_salt, send_key, addr, key_len,
+        sock, cipher, master_key, send_key, send_nonce, key_len,
     ))
 }
 
@@ -145,12 +153,8 @@ struct SsStream {
     sock: TcpStream,
     cipher: Aead,
     master_key: Vec<u8>,
-    send_salt: Vec<u8>,
     send_key: Vec<u8>,
     send_nonce: [u8; NONCE_LEN],
-    addr: Vec<u8>,
-    /// The salt + first `addr || data` chunk go out with the first write.
-    unsalted: bool,
     recv_salt: Vec<u8>,
     salt_got: usize,
     recv_key: Vec<u8>,
@@ -169,20 +173,16 @@ impl SsStream {
         sock: TcpStream,
         cipher: Aead,
         master_key: Vec<u8>,
-        send_salt: Vec<u8>,
         send_key: Vec<u8>,
-        addr: Vec<u8>,
+        send_nonce: [u8; NONCE_LEN],
         key_len: usize,
     ) -> Self {
         Self {
             sock,
             cipher,
             master_key,
-            send_salt,
             send_key,
-            send_nonce: [0; NONCE_LEN],
-            addr,
-            unsalted: true,
+            send_nonce,
             recv_salt: vec![0u8; key_len],
             salt_got: 0,
             recv_key: Vec::new(),
@@ -219,7 +219,12 @@ impl Read for SsStream {
             }
             if !self.recv_ready {
                 match self.sock.read(&mut self.recv_salt[self.salt_got..]) {
-                    Ok(0) => return Ok(0),
+                    Ok(0) => {
+                        if self.salt_got > 0 {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        return Ok(0);
+                    }
                     Ok(n) => self.salt_got += n,
                     Err(err) => return Err(err),
                 }
@@ -238,8 +243,14 @@ impl Read for SsStream {
             }
             if self.len_got < self.len_buf.len() && self.chunk.is_empty() {
                 match self.sock.read(&mut self.len_buf[self.len_got..]) {
-                    // The server half-closed after its data — end of stream.
-                    Ok(0) => return Ok(0),
+                    // The server half-closed after its data — end of stream
+                    // only when not mid-length.
+                    Ok(0) => {
+                        if self.len_got > 0 {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
+                        return Ok(0);
+                    }
                     Ok(n) => self.len_got += n,
                     Err(err) => return Err(err),
                 }
@@ -251,6 +262,9 @@ impl Read for SsStream {
                 increment_nonce(&mut self.recv_nonce);
                 self.len_got = 0;
                 let payload_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                if payload_len == 0 || payload_len > CHUNK_MAX_LEN {
+                    return Err(invalid(format!("Shadowsocks 响应块长度无效 {payload_len}")));
+                }
                 self.chunk = vec![0u8; payload_len + TAG_LEN];
                 self.chunk_got = 0;
             }
@@ -278,18 +292,6 @@ impl Read for SsStream {
 
 impl Write for SsStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.unsalted {
-            self.unsalted = false;
-            let mut first = Vec::with_capacity(self.addr.len() + buf.len());
-            first.extend_from_slice(&self.addr);
-            first.extend_from_slice(buf);
-            let sealed = seal_chunks(self.cipher, &self.send_key, &mut self.send_nonce, &first)?;
-            let mut out = Vec::with_capacity(self.send_salt.len() + sealed.len());
-            out.extend_from_slice(&self.send_salt);
-            out.extend_from_slice(&sealed);
-            self.sock.write_all(&out)?;
-            return Ok(buf.len());
-        }
         let sealed = seal_chunks(self.cipher, &self.send_key, &mut self.send_nonce, buf)?;
         self.sock.write_all(&sealed)?;
         Ok(buf.len())
@@ -383,29 +385,36 @@ mod tests {
             let subkey = crypto::hkdf_sha1(&salt, &master, SS_SUBKEY_INFO, 16).unwrap();
             let mut nonce = [0u8; NONCE_LEN];
 
-            let mut len_field = [0u8; 2 + TAG_LEN];
-            sock.read_exact(&mut len_field).unwrap();
-            let len_plain =
-                crypto::open(Aead::Aes128Gcm, &subkey, &nonce, &len_field).unwrap();
-            increment_nonce(&mut nonce);
-            let payload_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
-            let mut body = vec![0u8; payload_len + TAG_LEN];
-            sock.read_exact(&mut body).unwrap();
-            let first = crypto::open(Aead::Aes128Gcm, &subkey, &nonce, &body).unwrap();
-            increment_nonce(&mut nonce);
-            // first = ATYP(0x03) len(11) "example.com" port(2 BE) || data
+            let read_chunk = |sock: &mut TcpStream, nonce: &mut [u8; NONCE_LEN]| {
+                let mut len_field = [0u8; 2 + TAG_LEN];
+                sock.read_exact(&mut len_field).unwrap();
+                let len_plain =
+                    crypto::open(Aead::Aes128Gcm, &subkey, nonce, &len_field).unwrap();
+                increment_nonce(nonce);
+                let payload_len = u16::from_be_bytes([len_plain[0], len_plain[1]]) as usize;
+                let mut body = vec![0u8; payload_len + TAG_LEN];
+                sock.read_exact(&mut body).unwrap();
+                let plain = crypto::open(Aead::Aes128Gcm, &subkey, nonce, &body).unwrap();
+                increment_nonce(nonce);
+                plain
+            };
+            let first = read_chunk(&mut sock, &mut nonce);
+            // first = ATYP(0x03) len(11) "example.com" port(2 BE) [|| data]
             assert_eq!(first[0], ATYP_DOMAIN);
             assert_eq!(first[1], 11);
             assert_eq!(&first[2..13], b"example.com");
             assert_eq!(&first[13..15], &443u16.to_be_bytes());
-            let data = &first[15..];
+            let mut data = first[15..].to_vec();
+            while data.len() < 5 {
+                data.extend_from_slice(&read_chunk(&mut sock, &mut nonce));
+            }
             assert_eq!(data, b"hello");
 
             let reply_salt = crypto::random_vec(16);
             sock.write_all(&reply_salt).unwrap();
             let reply_key = crypto::hkdf_sha1(&reply_salt, &master, SS_SUBKEY_INFO, 16).unwrap();
             let mut reply_nonce = [0u8; NONCE_LEN];
-            sock.write_all(&seal_chunks(Aead::Aes128Gcm, &reply_key, &mut reply_nonce, data).unwrap())
+            sock.write_all(&seal_chunks(Aead::Aes128Gcm, &reply_key, &mut reply_nonce, &data).unwrap())
                 .unwrap();
             sock.flush().unwrap();
             // Drain so the close stays graceful on Windows.

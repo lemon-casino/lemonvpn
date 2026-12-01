@@ -73,7 +73,7 @@ pub(crate) struct Egress {
     guards: Vec<Guard>,
     revision: u64,
     pub routes: Routes,
-    checked: std::time::Instant,
+    checked: Option<std::time::Instant>,
 }
 fn same(a: &Route, b: &Route) -> bool {
     a.ipv6 == b.ipv6 && a.interface == b.interface && a.gateway == b.gateway
@@ -84,7 +84,7 @@ impl Egress {
             guards: Vec::new(),
             revision: 0,
             routes: Routes::default(),
-            checked: std::time::Instant::now() - std::time::Duration::from_secs(10),
+            checked: None,
         };
         state.refresh()?;
         if !state.routes.any() {
@@ -98,7 +98,9 @@ impl Egress {
     pub fn refresh(&mut self) -> io::Result<bool> {
         let snapshot = network::snapshot(false)?;
         if snapshot.revision == self.revision
-            && self.checked.elapsed() < std::time::Duration::from_secs(2)
+            && self
+                .checked
+                .is_some_and(|c| c.elapsed() < std::time::Duration::from_secs(2))
         {
             return Ok(false);
         }
@@ -138,7 +140,7 @@ impl Egress {
         let changed = repaired || self.revision != snapshot.revision;
         self.revision = snapshot.revision;
         self.routes = snapshot.routes;
-        self.checked = std::time::Instant::now();
+        self.checked = Some(std::time::Instant::now());
         Ok(changed)
     }
 }

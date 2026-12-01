@@ -13,7 +13,7 @@ fn project(condition: &crate::config::Condition) -> Result<Vec<String>, String> 
         C::DomainKeyword(v) => Ok(vec![format!("DOMAIN-KEYWORD,{v}")]),
         C::DomainPattern(p) => Ok(vec![format!("DOMAIN-REGEX,{}", p.text())]),
         C::GeoSite(set) => set.projection(),
-        C::RuleSet(set) if set.set.domain_only => Ok(set.set.projection.clone()),
+        C::RuleSet(set) if set.set.can_project() => Ok(set.set.projection.clone()),
         C::Any(parts) => {
             let mut lines = Vec::new();
             for c in parts {

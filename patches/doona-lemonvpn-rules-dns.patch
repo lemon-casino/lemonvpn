@@ -1649,7 +1649,7 @@ new file mode 100644
 +  const drag = useRef('');
 +  const rows = model.data?.document[kind] ?? [];
 +  const add = () => {
-+    const base = {id: resourceId(), name: '', enabled: true};
++    const base = {id: resourceId(), name: ''};
 +    const condition = initialCondition ?? 'domain(suffix: example.com)';
 +    const row =
 +      kind === 'providers'
@@ -1659,8 +1659,8 @@ new file mode 100644
 +          : kind === 'pools'
 +            ? {...base, members: [], strategy: 'fallback'}
 +            : kind === 'policies'
-+              ? {...base, condition, pool: model.data?.document.pools[0]?.id ?? '', address_mode: 'inherit'}
-+              : {...base, condition, outbound: 'direct'};
++              ? {...base, enabled: true, condition, pool: model.data?.document.pools[0]?.id ?? '', address_mode: 'inherit'}
++              : {...base, enabled: true, condition, outbound: 'direct'};
 +    setEditing(row);
 +  };
 +  const reorder = (id: string, before: string) => {

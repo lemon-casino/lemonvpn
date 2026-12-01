@@ -364,6 +364,10 @@ fn lookup_kind(
             Ok(reply) => {
                 match parse_response(&reply.wire) {
                     Ok((status, answers)) => {
+                        if !matches!(status.as_str(), "NOERROR" | "NXDOMAIN") {
+                            last = format!("{kind} {status}，未返回地址");
+                            continue;
+                        }
                         let addresses: Vec<IpAddr> = answers
                             .into_iter()
                             .filter(|a| a.kind == kind)

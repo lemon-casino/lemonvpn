@@ -11,7 +11,54 @@ fn tool(name: &str) -> Option<PathBuf> {
         .map(|p| Path::new(p).join(name))
         .find(|p| p.is_file())
 }
+struct StatusFile(PathBuf);
+impl StatusFile {
+    fn create() -> io::Result<Self> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        let uid = unsafe { geteuid() };
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| {
+                path.is_absolute()
+                    && std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                        meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid
+                    })
+            })
+            .unwrap_or_else(std::env::temp_dir);
+        let pid = std::process::id();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16u32 {
+            let path = base.join(format!("lemonvpn-auth-{pid}-{stamp}-{attempt}.status"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+            {
+                Ok(_) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "无法创建授权状态文件",
+        ))
+    }
+}
+impl Drop for StatusFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
 pub fn authorize(executable: &Path, args: &[String]) -> io::Result<()> {
+    let mut status_file: Option<StatusFile> = None;
     let mut command = if let Some(pkexec) = tool("pkexec") {
         let mut command = Command::new(pkexec);
         command.arg(executable).args(args);
@@ -39,13 +86,20 @@ pub fn authorize(executable: &Path, args: &[String]) -> io::Result<()> {
                 .ok_or_else(|| {
                     io::Error::other("缺少图形授权器，请安装 polkit 或提供 sudo 的终端/askpass")
                 })?;
+            let guard = StatusFile::create()?;
+            let sh = tool("sh").unwrap_or_else(|| PathBuf::from("/bin/sh"));
             let mut command = Command::new(path);
             command
                 .args(flags)
+                .arg(sh)
+                .arg("-c")
+                .arg(r#"status="$1"; sudo="$2"; shift 2; "$sudo" -- "$@"; printf '%s' "$?" > "$status""#)
+                .arg("lemonvpn-auth")
+                .arg(&guard.0)
                 .arg(sudo)
-                .arg("--")
                 .arg(executable)
                 .args(args);
+            status_file = Some(guard);
             command
         }
     };
@@ -77,7 +131,15 @@ pub fn authorize(executable: &Path, args: &[String]) -> io::Result<()> {
         }
     };
     let reason = reader.join().unwrap_or_default();
-    if outcome?.success() {
+    let status = outcome?;
+    let succeeded = if let Some(guard) = status_file {
+        let recorded = std::fs::read_to_string(&guard.0).ok();
+        drop(guard);
+        status.success() && recorded.as_deref().map(str::trim) == Some("0")
+    } else {
+        status.success()
+    };
+    if succeeded {
         Ok(())
     } else {
         Err(io::Error::other(if reason.trim().is_empty() {

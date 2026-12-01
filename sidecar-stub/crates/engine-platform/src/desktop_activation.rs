@@ -21,13 +21,31 @@ pub fn notify(directory: &Path) {
     }
 }
 fn activation_path(directory: &Path) -> io::Result<PathBuf> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
     extern "C" {
         fn geteuid() -> u32;
     }
     let uid = unsafe { geteuid() };
-    let root = PathBuf::from(format!("/tmp/lemonvpn-{uid}"));
-    match std::fs::create_dir(&root) {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let owned_dir = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| {
+            meta.is_dir() && !meta.file_type().is_symlink() && meta.uid() == uid
+        })
+    };
+    #[cfg(target_os = "linux")]
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && owned_dir(path))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute() && owned_dir(path))
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let base = PathBuf::from("/tmp");
+    let root = base.join(format!("lemonvpn-{uid}"));
+    match std::fs::DirBuilder::new().mode(0o700).create(&root) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => return Err(e),

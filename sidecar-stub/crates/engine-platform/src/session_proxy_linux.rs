@@ -195,21 +195,28 @@ pub fn set(key: &str, value: Option<&str>) -> io::Result<()> {
     let current = read(&path)?;
     let next = if hook(key) {
         let mut text = current.clone().unwrap_or_default();
-        if let Some(owned) = block(&text) {
+        let had_block = if let Some(owned) = block(&text) {
             let at = text.find(owned).unwrap();
-            text.replace_range(at..at + owned.len(), "");
-        }
+            let mut end = at + owned.len();
+            if text.as_bytes().get(end) == Some(&b'\n') {
+                end += 1;
+            }
+            text.replace_range(at..end, "");
+            true
+        } else {
+            false
+        };
         if let Some(value) = value {
             if !text.ends_with('\n') && !text.is_empty() {
                 text.push('\n');
             }
             text.push_str(value);
             text.push('\n');
-        }
-        if value.is_none() && text.trim().is_empty() {
-            None
-        } else {
             Some(text)
+        } else if had_block {
+            Some(text)
+        } else {
+            return Ok(());
         }
     } else {
         value.map(str::to_owned)

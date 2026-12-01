@@ -36,28 +36,40 @@ fn remove_memberships(content: &str, name: &str) -> Result<String, String> {
                 }
                 continue;
             };
-            let Some((call, args)) = ["outbound", "name"].into_iter().find_map(|call| {
-                filter
-                    .strip_prefix(&format!("{call}("))
-                    .and_then(|v| v.strip_suffix(')'))
-                    .map(|args| (call, args))
-            }) else {
-                continue;
-            };
-            let arguments = crate::group_filter::split_top(args, ",")?;
-            let kept = arguments
-                .iter()
-                .copied()
-                .filter(|arg| unquote(arg) != name)
-                .collect::<Vec<_>>();
-            if kept.len() == arguments.len() {
+            let terms = crate::group_filter::split_top(filter, "&&")?;
+            let mut changed = false;
+            let mut rewritten = Vec::with_capacity(terms.len());
+            for term in terms {
+                let term = term.trim();
+                let Some((call, args)) = ["outbound", "name"].into_iter().find_map(|call| {
+                    term.strip_prefix(&format!("{call}("))
+                        .and_then(|v| v.strip_suffix(')'))
+                        .map(|args| (call, args))
+                }) else {
+                    rewritten.push(term.to_owned());
+                    continue;
+                };
+                let arguments = crate::group_filter::split_top(args, ",")?;
+                let kept = arguments
+                    .iter()
+                    .copied()
+                    .filter(|arg| unquote(arg) != name)
+                    .collect::<Vec<_>>();
+                if kept.len() == arguments.len() {
+                    rewritten.push(term.to_owned());
+                    continue;
+                }
+                changed = true;
+                if kept.is_empty() {
+                    rewritten.push("!name(regex: \".*\")".to_owned());
+                } else {
+                    rewritten.push(format!("{call}({})", kept.join(", ")));
+                }
+            }
+            if !changed {
                 continue;
             }
-            let next = if kept.is_empty() {
-                "!name(regex: \".*\")".to_owned()
-            } else {
-                format!("{call}({})", kept.join(", "))
-            };
+            let next = rewritten.join(" && ");
             let prefix = &code[..code.find("filter:").unwrap() + "filter:".len()];
             *line = format!(
                 "{prefix} {next}{}{comment}",
@@ -116,6 +128,7 @@ fn delete_managed(id: &str, whole_provider: bool) -> Result<String, Failure> {
     let mut references = config
         .rules
         .iter()
+        .filter(|rule| rule.line > 0)
         .chain(std::iter::once(&config.fallback))
         .filter(|rule| names_to_remove.contains(&rule.outbound.as_str()))
         .map(|rule| format!("路由规则 {}", rule.line))
@@ -136,6 +149,14 @@ fn delete_managed(id: &str, whole_provider: bool) -> Result<String, Failure> {
             .map(|group| format!("出站 {}", group.name)),
     );
     let resources = crate::rules_runtime::current();
+    references.extend(
+        resources
+            .document
+            .bindings
+            .iter()
+            .filter(|b| names_to_remove.contains(&b.outbound.as_str()))
+            .map(|b| format!("路由绑定 {}", b.name)),
+    );
     references.extend(
         resources
             .document

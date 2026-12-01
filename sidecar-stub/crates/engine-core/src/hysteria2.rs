@@ -162,7 +162,7 @@ fn sender() -> &'static JobTx {
             };
             rt.block_on(async move {
                 while let Some(job) = rx.recv().await {
-                    dial_and_relay(job).await;
+                    tokio::spawn(dial_and_relay(job));
                 }
             });
         });
@@ -1323,7 +1323,7 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![certified.cert.der().clone()], key)
             .unwrap();
-        crypto.alpn_protocols = vec![b"hysteria2".to_vec()];
+        crypto.alpn_protocols = vec![b"h3".to_vec()];
         let config = quinn::ServerConfig::with_crypto(Arc::new(
             quinn::crypto::rustls::QuicServerConfig::try_from(crypto).unwrap(),
         ));

@@ -36,6 +36,13 @@ pub fn vless(
         return Err(invalid("节点分享链接不是 VLESS"));
     }
     let params = share::query_params(query_of(link));
+    let transport = params.get("type").map(String::as_str).unwrap_or("tcp");
+    if !matches!(transport, "" | "tcp" | "raw") {
+        return Err(invalid(format!("VLESS 传输层 `{transport}` 尚未实现")));
+    }
+    if params.get("path").is_some_and(|path| !path.is_empty()) {
+        return Err(invalid("VLESS 传输层 `ws` 尚未实现"));
+    }
     let flow = params.get("flow").map(String::as_str).unwrap_or("");
     if !flow.is_empty() && flow != "xtls-rprx-vision" {
         return Err(invalid(format!("VLESS flow `{flow}` 不受支持")));
@@ -60,8 +67,7 @@ pub fn vless(
     if !share.tls {
         sock.write_all(&request)?;
         sock.flush()?;
-        read_response(&mut sock, name)?;
-        return Ok(sock);
+        return tunnel::bridge(VlessStream::new(sock, name));
     }
     let sni = share
         .sni
@@ -74,8 +80,7 @@ pub fn vless(
     let mut stream = tls::connect(sock, sni, insecure)?;
     stream.write_all(&request)?;
     stream.flush()?;
-    read_response(&mut stream, name)?;
-    tunnel::bridge(stream)
+    tunnel::bridge(VlessStream::new(stream, name))
 }
 
 /// `ver(0) | uuid(16) | addon_len(0) | cmd(TCP) | port(2 BE) | atyp | addr`.
@@ -105,6 +110,7 @@ fn build_request(uuid: &[u8; 16], host: &str, port: u16) -> Vec<u8> {
 }
 
 /// `ver(1) | addon_len(1) | addon`; the server sends it once the tunnel is up.
+#[cfg(test)]
 fn read_response(stream: &mut impl Read, name: &str) -> io::Result<()> {
     let mut head = [0u8; 2];
     stream.read_exact(&mut head)?;
@@ -114,6 +120,111 @@ fn read_response(stream: &mut impl Read, name: &str) -> io::Result<()> {
     let mut addon = vec![0u8; head[1] as usize];
     stream.read_exact(&mut addon)?;
     Ok(())
+}
+
+enum RespState {
+    Head { buf: [u8; 2], got: usize },
+    Addon { buf: Vec<u8>, got: usize },
+    Done,
+}
+
+/// Wraps a plain or TLS VLESS transport so the VLESS response header is
+/// consumed lazily on the first read rather than blocking the outbound dial.
+struct VlessStream<S> {
+    sock: S,
+    name: String,
+    resp: RespState,
+}
+
+impl<S> VlessStream<S> {
+    fn new(sock: S, name: &str) -> Self {
+        Self {
+            sock,
+            name: name.to_owned(),
+            resp: RespState::Head {
+                buf: [0; 2],
+                got: 0,
+            },
+        }
+    }
+
+    fn idle() -> io::Error {
+        io::Error::from(io::ErrorKind::WouldBlock)
+    }
+}
+
+impl<S: Read> Read for VlessStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match &mut self.resp {
+                RespState::Head { buf: head, got } => {
+                    match self.sock.read(&mut head[*got..]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(n) => *got += n,
+                        Err(err) => return Err(err),
+                    }
+                    if *got < 2 {
+                        return Err(Self::idle());
+                    }
+                    if head[0] != VERSION {
+                        return Err(invalid(format!("节点 {} 的 VLESS 响应版本不是 0", self.name)));
+                    }
+                    let addon_len = head[1] as usize;
+                    if addon_len == 0 {
+                        self.resp = RespState::Done;
+                    } else {
+                        self.resp = RespState::Addon {
+                            buf: vec![0u8; addon_len],
+                            got: 0,
+                        };
+                    }
+                }
+                RespState::Addon { buf: addon, got } => {
+                    match self.sock.read(&mut addon[*got..]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(n) => *got += n,
+                        Err(err) => return Err(err),
+                    }
+                    if *got < addon.len() {
+                        return Err(Self::idle());
+                    }
+                    self.resp = RespState::Done;
+                }
+                RespState::Done => return self.sock.read(buf),
+            }
+        }
+    }
+}
+
+impl<S: Write> Write for VlessStream<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.sock.flush()
+    }
+}
+
+impl tunnel::TunnelStream for VlessStream<TcpStream> {
+    fn prepare(&mut self) -> io::Result<()> {
+        self.sock.set_read_timeout(Some(tunnel::POLL))?;
+        self.sock.set_write_timeout(None)
+    }
+
+    fn client_eof(&mut self) -> io::Result<()> {
+        self.sock.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+impl tunnel::TunnelStream for VlessStream<tls::TlsStream> {
+    fn prepare(&mut self) -> io::Result<()> {
+        self.sock.prepare()
+    }
+
+    fn client_eof(&mut self) -> io::Result<()> {
+        self.sock.client_eof()
+    }
 }
 
 fn query_of(link: &str) -> &str {

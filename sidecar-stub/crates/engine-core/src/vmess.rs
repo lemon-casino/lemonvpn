@@ -108,17 +108,15 @@ pub fn vmess(
         let mut stream = tls::connect(sock, sni, insecure)?;
         stream.write_all(&wire)?;
         stream.flush()?;
-        read_response_header(&mut stream, &session, name)?;
         stream.sock.set_read_timeout(Some(tunnel::POLL))?;
         stream.sock.set_write_timeout(None)?;
-        tunnel::bridge(VmessStream::new(stream, &session))
+        tunnel::bridge(VmessStream::new(stream, &session, name))
     } else {
         sock.write_all(&wire)?;
         sock.flush()?;
-        read_response_header(&mut sock, &session, name)?;
         sock.set_read_timeout(Some(tunnel::POLL))?;
         sock.set_write_timeout(None)?;
-        tunnel::bridge(VmessStream::new(sock, &session))
+        tunnel::bridge(VmessStream::new(sock, &session, name))
     }
 }
 
@@ -240,6 +238,7 @@ fn seal_request_header(
 
 /// `DecodeResponseHeader`: AEAD-sealed length then AEAD-sealed payload, keyed
 /// from the response body key/IV with no AAD.
+#[cfg(test)]
 fn read_response_header(stream: &mut impl Read, session: &Session, name: &str) -> io::Result<()> {
     let mut len_ct = [0u8; 2 + GCM_TAG_LEN];
     stream.read_exact(&mut len_ct)?;
@@ -329,12 +328,30 @@ impl ChunkOpener {
     }
 }
 
-/// The VMess body stream handed to the tunnel bridge: decrypts masked chunks
-/// on the way in, seals them on the way out, and keeps read progress across
-/// the bridge's short-timeout polls (a partially read length or chunk
-/// resumes where it stopped).
+enum RespHeaderState {
+    ReadLen {
+        buf: [u8; 2 + GCM_TAG_LEN],
+        got: usize,
+    },
+    ReadBody {
+        buf: Vec<u8>,
+        got: usize,
+    },
+    Done,
+}
+
+/// The VMess body stream handed to the tunnel bridge: lazily consumes the
+/// response header on first read, decrypts masked chunks on the way in, seals
+/// them on the way out, and keeps read progress across the bridge's
+/// short-timeout polls (a partially read header, length or chunk resumes
+/// where it stopped).
 struct VmessStream<S> {
     sock: S,
+    name: String,
+    resp_key: [u8; 16],
+    resp_iv: [u8; 16],
+    resp_header: u8,
+    resp_state: RespHeaderState,
     up: ChunkSealer,
     down: ChunkOpener,
     pending: Vec<u8>,
@@ -343,13 +360,22 @@ struct VmessStream<S> {
     len_got: usize,
     chunk: Vec<u8>,
     chunk_got: usize,
+    terminating: bool,
     finished: bool,
 }
 
 impl<S> VmessStream<S> {
-    fn new(sock: S, session: &Session) -> Self {
+    fn new(sock: S, session: &Session, name: &str) -> Self {
         Self {
             sock,
+            name: name.to_owned(),
+            resp_key: session.resp_key,
+            resp_iv: session.resp_iv,
+            resp_header: session.resp_header,
+            resp_state: RespHeaderState::ReadLen {
+                buf: [0; 2 + GCM_TAG_LEN],
+                got: 0,
+            },
             up: ChunkSealer::new(session.req_key, session.req_iv),
             down: ChunkOpener::new(session.resp_key, session.resp_iv),
             pending: Vec::new(),
@@ -358,6 +384,7 @@ impl<S> VmessStream<S> {
             len_got: 0,
             chunk: Vec::new(),
             chunk_got: 0,
+            terminating: false,
             finished: false,
         }
     }
@@ -385,11 +412,77 @@ impl<S: Read> Read for VmessStream<S> {
             if self.finished {
                 return Ok(0);
             }
+            match &mut self.resp_state {
+                RespHeaderState::ReadLen { buf, got } => {
+                    match self.sock.read(&mut buf[*got..]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(n) => *got += n,
+                        Err(err) => return Err(err),
+                    }
+                    if *got < buf.len() {
+                        return Err(Self::idle());
+                    }
+                    let len_key = crypto::vmess_kdf16(&self.resp_key, &[KDF_SALT_RESP_LEN_KEY]);
+                    let len_nonce = crypto::vmess_kdf12(&self.resp_iv, &[KDF_SALT_RESP_LEN_IV]);
+                    let plain = crypto::open(Aead::Aes128Gcm, &len_key, &len_nonce, buf).map_err(
+                        |reason| {
+                            invalid(format!(
+                                "节点 {} 的 VMess 响应头长度解密失败: {reason}",
+                                self.name
+                            ))
+                        },
+                    )?;
+                    let hdr_len = u16::from_be_bytes([plain[0], plain[1]]) as usize;
+                    if !(4..=256).contains(&hdr_len) {
+                        return Err(invalid(format!(
+                            "节点 {} 的 VMess 响应头长度无效 {hdr_len}",
+                            self.name
+                        )));
+                    }
+                    self.resp_state = RespHeaderState::ReadBody {
+                        buf: vec![0u8; hdr_len + GCM_TAG_LEN],
+                        got: 0,
+                    };
+                    continue;
+                }
+                RespHeaderState::ReadBody { buf, got } => {
+                    match self.sock.read(&mut buf[*got..]) {
+                        Ok(0) => return Err(io::Error::from(io::ErrorKind::UnexpectedEof)),
+                        Ok(n) => *got += n,
+                        Err(err) => return Err(err),
+                    }
+                    if *got < buf.len() {
+                        return Err(Self::idle());
+                    }
+                    let hdr_key = crypto::vmess_kdf16(&self.resp_key, &[KDF_SALT_RESP_KEY]);
+                    let hdr_nonce = crypto::vmess_kdf12(&self.resp_iv, &[KDF_SALT_RESP_IV]);
+                    let hdr = crypto::open(Aead::Aes128Gcm, &hdr_key, &hdr_nonce, buf).map_err(
+                        |reason| {
+                            invalid(format!(
+                                "节点 {} 的 VMess 响应头解密失败: {reason}",
+                                self.name
+                            ))
+                        },
+                    )?;
+                    if hdr[0] != self.resp_header {
+                        return Err(invalid(format!(
+                            "节点 {} 的 VMess 响应校验字节不匹配",
+                            self.name
+                        )));
+                    }
+                    self.resp_state = RespHeaderState::Done;
+                    continue;
+                }
+                RespHeaderState::Done => {}
+            }
             if self.len_got < 2 && self.chunk.is_empty() {
                 match self.sock.read(&mut self.len_buf[self.len_got..]) {
-                    // The node hung up without a termination chunk; the
-                    // response is over either way.
+                    // The node hung up without a termination chunk; clean EOF
+                    // only when not mid-length.
                     Ok(0) => {
+                        if self.len_got > 0 {
+                            return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                        }
                         self.finished = true;
                         return Ok(0);
                     }
@@ -402,13 +495,10 @@ impl<S: Read> Read for VmessStream<S> {
                 let encoded = self.len_buf;
                 self.len_got = 0;
                 let chunk_len = self.down.decode_len(encoded) as usize;
-                if chunk_len == GCM_TAG_LEN {
-                    self.finished = true;
-                    return Ok(0);
-                }
-                if !(chunk_len > GCM_TAG_LEN && chunk_len <= CHUNK_MAX_LEN + GCM_TAG_LEN) {
+                if !(GCM_TAG_LEN..=CHUNK_MAX_LEN + GCM_TAG_LEN).contains(&chunk_len) {
                     return Err(invalid(format!("VMess 响应块长度无效 {chunk_len}")));
                 }
+                self.terminating = chunk_len == GCM_TAG_LEN;
                 self.chunk = vec![0u8; chunk_len];
                 self.chunk_got = 0;
             }
@@ -425,6 +515,10 @@ impl<S: Read> Read for VmessStream<S> {
             let plain = self.down.open(&self.chunk).map_err(invalid)?;
             self.chunk = Vec::new();
             self.chunk_got = 0;
+            if self.terminating {
+                self.finished = true;
+                return Ok(0);
+            }
             self.pending = plain;
             self.pos = 0;
         }

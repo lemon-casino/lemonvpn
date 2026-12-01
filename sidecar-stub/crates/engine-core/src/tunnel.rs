@@ -7,12 +7,13 @@
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Idle-wait cap for each direction's read. Arriving data wakes a blocked
 /// read early, so this bounds added latency (a few milliseconds), not
 /// throughput.
 pub const POLL: Duration = Duration::from_millis(5);
+const HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 const BUFFER: usize = 16 * 1024;
 
@@ -53,7 +54,9 @@ fn pump(mut inner: TcpStream, mut stream: impl TunnelStream) {
     let mut buf = vec![0u8; BUFFER];
     let mut up_open = true;
     let mut down_open = true;
+    let mut half_closed_at: Option<Instant> = None;
     while up_open || down_open {
+        let mut progressed = false;
         if up_open {
             match inner.read(&mut buf) {
                 Ok(0) => {
@@ -62,6 +65,7 @@ fn pump(mut inner: TcpStream, mut stream: impl TunnelStream) {
                     let _ = stream.flush();
                 }
                 Ok(n) => {
+                    progressed = true;
                     if stream
                         .write_all(&buf[..n])
                         .and_then(|()| stream.flush())
@@ -81,6 +85,7 @@ fn pump(mut inner: TcpStream, mut stream: impl TunnelStream) {
                     let _ = inner.shutdown(Shutdown::Write);
                 }
                 Ok(n) => {
+                    progressed = true;
                     if inner.write_all(&buf[..n]).is_err() {
                         break;
                     }
@@ -90,6 +95,17 @@ fn pump(mut inner: TcpStream, mut stream: impl TunnelStream) {
                     down_open = false;
                     let _ = inner.shutdown(Shutdown::Write);
                 }
+            }
+        }
+        if up_open != down_open {
+            if progressed {
+                half_closed_at = Some(Instant::now());
+            } else if let Some(since) = half_closed_at {
+                if since.elapsed() >= HALF_CLOSE_TIMEOUT {
+                    break;
+                }
+            } else {
+                half_closed_at = Some(Instant::now());
             }
         }
     }

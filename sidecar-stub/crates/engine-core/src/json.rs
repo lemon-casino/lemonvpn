@@ -44,7 +44,7 @@ pub fn keys(body: &str) -> Vec<String> {
         match bytes[index] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
-            b'"' if depth == 1 => {
+            b'"' => {
                 let start = index + 1;
                 let mut end = start;
                 while end < bytes.len() {
@@ -55,12 +55,16 @@ pub fn keys(body: &str) -> Vec<String> {
                     }
                 }
                 if end < bytes.len() {
-                    let key = &body[start..end];
-                    let after = body[end + 1..].trim_start();
-                    if after.starts_with(':') {
-                        found.push(key.to_owned());
+                    if depth == 1 {
+                        let key = &body[start..end];
+                        let after = body[end + 1..].trim_start();
+                        if after.starts_with(':') {
+                            found.push(key.to_owned());
+                        }
                     }
-                    index = end + 1;
+                    index = end;
+                } else {
+                    break;
                 }
             }
             _ => {}
@@ -80,7 +84,7 @@ fn top_level_value<'a>(body: &'a str, name: &str) -> Option<&'a str> {
         match bytes[index] {
             b'{' => depth += 1,
             b'}' => depth = depth.saturating_sub(1),
-            b'"' if depth == 1 => {
+            b'"' => {
                 let start = index + 1;
                 let mut end = start;
                 while end < bytes.len() {
@@ -93,13 +97,15 @@ fn top_level_value<'a>(body: &'a str, name: &str) -> Option<&'a str> {
                 if end >= bytes.len() {
                     return None;
                 }
-                let after = body[end + 1..].trim_start();
-                if let Some(rest) = after.strip_prefix(':') {
-                    if &body[start..end] == name {
-                        return Some(rest);
+                if depth == 1 {
+                    let after = body[end + 1..].trim_start();
+                    if let Some(rest) = after.strip_prefix(':') {
+                        if &body[start..end] == name {
+                            return Some(rest);
+                        }
                     }
                 }
-                index = end + 1;
+                index = end;
             }
             _ => {}
         }

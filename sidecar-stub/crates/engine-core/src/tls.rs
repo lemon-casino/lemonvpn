@@ -117,7 +117,7 @@ fn handshake<S: Read + Write>(
 }
 
 /// rustls client config for QUIC (Hysteria2): the same trust roots and
-/// insecure rules as [`config`], with the `hysteria2` ALPN set.
+/// insecure rules as [`config`], with the `h3` ALPN set.
 pub(crate) fn quic_config(insecure: bool) -> Arc<ClientConfig> {
     static QUIC_NORMAL: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     static QUIC_INSECURE: OnceLock<Arc<ClientConfig>> = OnceLock::new();
@@ -138,7 +138,7 @@ pub(crate) fn quic_config(insecure: bool) -> Arc<ClientConfig> {
         } else {
             builder.with_root_certificates(roots().clone()).with_no_client_auth()
         };
-        tls.alpn_protocols = vec![b"hysteria2".to_vec()];
+        tls.alpn_protocols = vec![b"h3".to_vec()];
         Arc::new(tls)
     })
     .clone()
@@ -205,35 +205,41 @@ impl<S: Read> RecordFramed<S> {
         }
     }
 
-    /// Loads exactly one TLS record from the socket. On return either `body`
-    /// holds the record with `body_at == 0` (nothing consumed yet), or the
-    /// body is empty (EOF before any record body) — `read` relies on that.
+    /// Loads exactly one TLS record (5-byte header + payload) from the socket.
+    /// On return either `body` holds the full record with `body_at == 0`
+    /// (nothing consumed yet), or the body is empty (clean EOF before any
+    /// record header byte) — `read` relies on that.
     fn fill(&mut self) -> io::Result<()> {
         self.body.clear();
         self.body_at = 0;
         while self.header_have < 5 {
             let read = self.sock.read(&mut self.header[self.header_have..])?;
             if read == 0 {
+                if self.header_have > 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "TLS record header truncated",
+                    ));
+                }
                 return Ok(());
             }
             self.header_have += read;
         }
         let length = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
-        self.body = vec![0u8; length];
+        self.body = vec![0u8; 5 + length];
+        self.body[..5].copy_from_slice(&self.header);
         self.header_have = 0;
-        while self.body_at < length {
-            let read = self.sock.read(&mut self.body[self.body_at..])?;
+        let mut got = 0;
+        while got < length {
+            let read = self.sock.read(&mut self.body[5 + got..])?;
             if read == 0 {
-                if self.body_at == 0 {
-                    self.body.clear();
-                    return Ok(());
-                }
+                self.body.clear();
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "TLS record body truncated",
                 ));
             }
-            self.body_at += read;
+            got += read;
         }
         self.body_at = 0;
         Ok(())
@@ -305,8 +311,8 @@ mod tests {
             position: std::cell::Cell::new(0),
         });
         let mut out = [0u8; 16];
-        assert_eq!(framed.read(&mut out).unwrap(), 4);
-        assert_eq!(&out[..4], &[1, 2, 3, 4]);
+        assert_eq!(framed.read(&mut out).unwrap(), record.len());
+        assert_eq!(&out[..record.len()], &record);
         // EOF after the record.
         assert_eq!(framed.read(&mut out).unwrap(), 0);
     }

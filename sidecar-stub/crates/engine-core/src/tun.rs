@@ -309,6 +309,28 @@ fn pump_loop(
     resolve: Resolve,
     started: Instant,
 ) {
+    let (dns_req_tx, dns_req_rx) =
+        std::sync::mpsc::sync_channel::<(DnsQuery, udp::UdpMetadata)>(64);
+    let (dns_rep_tx, dns_rep_rx) = std::sync::mpsc::channel::<(Vec<u8>, udp::UdpMetadata)>();
+    let dns_rx = Arc::new(Mutex::new(dns_req_rx));
+    for _ in 0..4 {
+        let rx = Arc::clone(&dns_rx);
+        let tx = dns_rep_tx.clone();
+        let resolve = Arc::clone(&resolve);
+        thread::spawn(move || loop {
+            let item = { rx.lock().unwrap().recv() };
+            let Ok((query, meta)) = item else {
+                break;
+            };
+            let addrs = resolve(&query.name).unwrap_or_default();
+            let reply = build_dns_response(&query, &addrs);
+            if tx.send((reply, meta)).is_err() {
+                break;
+            }
+        });
+    }
+    drop(dns_rep_tx);
+
     while !stop.load(Ordering::Relaxed) {
         while let Ok(packet) = inbound.try_recv() {
             if let Some(port) = syn_dst_port(&packet) {
@@ -328,10 +350,17 @@ fn pump_loop(
             iface.poll(now, &mut device, sockets);
             // Reap only once the socket reached Closed: removing earlier
             // would drop a FIN or RST still waiting to be emitted.
-            reaps.retain(|handle| sockets.get_mut::<tcp::Socket>(*handle).is_open());
+            reaps.retain(|handle| {
+                if sockets.get_mut::<tcp::Socket>(*handle).is_open() {
+                    true
+                } else {
+                    sockets.remove(*handle);
+                    false
+                }
+            });
         }
         accept_flows(&core, &dial);
-        serve_dns(&core, &resolve);
+        serve_dns(&core, &dns_req_tx, &dns_rep_rx);
         let delay = {
             let mut core = core.lock().unwrap();
             let StackCore { iface, sockets, .. } = &mut *core;
@@ -365,6 +394,7 @@ fn accept_flows(core: &Arc<Mutex<StackCore>>, dial: &Dial) {
 
         if guard.flows >= MAX_FLOWS {
             guard.sockets.get_mut::<tcp::Socket>(handle).abort();
+            guard.reaps.push(handle);
             continue;
         }
         let (src, target) = {
@@ -381,6 +411,7 @@ fn accept_flows(core: &Arc<Mutex<StackCore>>, dial: &Dial) {
             thread::spawn(move || relay_flow(shared, handle, src, target, dial));
         } else {
             guard.sockets.get_mut::<tcp::Socket>(handle).abort();
+            guard.reaps.push(handle);
         }
     }
 }
@@ -400,6 +431,7 @@ fn relay_flow(
         Ok(stream) => stream,
         Err(_) => {
             crate::flows::blocked(src, &target_str, target.port(), None, None, &decision);
+            abort_socket(&core, handle);
             finish_flow(&core, handle);
             return;
         }
@@ -530,6 +562,7 @@ fn relay_down(
     counters: &Arc<crate::connections::Counters>,
     retired: &Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let _ = outbound.set_read_timeout(Some(Duration::from_millis(250)));
     let mut buf = vec![0u8; 8192];
     loop {
         if retired.load(Ordering::Acquire) {
@@ -546,6 +579,13 @@ fn relay_down(
                     break;
                 }
             }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
             Err(_) => {
                 abort_socket(&core, handle);
                 break;
@@ -732,30 +772,29 @@ impl Drop for OpenCount {
 // DNS hijack
 // ---------------------------------------------------------------------------
 
-/// Answers one hijacked datagram: parse the query, resolve through the
-/// engine, build the reply. Malformed queries are ignored, not answered.
-fn serve_dns(core: &Arc<Mutex<StackCore>>, resolve: &Resolve) {
-    let request = {
-        let mut core = core.lock().unwrap();
-        let handle = core.dns;
-        let sock = core.sockets.get_mut::<udp::Socket>(handle);
-        if !sock.can_recv() {
-            return;
-        }
-        sock.recv().ok().map(|(data, meta)| (data.to_vec(), meta))
-    };
-    let Some((payload, meta)) = request else {
-        return;
-    };
-    let Some(query) = parse_dns_query(&payload) else {
-        return;
-    };
-    let addrs = resolve(&query.name).unwrap_or_default();
-    let reply = build_dns_response(&query, &addrs);
+/// Dispatches incoming hijacked DNS queries to background resolver workers
+/// and writes completed responses back to the UDP socket so slow DNS never
+/// stalls the TUN packet pump.
+fn serve_dns(
+    core: &Arc<Mutex<StackCore>>,
+    dns_req_tx: &std::sync::mpsc::SyncSender<(DnsQuery, udp::UdpMetadata)>,
+    dns_rep_rx: &Receiver<(Vec<u8>, udp::UdpMetadata)>,
+) {
     let mut core = core.lock().unwrap();
     let handle = core.dns;
     let sock = core.sockets.get_mut::<udp::Socket>(handle);
-    let _ = sock.send_slice(&reply, meta);
+    while let Ok((reply, meta)) = dns_rep_rx.try_recv() {
+        let _ = sock.send_slice(&reply, meta);
+    }
+    while sock.can_recv() {
+        let Ok((data, meta)) = sock.recv() else {
+            break;
+        };
+        let Some(query) = parse_dns_query(data) else {
+            continue;
+        };
+        let _ = dns_req_tx.try_send((query, meta));
+    }
 }
 
 struct DnsQuery {
@@ -822,9 +861,11 @@ fn build_dns_response(query: &DnsQuery, addrs: &[IpAddr]) -> Vec<u8> {
     out.extend_from_slice(&(answers.len() as u16).to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
-    for label in query.name.split('.') {
-        out.push(label.len() as u8);
-        out.extend_from_slice(label.as_bytes());
+    if !query.name.is_empty() {
+        for label in query.name.split('.') {
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
     }
     out.push(0);
     out.extend_from_slice(&query.qtype.to_be_bytes());

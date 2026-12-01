@@ -18,21 +18,40 @@ pub struct KernelChild {
     pid: u32,
 }
 unsafe impl Send for KernelChild {}
+fn push_quoted(command: &mut Vec<u16>, arg: &std::ffi::OsStr) {
+    command.push(b'"' as u16);
+    let mut backslashes = 0usize;
+    for unit in arg.encode_wide() {
+        if unit == b'\\' as u16 {
+            backslashes += 1;
+        } else if unit == b'"' as u16 {
+            command.extend(std::iter::repeat(b'\\' as u16).take(backslashes * 2 + 1));
+            command.push(b'"' as u16);
+            backslashes = 0;
+        } else {
+            command.extend(std::iter::repeat(b'\\' as u16).take(backslashes));
+            command.push(unit);
+            backslashes = 0;
+        }
+    }
+    command.extend(std::iter::repeat(b'\\' as u16).take(backslashes * 2));
+    command.push(b'"' as u16);
+}
+
 impl KernelChild {
     pub fn spawn(binary: &Path, directory: &Path, file: &Path, tun: bool) -> io::Result<Self> {
-        let wide = |path: &Path| path.as_os_str().encode_wide().collect::<Vec<_>>();
         let application = binary
             .as_os_str()
             .encode_wide()
             .chain(Some(0))
             .collect::<Vec<_>>();
-        let mut command = vec![b'"' as u16];
-        command.extend(wide(binary));
-        command.extend("\" -d \"".encode_utf16());
-        command.extend(wide(directory));
-        command.extend("\" -f \"".encode_utf16());
-        command.extend(wide(file));
-        command.extend([b'"' as u16, 0]);
+        let mut command = Vec::new();
+        push_quoted(&mut command, binary.as_os_str());
+        command.extend(" -d ".encode_utf16());
+        push_quoted(&mut command, directory.as_os_str());
+        command.extend(" -f ".encode_utf16());
+        push_quoted(&mut command, file.as_os_str());
+        command.push(0);
         let mut startup: STARTUPINFOW = unsafe { std::mem::zeroed() };
         startup.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
         startup.dwFlags = STARTF_USESHOWWINDOW;
@@ -71,11 +90,11 @@ impl KernelChild {
         self.pid
     }
     pub fn try_wait(&mut self) -> io::Result<Option<()>> {
-        let mut code = 0;
-        if unsafe { GetExitCodeProcess(self.handle, &mut code) } == 0 {
-            return Err(io::Error::last_os_error());
+        match unsafe { WaitForSingleObject(self.handle, 0) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => Ok(Some(())),
+            _ => Err(io::Error::last_os_error()),
         }
-        Ok((code != 259).then_some(()))
     }
     pub fn kill(&mut self) -> io::Result<()> {
         if unsafe { TerminateProcess(self.handle, 1) } == 0 {

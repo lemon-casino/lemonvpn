@@ -128,6 +128,8 @@ pub(crate) fn connect_inbound(
                 && !ip.is_link_local()
                 && !ip.is_multicast()
                 && !ip.is_broadcast()
+                && ip.octets()[0] != 0
+                && ip.octets()[0] < 224
         }
         IpAddr::V6(ip) => {
             !ip.is_loopback()
@@ -649,20 +651,21 @@ pub fn parse_authority(value: &str, default_port: u16) -> Option<(String, u16)> 
             return None;
         }
         return match tail {
-            "" => Some((host.to_string(), default_port)),
+            "" => (default_port != 0).then(|| (host.to_string(), default_port)),
             _ => {
-                let port = tail.strip_prefix(':')?.parse().ok()?;
-                Some((host.to_string(), port))
+                let port: u16 = tail.strip_prefix(':')?.parse().ok()?;
+                (port != 0).then(|| (host.to_string(), port))
             }
         };
     }
 
     match value.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && port.parse::<u16>().is_ok() => {
-            Some((host.to_string(), port.parse().ok()?))
+        Some((host, port)) if !host.is_empty() && !host.contains(':') => {
+            let port: u16 = port.parse().ok()?;
+            (port != 0).then(|| (host.to_string(), port))
         }
         Some(_) => None,
-        None => Some((value.to_string(), default_port)),
+        None => (default_port != 0).then(|| (value.to_string(), default_port)),
     }
 }
 

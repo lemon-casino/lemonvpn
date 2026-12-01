@@ -85,25 +85,41 @@ fn parse_vmess(link: &str, rest: &str) -> Result<Share, String> {
     let (body, _, name) = split_link(rest);
     let decoded = base64::decode(body).ok_or_else(|| "VMess 链接不是有效的 Base64".to_owned())?;
     let text = String::from_utf8(decoded).map_err(|_| "VMess 链接不是有效的 UTF-8".to_owned())?;
-    let uuid = scalar(&text, "id").ok_or_else(|| "VMess 链接缺少 id".to_owned())?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|_| "VMess 链接不是有效的 JSON".to_owned())?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| "VMess 链接不是有效的 JSON".to_owned())?;
+    let string_field = |key: &str| -> Option<String> {
+        match object.get(key)? {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
+    };
+    let uuid = string_field("id").ok_or_else(|| "VMess 链接缺少 id".to_owned())?;
     if !is_uuid(&uuid) {
         return Err("VMess 链接缺少有效的 UUID".to_owned());
     }
-    let host = scalar(&text, "add").ok_or_else(|| "VMess 链接缺少 add".to_owned())?;
-    let port = scalar(&text, "port")
+    let host = string_field("add")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "VMess 链接缺少 add".to_owned())?;
+    let port = string_field("port")
         .and_then(|value| value.parse::<u16>().ok())
+        .filter(|&port| port != 0)
         .ok_or_else(|| "VMess 链接缺少有效端口".to_owned())?;
-    let tls = scalar(&text, "tls").is_some_and(|value| value == "tls");
+    let tls = string_field("tls").is_some_and(|value| value == "tls");
     Ok(Share {
         protocol: "vmess".to_owned(),
         host,
         port,
         secret: uuid,
-        name: name.or_else(|| scalar(&text, "ps")),
+        name: name.or_else(|| string_field("ps")),
         link: link.to_owned(),
         tls,
         reality: false,
-        sni: scalar(&text, "sni").filter(|value| !value.is_empty()),
+        sni: string_field("sni").filter(|value| !value.is_empty()),
     })
 }
 
@@ -134,9 +150,10 @@ fn parse_ss(link: &str, rest: &str) -> Result<Share, String> {
     // `method:password@host:port` in Base64.
     let (secret, host, port) = match authority.rsplit_once('@') {
         Some((userinfo, hostport)) => {
-            let decoded = base64::decode(userinfo)
+            let unescaped = percent_decode(userinfo);
+            let decoded = base64::decode(&unescaped)
                 .and_then(|bytes| String::from_utf8(bytes).ok())
-                .unwrap_or_else(|| percent_decode(userinfo));
+                .unwrap_or(unescaped);
             let (host, port) = host_port(hostport)?;
             (decoded, host, port)
         }
@@ -360,21 +377,6 @@ fn is_uuid(value: &str) -> bool {
         && value
             .chars()
             .all(|character| character.is_ascii_hexdigit() || character == '-')
-}
-
-/// Reads a string or bare number field from a flat JSON object.
-fn scalar(text: &str, key: &str) -> Option<String> {
-    if let Some(value) = json::field(text, key) {
-        return Some(value);
-    }
-    let marker = format!("\"{key}\"");
-    let start = text.find(&marker)? + marker.len();
-    let rest = text[start..].trim_start().strip_prefix(':')?.trim_start();
-    let end = rest
-        .find(|character: char| character == ',' || character == '}' || character.is_whitespace())
-        .unwrap_or(rest.len());
-    let value = &rest[..end];
-    (!value.is_empty() && value != "null").then(|| value.to_owned())
 }
 
 /// Splits a subscription body into shares.

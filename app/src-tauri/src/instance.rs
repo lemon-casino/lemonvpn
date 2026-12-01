@@ -15,7 +15,7 @@ pub struct InstanceGuard {
     _file: File,
     pub previous_owner: bool,
     #[cfg(unix)]
-    activation: lemonvpn_engine_platform::desktop_activation::Activation,
+    activation: Option<lemonvpn_engine_platform::desktop_activation::Activation>,
 }
 
 pub fn data_dir() -> PathBuf {
@@ -115,10 +115,19 @@ impl InstanceGuard {
                 file.set_len(0)?;
                 write!(file, "{}", std::process::id())?;
                 file.flush()?;
+                let activation =
+                    match lemonvpn_engine_platform::desktop_activation::Activation::bind(directory)
+                    {
+                        Ok(activation) => Some(activation),
+                        Err(error) => {
+                            eprintln!("lemonvpn: 窗口唤醒通道不可用：{error}");
+                            None
+                        }
+                    };
                 return Ok(Some(Self {
                     _file: file,
                     previous_owner: previous.trim().parse::<u32>().is_ok(),
-                    activation: lemonvpn_engine_platform::desktop_activation::Activation::bind(directory)?,
+                    activation,
                 }));
             }
             if Instant::now() >= deadline {
@@ -146,10 +155,24 @@ pub fn activate_existing(directory:&Path){lemonvpn_engine_platform::desktop_acti
 
 #[cfg(unix)]
 impl InstanceGuard {
-    pub fn activation_listener(&self)->io::Result<std::os::unix::net::UnixDatagram>{self.activation.listener()}
+    pub fn activation_listener(&self) -> io::Result<std::os::unix::net::UnixDatagram> {
+        match &self.activation {
+            Some(activation) => activation.listener(),
+            None => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "窗口唤醒通道不可用",
+            )),
+        }
+    }
 }
 #[cfg(unix)]
-impl Drop for InstanceGuard {fn drop(&mut self){self.activation.close_path();}}
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if let Some(activation) = &mut self.activation {
+            activation.close_path();
+        }
+    }
+}
 
 #[cfg(unix)]
 pub fn start_activation(socket:std::os::unix::net::UnixDatagram,app:tauri::AppHandle) {

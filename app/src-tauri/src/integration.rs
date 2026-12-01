@@ -105,6 +105,11 @@ pub fn set_autostart(enabled: bool) -> Result<Status, String> {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Registry::*;
+        let value = if enabled {
+            Some(wide(&startup_command()?))
+        } else {
+            None
+        };
         let mut key = std::ptr::null_mut();
         let rc = RegCreateKeyExW(
             HKEY_CURRENT_USER,
@@ -120,8 +125,7 @@ pub fn set_autostart(enabled: bool) -> Result<Status, String> {
         if rc != 0 {
             return Err(format!("打开启动设置失败：{rc}"));
         }
-        let rc = if enabled {
-            let value = wide(&startup_command()?);
+        let rc = if let Some(value) = value {
             RegSetValueExW(
                 key,
                 wide("LemonVPN").as_ptr(),

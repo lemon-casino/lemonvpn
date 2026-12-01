@@ -10,15 +10,21 @@ pub(crate) fn private_name(name: &str) -> bool {
         return true;
     }
     if let Some(prefix) = name.strip_suffix(".in-addr.arpa") {
-        let parts = prefix
-            .rsplit('.')
-            .take(3)
-            .filter_map(|v| v.parse::<u8>().ok())
-            .collect::<Vec<_>>();
+        let Some(mut octets) = prefix
+            .split('.')
+            .map(|v| v.parse::<u8>().ok())
+            .collect::<Option<Vec<u8>>>()
+        else {
+            return false;
+        };
+        if !(1..=4).contains(&octets.len()) {
+            return false;
+        }
+        octets.reverse();
         return matches!(
-            parts.as_slice(),
+            octets.as_slice(),
             [10, ..] | [127, ..] | [192, 168, ..] | [169, 254, ..]
-        ) || parts.len() >= 2 && parts[0] == 172 && (16..=31).contains(&parts[1]);
+        ) || octets.len() >= 2 && octets[0] == 172 && (16..=31).contains(&octets[1]);
     }
     name.ends_with(".c.f.ip6.arpa")
         || name.ends_with(".d.f.ip6.arpa")

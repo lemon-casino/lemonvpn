@@ -13,7 +13,12 @@ pub(crate) fn supported() -> bool {
     let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") else {
         return false;
     };
-    let mut parts = release.split('.').filter_map(|p| p.parse::<u32>().ok());
+    let mut parts = release.trim().split('.').map(|p| {
+        let end = p
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(p.len());
+        p[..end].parse::<u32>().unwrap_or(0)
+    });
     let major = parts.next().unwrap_or(0);
     let minor = parts.next().unwrap_or(0);
     (major > 5 || (major == 5 && minor >= 7)) && crate::network::ip_tool().is_ok()

@@ -390,8 +390,19 @@ pub fn unregister() -> io::Result<()> {
             let _ = fs::remove_file(RC);
         }
         Manager::Runit { .. } => {
-            let _ = fs::remove_file(Path::new(RUNIT).join("run"));
-            let _ = fs::remove_dir(RUNIT);
+            let dir = Path::new(RUNIT);
+            if fs::symlink_metadata(dir)
+                .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+            {
+                let _ = fs::remove_file(dir.join("run"));
+                let supervise = dir.join("supervise");
+                if fs::symlink_metadata(&supervise)
+                    .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink())
+                {
+                    let _ = fs::remove_dir_all(&supervise);
+                }
+                let _ = fs::remove_dir(dir);
+            }
         }
         Manager::Standalone => {}
     }

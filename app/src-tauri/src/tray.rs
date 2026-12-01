@@ -22,6 +22,7 @@ pub struct TrayUi {
     stop: AtomicBool,
     busy: AtomicBool,
     refreshing: AtomicBool,
+    refresh_pending: AtomicBool,
     can_hide: bool,
     last: Mutex<Option<(bool, bool, bool, bool)>>,
 }
@@ -93,6 +94,7 @@ pub fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
         stop: AtomicBool::new(false),
         busy: AtomicBool::new(false),
         refreshing: AtomicBool::new(false),
+        refresh_pending: AtomicBool::new(false),
         can_hide: available,
         last: Mutex::new(None),
     });
@@ -173,7 +175,11 @@ pub fn refresh(app: &tauri::AppHandle) {
     let Some(state) = app.try_state::<TrayUi>() else {
         return;
     };
-    if state.stopped() || state.refreshing.swap(true, Ordering::AcqRel) {
+    if state.stopped() {
+        return;
+    }
+    if state.refreshing.swap(true, Ordering::AcqRel) {
+        state.refresh_pending.store(true, Ordering::Release);
         return;
     }
     let handle = app.clone();
@@ -181,41 +187,53 @@ pub fn refresh(app: &tauri::AppHandle) {
         let Some(ui) = handle.try_state::<TrayUi>() else {
             return;
         };
-        let engine = handle.state::<Engine>();
-        let running = engine.status().state == "running";
-        let proxy = proxy_for_port(engine.port());
-        let tun = if running {
-            tun_status(engine.port()).ok()
-        } else {
-            None
-        };
-        let busy = ui.busy.load(Ordering::Acquire);
-        let previous = *ui.last.lock().unwrap();
-        let values = (
-            running && proxy.enabled,
-            running && proxy.supported && !busy,
-            running
-                && tun
-                    .as_ref()
-                    .map(|v| v["enabled"].as_bool() == Some(true))
-                    .unwrap_or(previous.is_some_and(|v| v.2)),
-            running
-                && tun
-                    .as_ref()
-                    .is_some_and(|v| v["supported"].as_bool() == Some(true))
-                && !busy,
-        );
-        if !ui.stopped() {
-            let mut last = ui.last.lock().unwrap();
-            if last.as_ref() != Some(&values) {
-                let _ = ui.proxy.set_checked(values.0);
-                let _ = ui.proxy.set_enabled(values.1);
-                let _ = ui.tun.set_checked(values.2);
-                let _ = ui.tun.set_enabled(values.3);
-                *last = Some(values);
+        loop {
+            ui.refresh_pending.store(false, Ordering::Release);
+            let engine = handle.state::<Engine>();
+            let running = engine.status().state == "running";
+            let proxy = proxy_for_port(engine.port());
+            let tun = if running {
+                tun_status(engine.port()).ok()
+            } else {
+                None
+            };
+            if !ui.stopped() {
+                let mut last = ui.last.lock().unwrap();
+                if !ui.busy.load(Ordering::Acquire) {
+                    let previous = *last;
+                    let values = (
+                        running && proxy.enabled,
+                        running && proxy.supported,
+                        running
+                            && tun
+                                .as_ref()
+                                .map(|v| v["enabled"].as_bool() == Some(true))
+                                .unwrap_or(previous.is_some_and(|v| v.2)),
+                        running
+                            && tun
+                                .as_ref()
+                                .is_some_and(|v| v["supported"].as_bool() == Some(true)),
+                    );
+                    if last.as_ref() != Some(&values) {
+                        let _ = ui.proxy.set_checked(values.0);
+                        let _ = ui.proxy.set_enabled(values.1);
+                        let _ = ui.tun.set_checked(values.2);
+                        let _ = ui.tun.set_enabled(values.3);
+                        *last = Some(values);
+                    }
+                }
+            }
+            if ui.stopped() || !ui.refresh_pending.swap(false, Ordering::AcqRel) {
+                ui.refreshing.store(false, Ordering::Release);
+                if !ui.stopped()
+                    && ui.refresh_pending.load(Ordering::Acquire)
+                    && !ui.refreshing.swap(true, Ordering::AcqRel)
+                {
+                    continue;
+                }
+                break;
             }
         }
-        ui.refreshing.store(false, Ordering::Release);
     });
 }
 
@@ -226,14 +244,17 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
     if ui.stopped() || ui.busy.swap(true, Ordering::AcqRel) {
         return;
     }
-    if let Some(previous) = *ui.last.lock().unwrap() {
-        // Native check items toggle on click. Keep the confirmed state while
-        // authorization and the engine operation are still in progress.
-        let _ = ui.proxy.set_checked(previous.0);
-        let _ = ui.tun.set_checked(previous.2);
+    {
+        let last = ui.last.lock().unwrap();
+        if let Some(previous) = *last {
+            // Native check items toggle on click. Keep the confirmed state while
+            // authorization and the engine operation are still in progress.
+            let _ = ui.proxy.set_checked(previous.0);
+            let _ = ui.tun.set_checked(previous.2);
+        }
+        let _ = ui.proxy.set_enabled(false);
+        let _ = ui.tun.set_enabled(false);
     }
-    let _ = ui.proxy.set_enabled(false);
-    let _ = ui.tun.set_enabled(false);
     let handle = app.clone();
     std::thread::spawn(move || {
         let Some(ui) = handle.try_state::<TrayUi>() else {

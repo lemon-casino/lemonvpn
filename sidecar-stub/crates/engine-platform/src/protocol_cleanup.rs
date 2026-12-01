@@ -54,19 +54,16 @@ fn running(pid: u32) -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::{
-            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER},
-            System::Threading::{
-                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
+            Foundation::{CloseHandle, GetLastError, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT},
+            System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
         };
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
         if handle == 0 {
             return GetLastError() != ERROR_INVALID_PARAMETER;
         }
-        let mut exit = 259;
-        let okay = GetExitCodeProcess(handle, &mut exit);
+        let status = WaitForSingleObject(handle, 0);
         CloseHandle(handle);
-        return okay == 0 || exit == 259;
+        return status == WAIT_TIMEOUT;
     }
     #[cfg(unix)]
     unsafe {

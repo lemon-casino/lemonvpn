@@ -1090,7 +1090,7 @@ index f3667d4..efa2be8 100644
 +    );
 +  }, [kind, providerId, model.data]);
    const add = () => {
-     const base = {id: resourceId(), name: '', enabled: true};
+     const base = {id: resourceId(), name: ''};
      const condition = initialCondition ?? 'domain(suffix: example.com)';
 @@ -73,14 +97,14 @@ export function ResourceManager({kind, initialCondition}: {kind: ResourceKind; i
          : kind === 'resolvers'
@@ -1099,8 +1099,8 @@ index f3667d4..efa2be8 100644
 -            ? {...base, members: [], strategy: 'fallback'}
 +            ? {...base, members: [], strategy: 'fallback', failover: ''}
              : kind === 'policies'
-               ? {...base, condition, pool: model.data?.document.pools[0]?.id ?? '', address_mode: 'inherit'}
-               : {...base, condition, outbound: 'direct'};
+               ? {...base, enabled: true, condition, pool: model.data?.document.pools[0]?.id ?? '', address_mode: 'inherit'}
+               : {...base, enabled: true, condition, outbound: 'direct'};
      setEditing(row);
    };
    const reorder = (id: string, before: string) => {

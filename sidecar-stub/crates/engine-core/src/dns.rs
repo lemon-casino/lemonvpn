@@ -206,6 +206,7 @@ pub(crate) fn forward_wire(query: &[u8]) -> io::Result<Vec<u8>> {
         return Err(invalid("DNS 查询无效"));
     }
     let (name, end) = read_name(query, 12)?;
+    let name = name.to_ascii_lowercase();
     if query.len() < end + 4 {
         return Err(invalid("DNS 查询截断"));
     }
@@ -353,7 +354,9 @@ pub(crate) fn validate_wire(query:&[u8],reply:&[u8])->io::Result<()> {
     }
     let (question, end) = read_name(query, 12)?;
     let (returned, after) = read_name(&reply, 12)?;
-    if question != returned || query.get(end..end + 4) != reply.get(after..after + 4) {
+    if !question.eq_ignore_ascii_case(&returned)
+        || query.get(end..end + 4) != reply.get(after..after + 4)
+    {
         return Err(invalid("DNS 响应问题不匹配"));
     }
     Ok(())
@@ -539,6 +542,7 @@ fn cache_put_checked(name:&str,kind:&'static str,status:&str,answers:&[Answer],u
     if status != "NOERROR" || answers.is_empty() {
         return None;
     }
+    let name = name.to_ascii_lowercase();
     let ttl = answers
         .iter()
         .map(|answer| answer.ttl)
@@ -565,7 +569,7 @@ fn cache_put_checked(name:&str,kind:&'static str,status:&str,answers:&[Answer],u
             0,
             Entry {
                 id: id.clone(),
-                domain: name.to_owned(),
+                domain: name,
                 kind,
                 status: status.to_owned(),
                 answers: answers.to_vec(),
@@ -1184,6 +1188,7 @@ fn skip_name(bytes: &[u8], mut offset: usize) -> io::Result<usize> {
 
 pub(crate) fn read_name(bytes: &[u8], offset: usize) -> io::Result<(String, usize)> {
     let mut labels = Vec::new();
+    let mut wire_len = 0usize;
     let mut position = offset;
     let mut next = None;
     let mut hops = 0;
@@ -1209,8 +1214,16 @@ pub(crate) fn read_name(bytes: &[u8], offset: usize) -> io::Result<(String, usiz
             return Err(invalid("DNS 名称标签非法"));
         }
         if length == 0 {
+            wire_len += 1;
+            if wire_len > 255 {
+                return Err(invalid("DNS 名称过长"));
+            }
             position += 1;
             break;
+        }
+        wire_len += 1 + usize::from(length);
+        if wire_len >= 255 {
+            return Err(invalid("DNS 名称过长"));
         }
         let start = position + 1;
         let end = start + usize::from(length);

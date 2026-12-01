@@ -211,7 +211,7 @@ fn udp_associate(
         crate::lan_udp::Association::open(SocketAddr::new(peer.ip(), requested_port))
             .map(AssociationSocket::Lan)
     } else {
-        UdpSocket::bind("127.0.0.1:0").and_then(|socket| {
+        UdpSocket::bind(SocketAddr::new(client.local_addr()?.ip(), 0)).and_then(|socket| {
             socket.set_nonblocking(true)?;
             Ok(AssociationSocket::Local(socket))
         })
@@ -335,7 +335,9 @@ fn udp_associate(
                     match flow.relay.recv(&mut bytes) {
                         Ok((length, host, port)) => {
                             let mut packet = vec![0, 0, 0];
-                            crate::compat::write_address(&mut packet, &host, port)?;
+                            if crate::compat::write_address(&mut packet, &host, port).is_err() {
+                                continue;
+                            }
                             packet.extend_from_slice(&bytes[..length]);
                             if !flow.live.closed() && socket.send_to(&packet, recipient).is_ok() {
                                 crate::state::add_download(length as u64);

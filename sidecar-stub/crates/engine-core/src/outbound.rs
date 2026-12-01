@@ -123,6 +123,8 @@ pub fn socks5(
 
     negotiate(&mut stream, name, username, password)?;
     send_connect(&mut stream, name, host, port)?;
+    stream.set_read_timeout(None)?;
+    stream.set_write_timeout(None)?;
     Ok(stream)
 }
 
