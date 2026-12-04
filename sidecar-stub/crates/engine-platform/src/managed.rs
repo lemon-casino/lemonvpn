@@ -139,6 +139,35 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_linux_child(command: Command) -> io::Result<Child> {
+    use std::sync::{mpsc, OnceLock};
+    type Job = (Command, mpsc::SyncSender<io::Result<Child>>);
+    static SPAWNER: OnceLock<mpsc::Sender<Job>> = OnceLock::new();
+    let tx = SPAWNER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Job>();
+        // On Linux PR_SET_PDEATHSIG fires when the spawning *thread* exits, not
+        // when the whole process exits. Route every kernel spawn through one
+        // process-lived thread so short-lived HTTP/SOCKS workers exiting never
+        // SIGKILL the child kernel, while process termination still reaps it.
+        thread::Builder::new()
+            .name("linux-core-spawner".into())
+            .spawn(move || {
+                while let Ok((mut cmd, reply)) = rx.recv() {
+                    let _ = reply.send(cmd.spawn());
+                }
+            })
+            .expect("spawn linux-core-spawner thread");
+        tx
+    });
+    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+    tx.send((command, reply_tx))
+        .map_err(|_| io::Error::other("内核启动线程已停止"))?;
+    reply_rx
+        .recv()
+        .map_err(|_| io::Error::other("内核启动线程异常退出"))?
+}
+
 pub struct CoreProcess {
     child: Child,
     #[cfg(windows)]
@@ -199,7 +228,9 @@ impl CoreProcess {
         }
         #[cfg(windows)]
         let mut child = Child::spawn(binary, &directory, &file, tun)?;
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let child = spawn_linux_child(command)?;
+        #[cfg(all(not(windows), not(target_os = "linux")))]
         let child = command.spawn()?;
         #[cfg(windows)]
         let job = unsafe {
@@ -866,6 +897,42 @@ mod tests {
         assert_eq!(
             read_response(&b"HTTP/1.1 204 No Content\r\n\r\n"[..]).unwrap(),
             ""
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_pdeathsig_child_survives_caller_thread_exit() {
+        use std::os::unix::process::CommandExt;
+        let parent_pid = unsafe { libc::getpid() };
+        let mut child = thread::spawn(move || {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("10")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    if libc::getppid() != parent_pid {
+                        libc::raise(libc::SIGKILL);
+                    }
+                    Ok(())
+                });
+            }
+            spawn_linux_child(cmd).unwrap()
+        })
+        .join()
+        .unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let exited = child.try_wait().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(
+            exited.is_none(),
+            "child was killed by PR_SET_PDEATHSIG after worker thread exited: {exited:?}"
         );
     }
 }

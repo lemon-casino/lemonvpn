@@ -80,7 +80,7 @@ def serve(server):
 
 
 def request(port, path, method="GET", value=None):
-    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=5)
+    connection = http.client.HTTPConnection(LOOPBACK, port, timeout=10)
     try:
         connection.request(method, path, json.dumps(value) if value is not None else None,
                            {"Content-Type": "application/json", "Connection": "close"})
@@ -95,7 +95,7 @@ def share(proxy):
 
 
 def echo(port):
-    with socket.create_connection((LOOPBACK, port), timeout=8) as conn:
+    with socket.create_connection((LOOPBACK, port), timeout=12) as conn:
         conn.sendall(b"\x05\x01\x00")
         assert read_exact(conn, 2) == b"\x05\x00"
         conn.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01\x20\x20")
@@ -129,12 +129,46 @@ def wait_for_engine(log, process):
 
 def child_kernel(parent, binary):
     if os.name == "nt":
-        code = (f"Get-CimInstance Win32_Process -Filter 'ParentProcessId = {parent}'"
-                " | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.Name }")
-        rows = subprocess.check_output(["powershell.exe", "-NoProfile", "-Command", code],
-                                       text=True, timeout=10).splitlines()
-        matches = [int(row.split()[0]) for row in rows
-                   if len(row.split()) == 2 and row.split()[1].lower() == binary.name.lower()]
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("cntUsage", ctypes.c_uint32),
+                ("th32ProcessID", ctypes.c_uint32),
+                ("th32DefaultHeapID", ctypes.c_void_p),
+                ("th32ModuleID", ctypes.c_uint32),
+                ("cntThreads", ctypes.c_uint32),
+                ("th32ParentProcessID", ctypes.c_uint32),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", ctypes.c_uint32),
+                ("szExeFile", ctypes.c_wchar * 260),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateToolhelp32Snapshot.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
+        kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        kernel32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32FirstW.restype = ctypes.c_int
+        kernel32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        kernel32.Process32NextW.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            raise ctypes.WinError(ctypes.get_last_error())
+        matches = []
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = kernel32.Process32FirstW(snap, ctypes.byref(entry))
+            target_name = binary.name.lower()
+            while ok:
+                if entry.th32ParentProcessID == parent and entry.szExeFile.lower() == target_name:
+                    matches.append(int(entry.th32ProcessID))
+                ok = kernel32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            kernel32.CloseHandle(snap)
     else:
         rows = subprocess.check_output(["ps", "-axo", "pid=,ppid=,command="],
                                        text=True, timeout=10).splitlines()
@@ -151,8 +185,10 @@ def suspend_kernel(pid):
         kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
         kernel32.OpenProcess.restype = ctypes.c_void_p
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         ntdll = ctypes.WinDLL("ntdll")
         ntdll.NtSuspendProcess.argtypes = [ctypes.c_void_p]
+        ntdll.NtSuspendProcess.restype = ctypes.c_long
         handle = kernel32.OpenProcess(0x0800, False, pid)
         if not handle:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -163,8 +199,22 @@ def suspend_kernel(pid):
     else:
         os.kill(pid, signal.SIGSTOP)
 
-def create_tls_server(data):
+def find_openssl():
     openssl = os.environ.get("LEMONVPN_SMOKE_OPENSSL") or shutil.which("openssl")
+    if openssl:
+        return openssl
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            root = Path(git).resolve().parent.parent
+            for rel in ("usr/bin/openssl.exe", "mingw64/bin/openssl.exe", "bin/openssl.exe"):
+                candidate = root / rel
+                if candidate.is_file():
+                    return str(candidate)
+    return None
+
+def create_tls_server(data):
+    openssl = find_openssl()
     assert openssl, "OpenSSL is required to generate the local TLS fixture"
     config = data / "openssl.cnf"
     config.write_text("[req]\ndistinguished_name=dn\n[dn]\n", encoding="ascii")

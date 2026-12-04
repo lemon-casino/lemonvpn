@@ -393,15 +393,19 @@ impl Backend {
             return;
         }
         self.health_check = Instant::now();
-        let responsive = self.process.as_mut().is_some_and(|process| {
-            process.alive()
-                && process.probe_controller(Duration::from_millis(500)).is_ok()
-                && process.probe_socks_listener(self.direct_port, &self.password).is_ok()
-        });
+        let alive = self.process.as_mut().is_some_and(CoreProcess::alive);
+        let responsive = alive
+            && self.process.as_ref().is_some_and(|process| {
+                process.probe_controller(Duration::from_millis(500)).is_ok()
+                    && process.probe_socks_listener(self.direct_port, &self.password).is_ok()
+            });
         if responsive {
             self.failures = 0;
             let _ = collect_entries(self, false);
             return;
+        }
+        if !alive {
+            self.process.take();
         }
         self.failures = self.failures.saturating_add(1);
         if self.process.is_some() && self.failures < 3 {

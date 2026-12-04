@@ -38,16 +38,16 @@
       "platform": "linux",
       "arch": "arm64",
       "name": "linuxdeploy-plugin-appimage-aarch64.AppImage",
-      "url": "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/602435012",
-      "sha256": "518f4b49a561c157b23fd1ba4e857b8fa2271a038ac711bdedab6f018acbe7e5",
+      "url": "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/228937549",
+      "sha256": "83c292149274965a865dcd44c135cfca8ba28c6b7de3eb628d4b8b5f248af17c",
       "destination": "linuxdeploy-plugin-appimage.AppImage"
     },
     {
       "platform": "linux",
       "arch": "x64",
       "name": "linuxdeploy-plugin-appimage-x86_64.AppImage",
-      "url": "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/602435573",
-      "sha256": "49d6a17160675a6bd1781699aae6bdf7692d98552e02a3671d2183d10547842e",
+      "url": "https://api.github.com/repos/linuxdeploy/linuxdeploy-plugin-appimage/releases/assets/228937581",
+      "sha256": "992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3",
       "destination": "linuxdeploy-plugin-appimage.AppImage"
     },
     {
@@ -71,8 +71,8 @@
       "platform": "linux",
       "arch": "arm64",
       "name": "runtime-aarch64",
-      "url": "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657373827",
-      "sha256": "9a72a744d221576c9347ec074243acc5c3c7568896b12714e0e82e9f0bf47900",
+      "url": "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/326011362",
+      "sha256": "00cbdfcf917cc6c0ff6d3347d59e0ca1f7f45a6df1a428a0d6d8a78664d87444",
       "destination": "runtime-aarch64",
       "environment": "LDAI_RUNTIME_FILE"
     },
@@ -80,8 +80,8 @@
       "platform": "linux",
       "arch": "x64",
       "name": "runtime-x86_64",
-      "url": "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641",
-      "sha256": "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46",
+      "url": "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/326011592",
+      "sha256": "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d",
       "destination": "runtime-x86_64",
       "environment": "LDAI_RUNTIME_FILE"
     }
