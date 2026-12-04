@@ -89,7 +89,12 @@ pub fn run(body: &str) -> Result<Value, String> {
     }
     let provider_matches=snapshot.sets.values().map(|set|json!({"id":set.id,"sha256":set.digest,"known":set.set.known(&input),"matched":set.set.matches(&input),"count":set.set.entries.len()})).collect::<Vec<_>>();
     let settings = crate::dns_settings::current().map_err(|e| e.to_string())?;
-    let excluded = crate::dns_local::private_name(&host)||settings.filters.iter().any(|pattern| crate::platform::dns_settings::filter_matches(pattern, &host));
+    let excluded = crate::dns_local::private_name(&host)
+        || crate::platform::dns_settings::is_builtin_exclusion(&host)
+        || settings
+            .filters
+            .iter()
+            .any(|pattern| crate::platform::dns_settings::filter_matches(pattern, &host));
     let address_mode = if settings.mode == "redir-host" || excluded {
         "real-ip"
     } else {

@@ -70,36 +70,76 @@ cleanup_lan_rules() {
   LAN_RULE_CIDRS=()
 }
 
+add_physical_route_rule() {
+  local family="$1" cidr="$2" label="$3"
+  local i
+  for i in "${!LAN_RULE_CIDRS[@]}"; do
+    if [[ "${LAN_RULE_FAMILIES[$i]}" == "$family" && "${LAN_RULE_CIDRS[$i]}" == "$cidr" ]]; then
+      return 0
+    fi
+  done
+  if ! ip "$family" rule add to "$cidr" lookup main pref "$LAN_RULE_PREF" \
+      protocol "$LAN_RULE_PROTOCOL" 2>/dev/null; then
+    # Reclaim exact LemonVPN rules left by a terminated supervisor.
+    local existing
+    existing="$(ip -N -o "$family" rule show | awk -v pref="$LAN_RULE_PREF:" \
+      -v dest="$cidr" -v proto="$LAN_RULE_PROTOCOL" \
+      'NF == 9 && $1 == pref && $2 == "from" && $3 == "all" && $4 == "to" &&
+       $5 == dest && $6 == "lookup" && $7 == "254" && $8 == "proto" && $9 == proto')" || return 1
+    if [[ -z "$existing" ]]; then
+      log "Cannot preserve physical route $cidr ($label)."
+      return 1
+    fi
+  fi
+  LAN_RULE_FAMILIES+=("$family")
+  LAN_RULE_CIDRS+=("$cidr")
+  log "TUN: keeping $cidr on the physical route ($label)"
+}
+
 add_lan_exclusions() {
   # Keep both address families reachable on the LAN before capture at 9000.
   local family iface cidr
-  local -A seen=()
   for family in -4 -6; do
     while read -r iface cidr; do
       case "$iface" in
         lo|docker*|br-*|veth*|virbr*|tun*|LemonVPN) continue ;;
       esac
       [[ "$cidr" == */* ]] || continue
-      [[ -z "${seen["$family|$cidr"]:-}" ]] || continue
-      seen["$family|$cidr"]=1
-      if ! ip "$family" rule add to "$cidr" lookup main pref "$LAN_RULE_PREF" \
-          protocol "$LAN_RULE_PROTOCOL" 2>/dev/null; then
-        # Reclaim exact LemonVPN rules left by a terminated supervisor.
-        local existing
-        existing="$(ip -N -o "$family" rule show | awk -v pref="$LAN_RULE_PREF:" \
-          -v dest="$cidr" -v proto="$LAN_RULE_PROTOCOL" \
-          'NF == 9 && $1 == pref && $2 == "from" && $3 == "all" && $4 == "to" &&
-           $5 == dest && $6 == "lookup" && $7 == "254" && $8 == "proto" && $9 == proto')" || return 1
-        if [[ -z "$existing" ]]; then
-          log "Cannot preserve LAN route $cidr ($iface)."
-          return 1
-        fi
-      fi
-      LAN_RULE_FAMILIES+=("$family")
-      LAN_RULE_CIDRS+=("$cidr")
-      log "TUN: keeping $cidr on the physical route ($iface)"
-    done < <(ip -o "$family" route show table main proto kernel scope link 2>/dev/null | \
+      [[ "$cidr" == fe80::* ]] && continue
+      add_physical_route_rule "$family" "$cidr" "$iface" || return 1
+    done < <(ip -o "$family" route show table main scope link 2>/dev/null | \
       awk '{iface=""; for (i=2; i<NF; i++) if ($i=="dev") {iface=$(i+1); break} if (iface != "" && $1 != "default") print iface, $1}')
+  done
+}
+
+add_custom_exclusions() {
+  local raw="${LEMONVPN_TUN_EXCLUDE_CIDRS:-}"
+  [[ -n "${raw//[[:space:],]/}" ]] || return 0
+  local entry family addr prefix octet
+  local -a entries=() octets=()
+  IFS=',' read -ra entries <<< "$raw"
+  for entry in "${entries[@]}"; do
+    entry="${entry#"${entry%%[![:space:]]*}"}"
+    entry="${entry%"${entry##*[![:space:]]}"}"
+    [[ -n "$entry" ]] || continue
+    [[ "$entry" == */* ]] || { log "Invalid LEMONVPN_TUN_EXCLUDE_CIDRS entry: $entry"; return 1; }
+    addr="${entry%/*}"
+    prefix="${entry#*/}"
+    [[ "$prefix" =~ ^[0-9]{1,3}$ ]] || { log "Invalid LEMONVPN_TUN_EXCLUDE_CIDRS prefix: $entry"; return 1; }
+    if [[ "$addr" == *:* ]]; then
+      [[ "$addr" =~ ^[0-9A-Fa-f:.]+$ ]] && (( 10#$prefix >= 1 && 10#$prefix <= 128 )) \
+        || { log "Invalid IPv6 CIDR in LEMONVPN_TUN_EXCLUDE_CIDRS: $entry"; return 1; }
+      family=-6
+    else
+      [[ "$addr" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && (( 10#$prefix >= 1 && 10#$prefix <= 32 )) \
+        || { log "Invalid IPv4 CIDR in LEMONVPN_TUN_EXCLUDE_CIDRS: $entry"; return 1; }
+      IFS=. read -ra octets <<< "$addr"
+      for octet in "${octets[@]}"; do
+        (( 10#$octet <= 255 )) || { log "Invalid IPv4 CIDR in LEMONVPN_TUN_EXCLUDE_CIDRS: $entry"; return 1; }
+      done
+      family=-4
+    fi
+    add_physical_route_rule "$family" "$entry" "custom" || return 1
   done
 }
 
@@ -477,6 +517,9 @@ if [[ "${LEMONVPN_TUN:-0}" == 1 && -n "$BROKER_PID" ]]; then
   if [[ "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]] && ! add_lan_exclusions; then
     cleanup_lan_rules
     tun_unavailable "Could not preserve LAN routes"
+  elif ! add_custom_exclusions; then
+    cleanup_lan_rules
+    tun_unavailable "Could not apply custom TUN route exclusions"
   elif ! enable_tun; then
     cleanup_lan_rules
     tun_unavailable "TUN was requested but could not be enabled"

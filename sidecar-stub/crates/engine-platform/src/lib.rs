@@ -161,6 +161,19 @@ pub trait Platform: Send + Sync {
 pub struct PortablePlatform;
 impl Platform for PortablePlatform {}
 
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) fn enable_tcp_keepalive(stream: &TcpStream) {
+    // Long-lived outbound TCP flows proxied through the local gVisor TUN stack
+    // do not forward client-side TCP keepalives; keep the uplink socket alive
+    // and detect silent NAT/peer drops promptly.
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10));
+    #[cfg(not(windows))]
+    let keepalive = keepalive.with_retries(3);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
+}
+
 struct NativePlatform;
 
 impl Platform for NativePlatform {
@@ -172,9 +185,15 @@ impl Platform for NativePlatform {
     }
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn connect_tcp(&self, address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-        #[cfg(windows)] { windows::connect_tcp(address, timeout) }
-        #[cfg(target_os = "macos")] { darwin::connect_tcp(address, timeout) }
-        #[cfg(target_os = "linux")] { linux::connect_tcp(address, timeout) }
+        let stream = {
+            #[cfg(windows)] { windows::connect_tcp(address, timeout) }
+            #[cfg(target_os = "macos")] { darwin::connect_tcp(address, timeout) }
+            #[cfg(target_os = "linux")] { linux::connect_tcp(address, timeout) }
+        }?;
+        if !address.ip().is_loopback() {
+            enable_tcp_keepalive(&stream);
+        }
+        Ok(stream)
     }
 
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
@@ -261,3 +280,24 @@ mod session_proxy_linux;
 pub mod autostart_linux;
 #[cfg(windows)]
 pub mod parent;
+
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+mod tests {
+    use super::enable_tcp_keepalive;
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn enables_tcp_keepalive_on_outbound_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener addr");
+        let client = TcpStream::connect(addr).expect("connect loopback");
+        let _accepted = listener.accept().expect("accept loopback");
+        enable_tcp_keepalive(&client);
+        assert_eq!(
+            socket2::SockRef::from(&client)
+                .keepalive()
+                .expect("read SO_KEEPALIVE"),
+            true
+        );
+    }
+}

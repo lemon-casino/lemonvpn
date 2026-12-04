@@ -298,7 +298,7 @@ impl Policy {
     }
 
     pub(crate) fn automatic(self) -> bool {
-        !matches!(self, Self::Selector | Self::Fixed(_) | Self::Random)
+        !matches!(self, Self::Selector | Self::Fixed(_))
     }
 }
 
@@ -2149,6 +2149,10 @@ fn group_body(config: &Config, id: &str) -> Option<String> {
     );
     let mut body: serde_json::Value = serde_json::from_str(&body).ok()?;
     body["x-lemonvpn-chain"] = proxy_chain::preview(config, group);
+    body["runtime"]["x-lemonvpn-policy-health"] = serde_json::json!({
+        "tcp": crate::group_policy::group_runtime_diagnostics(group, &config.nodes, "tcp"),
+        "udp": crate::group_policy::group_runtime_diagnostics(group, &config.nodes, "udp"),
+    });
     Some(body.to_string())
 }
 fn member_id(config:&Config,name:&str)->String {
@@ -2948,7 +2952,8 @@ fn parse_group_line(text: &str, line: u32, group: &mut Option<RawGroup>) {
 }
 
 pub(crate) fn parse_policy(value: &str) -> Option<Policy> {
-    match value {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
         "select" | "selector" => Some(Policy::Selector),
         "random" => Some(Policy::Random),
         "urltest" | "min" | "min_moving_avg" => Some(Policy::MovingAverage),
@@ -2957,7 +2962,7 @@ pub(crate) fn parse_policy(value: &str) -> Option<Policy> {
         "score" => Some(Policy::Score),
         "fallback" => Some(Policy::Fallback),
         "roundrobin" | "round_robin" | "loadbalance" | "balance" => Some(Policy::RoundRobin),
-        _ => value
+        _ => lower
             .strip_prefix("fixed(")
             .and_then(|rest| rest.strip_suffix(')'))
             .and_then(|index| index.trim().parse().ok())

@@ -45,6 +45,25 @@ fn broker_payload(mut value:Value)->io::Result<Value>{
 #[cfg(any(windows,target_os="macos",target_os="linux"))]
 fn send_dns_settings(settings:&DnsSettings)->io::Result<Value>{broker_payload(json!({"action":"dns_settings","dns_settings":settings}))}
 
+/// Loopback plus Cloudflare Tunnel edge ranges so local `cloudflared`
+/// connectors reach their edge endpoints directly over the physical uplink
+/// instead of being terminated inside the gVisor TUN stack.
+pub const ROUTE_EXCLUDE_ADDRESSES: [&str; 6] = [
+    "127.0.0.0/8",
+    "::1/128",
+    "198.41.192.0/24",
+    "198.41.200.0/24",
+    "2606:4700:a0::/48",
+    "2606:4700:a8::/48",
+];
+
+pub fn route_exclude_addresses(ipv6_enabled: bool) -> Vec<&'static str> {
+    ROUTE_EXCLUDE_ADDRESSES
+        .into_iter()
+        .filter(|cidr| ipv6_enabled || !cidr.contains(':'))
+        .collect()
+}
+
 pub fn configuration(router_port: u16, dns_port: u16, password: &str) -> io::Result<Value> {
     if router_port < 1024
         || password.len() != 64
@@ -62,7 +81,7 @@ pub fn configuration(router_port: u16, dns_port: u16, password: &str) -> io::Res
         "ipv6":true,"allow-lan":false,"mode":"rule","log-level":"warning","find-process-mode":"off",
         "proxies":[{"name":"LemonVPN-Router","type":"socks5","server":"127.0.0.1","port":router_port,"username":"lemonvpn-tun","password":password,"udp":true}],
         "rules":["MATCH,LemonVPN-Router"],
-        "tun":{"enable":true,"device":"LemonVPN","stack":"gvisor","auto-route":true,"auto-detect-interface":true,"dns-mode":"native","strict-route":true,"mtu":1500,"dns-hijack":["any:53","tcp://any:53"],"inet6-address":["fdfe:dcba:9876::1/126"],"route-address":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"],"route-exclude-address":["127.0.0.0/8","::1/128"],"udp-timeout":120},
+        "tun":{"enable":true,"device":"LemonVPN","stack":"gvisor","auto-route":true,"auto-detect-interface":true,"dns-mode":"native","strict-route":true,"mtu":1500,"dns-hijack":["any:53","tcp://any:53"],"inet6-address":["fdfe:dcba:9876::1/126"],"route-address":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"],"route-exclude-address":ROUTE_EXCLUDE_ADDRESSES,"udp-timeout":120},
         "dns":{"enable":true,"ipv6":true,"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16","fake-ip-range6":"fc00::/18","default-nameserver":["223.5.5.5","1.1.1.1"],"nameserver":[format!("udp://127.0.0.1:{dns_port}")],"respect-rules":false},
         "profile":{"store-selected":false,"store-fake-ip":false},
     });

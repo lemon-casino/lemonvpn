@@ -1,4 +1,124 @@
+diff --git a/src/api/client.ts b/src/api/client.ts
+index 35f8e809..b3daa119 100644
+--- a/src/api/client.ts
++++ b/src/api/client.ts
+@@ -245,23 +245,25 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+     while (true) {
+       await wait(delay, signal);
+       let response: Response;
++      let operation: OperationState;
+       try {
+         response = await send(url, {headers, cache: 'no-store', signal});
++        if (!response.ok) {
++          const error = await responseError(response);
++          // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
++          if (!error.transient) throw error;
++          dropped = 0;
++          delay = error.retryAfter!;
++          continue;
++        }
++        operation = await response.json();
+         dropped = 0;
+       } catch (error) {
+-        // A dropped connection says nothing about the accepted operation; ask again a few times before giving up.
+-        if (signal?.aborted || ++dropped > 3) throw error;
++        // Definitive HTTP errors fail immediately; dropped connections or truncated bodies ask again before giving up.
++        if (signal?.aborted || (error instanceof ApiError && error.status > 0 && !error.transient) || ++dropped > 3) throw error;
+         delay = Math.min(delay * 2, 30);
+         continue;
+       }
+-      if (!response.ok) {
+-        const error = await responseError(response);
+-        // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
+-        if (!error.transient) throw error;
+-        delay = error.retryAfter!;
+-        continue;
+-      }
+-      const operation: OperationState = await response.json();
+       if (operationDone(operation.status)) return operation;
+       delay = retryAfter(response);
+     }
+@@ -307,11 +309,13 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+             throw error;
+           }
+           if (!response.body) throw clientError(response.status, 'empty_stream', 'Response has no event stream', 'ui.errNoStream');
++          let sawReady = false;
+           await readSse(
+             response.body,
+             frame => {
+               if (frame.id !== undefined) cursor = frame.id;
+               if (frame.event === 'stream.ready') {
++                sawReady = true;
+                 backoff = 1;
+                 onConnectionChange?.(true);
+               }
+@@ -329,7 +333,12 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
+             alive
+           );
+           onConnectionChange?.(false);
+-          await wait(retryAfter(response), signal);
++          if (sawReady) {
++            await wait(retryAfter(response), signal);
++          } else {
++            await wait(Math.max(backoff, retryAfter(response)), signal);
++            backoff = Math.min(backoff * 2, 30);
++          }
+         } catch (error) {
+           if (signal?.aborted) throw error;
+           // An oversized frame would arrive again on resuming, so it ends the stream like a definitive 4xx.
+diff --git a/src/api/engines/lemonvpn.ts b/src/api/engines/lemonvpn.ts
+index 1ca9efd8..d3721bc1 100644
+--- a/src/api/engines/lemonvpn.ts
++++ b/src/api/engines/lemonvpn.ts
+@@ -37,7 +37,11 @@ export const lemonvpn: Engine = {
+   snippet: settings => settings.map(({key, value}) => `${key}: ${value}`).join('\n'),
+   redactedSections: () => [],
+   daeText: true,
+-  groupPolicies: [...newGroupPolicies, {id: 'random', label: 'policy.kind.random'}, {id: 'fixed(0)', label: 'policy.kind.fixed'}],
++  groupPolicies: [
++    ...newGroupPolicies,
++    {id: 'random', label: 'policy.kind.random', description: 'group.policy.randomHint'},
++    {id: 'fixed(0)', label: 'policy.kind.fixed', description: 'group.policy.fixedHint'}
++  ],
+   nodeLinkSchemes: null,
+   globalSettings: null,
+   restartOnly: [],
+diff --git a/src/api/model.ts b/src/api/model.ts
+index 9ec3eec0..16958ce3 100644
+--- a/src/api/model.ts
++++ b/src/api/model.ts
+@@ -48,7 +48,28 @@ export type ProxyChain = {
+   source: 'configuration';
+   network_performed: false;
+ };
+-export type Group = Omit<Schema['Group'], 'config'> & {config: GroupConfig; 'x-lemonvpn-chain'?: ProxyChain | null};
++export type PolicyDegradedMember = {
++  member_id: string;
++  penalty_ms: number;
++  host_penalty_ms: number;
++  cooldown_remaining_ms: number;
++  consecutive_failures: number;
++  degradations: number;
++  reason: string | null;
++};
++export type PolicyNetworkHealth = {
++  held_member_id: string | null;
++  degraded_members: PolicyDegradedMember[];
++};
++export type PolicyHealth = {
++  tcp?: PolicyNetworkHealth;
++  udp?: PolicyNetworkHealth;
++};
++export type Group = Omit<Schema['Group'], 'config' | 'runtime'> & {
++  config: GroupConfig;
++  runtime: Schema['Group']['runtime'] & {'x-lemonvpn-policy-health'?: PolicyHealth | null};
++  'x-lemonvpn-chain'?: ProxyChain | null;
++};
+ export type GroupConfigDocument = Omit<Schema['GroupConfigDocument'], 'config'> & {config: GroupConfig};
+ export type GroupSummary = Schema['GroupSummary'] & {'x-lemonvpn-chain'?: boolean};
+ export type GroupSelectionRequest = Schema['GroupSelectionRequest'];
 diff --git a/src/dae/groups.ts b/src/dae/groups.ts
+index 61034077..ccc59564 100644
 --- a/src/dae/groups.ts
 +++ b/src/dae/groups.ts
 @@ -1,3 +1,4 @@
@@ -6,7 +126,7 @@ diff --git a/src/dae/groups.ts b/src/dae/groups.ts
  import {blockFields, isBareName, isFragment, isQuotable, quote, scanConfig, unquote, type TextBlock, type TextField, type TextToken} from './text';
  
  export type GroupEntry = {
-@@ -386,6 +387,10 @@
+@@ -386,6 +387,10 @@ export const dnsConditionKinds: Record<'request' | 'response', DnsConditionKind[
    response: [...dnsRequestKinds, 'upstream', 'answerIp', 'answerGeoip']
  };
  export type RuleConditionKind = ConditionKind | DnsConditionKind;
@@ -17,7 +137,7 @@ diff --git a/src/dae/groups.ts b/src/dae/groups.ts
  // Null when the values cannot be written as one condition, such as `a) # x` or an apostrophe that needs quoting.
  export function ruleCondition(kind: RuleConditionKind, value: string): string | null {
    if (kind === 'ruleset' || kind === 'qnameRuleset') return /^[A-Za-z0-9_-]{1,80}$/.test(value.trim()) ? `ruleset('${value.trim()}')` : null;
-@@ -394,6 +399,11 @@
+@@ -394,6 +399,11 @@ export function ruleCondition(kind: RuleConditionKind, value: string): string |
      .map(v => v.trim())
      .filter(Boolean);
    if (values.some(v => syntax.test(v) || (v.includes(':') && !isQuotable(v)))) return null;
@@ -29,788 +149,8 @@ diff --git a/src/dae/groups.ts b/src/dae/groups.ts
    const condition = conditionText(kind, values);
    return isFragment(condition) && !condition.includes('->') ? condition : null;
  }
-diff --git a/src/features/rules/view.ts b/src/features/rules/view.ts
---- a/src/features/rules/view.ts
-+++ b/src/features/rules/view.ts
-@@ -24,7 +24,7 @@
- import {isFragment, scanConfig, unquote} from '../../dae/text';
- import {localTime, formatLatency} from '../../i18n/format';
- import {outboundLabel, preferredHealth, simulatedAddress} from '../../api/selectors';
--import {conditionKinds, type RuleConditionKind} from '../../dae/groups';
-+import {conditionKinds, ipRuleValue, type RuleConditionKind} from '../../dae/groups';
- import {fileName} from '../../dae/sources';
- import {coverageView, type CoverageView} from '../shared/coverageView';
- import {word} from '../../api/labels';
-@@ -395,7 +395,9 @@
-   return {
-     choices: kinds.map(id => ({id, label: t(ruleKindLabels[id])})),
-     hint: kindHints[kind],
--    help: ['domain', 'qnameFull'].includes(kind)
-+    help: ['domain', 'domainSuffix'].includes(kind) && (tokens => tokens.length > 0 && tokens.every(v => ipRuleValue(v) !== null))(value.split(/[,\s]+/).filter(Boolean))
-+      ? t('rule.ipAutoDetected')
-+      : ['domain', 'qnameFull'].includes(kind)
-       ? t('rule.fullDomainScope')
-       : ['domainSuffix', 'qnameSuffix'].includes(kind)
-         ? t('rule.suffixDomainScope')
-diff --git a/src/features/activity/view.ts b/src/features/activity/view.ts
---- a/src/features/activity/view.ts
-+++ b/src/features/activity/view.ts
-@@ -156,7 +156,7 @@
-   return {
-     since: outbounds ? t('act.since', {time: localTime(outbounds.counter_since, locale)}) : '',
-     total: formatBytes(usage.total, locale),
--    rows: usage.rows.map((row, i) => ({
-+    rows: usage.rows.filter(row => row.bytes !== null && row.bytes > 0n).slice(0, 10).map((row, i) => ({
-       name: outboundLabel(row.name, t),
-       value: row.percent === null ? null : Math.round(row.percent),
-       text: formatBytes(row.bytes, locale),
-diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
---- a/src/i18n/locales/zh-CN.json
-+++ b/src/i18n/locales/zh-CN.json
-@@ -44,8 +44,8 @@
-   "act.modeInterleaved": "routing 区段有普通规则排在 must 规则前面。请先把 must 规则移到 routing 区段最前面，再切换出站模式。",
-   "act.modeNoRouting": "主配置未包含 routing 区段",
-   "act.modeReadOnly": "只读",
--  "act.modeReadOnlyAction": "请确认 honk 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
--  "act.modeReadOnlyReason": "honk 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
-+  "act.modeReadOnlyAction": "请确认 引擎 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
-+  "act.modeReadOnlyReason": "引擎 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
-   "act.modeUnavailable": "此后端不提供",
-   "act.modeWhyReadOnly": "查看只读原因",
-   "act.noConnections": "此后端不提供连接",
-@@ -206,7 +206,7 @@
-   "config.discard": "放弃修改",
-   "config.discardHelp": "离开后，以下项目的未保存修改将丢失：{drafts}。",
-   "config.discardTitle": "放弃未应用的修改？",
--  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 honk 以应用该文件；若文件更改了需重启的设置，请重启 honk",
-+  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 引擎 以应用该文件；若文件更改了需重启的设置，请重启 引擎",
-   "config.draftBackend": "后端配置",
-   "config.draftConfig": "配置文件",
-   "config.draftDiagnostics": "当前草稿的诊断",
-@@ -325,7 +325,7 @@
-   "config.openSourceAt": "打开配置文件：{where}",
-   "config.readOnly": "只读",
-   "config.readOnlyAttempt": "此文件只读",
--  "config.readOnlyHelp": "后端未开放写入配置。honk 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
-+  "config.readOnlyHelp": "后端未开放写入配置。引擎 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
-   "config.readOnlyNote": "后端未开放写入配置，只能在此查看。启用方法见上方说明。",
-   "config.recordingModule": "日志与记录",
-   "config.recordingModuleHelp": "在设置中调整日志级别、流量与 DNS 记录，在对应页面查看日志和事件。",
-@@ -338,7 +338,7 @@
-   "config.restart.copyFailed": "无法复制命令，请选中文本后手动复制",
-   "config.restart.docs": "重新加载与重启",
-   "config.restart.effect": "需重启才会生效",
--  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 honk。此命令适用于 systemd，其他 init 系统见安装指南。",
-+  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 引擎。此命令适用于 systemd，其他 init 系统见安装指南。",
-   "config.restart.planned": "预计下个版本支持直接写入，并提示重启。",
-   "config.restart.title": "{n} 项设置需重启",
-   "config.revisionHelp": "当前生效的配置内容的版本标识，内容变更并生效后会改变。",
-@@ -388,7 +388,7 @@
-   "config.validateNoMain": "后端未返回完整的主配置，因此无法校验",
-   "config.validateOther": "校验只涵盖主配置及其引入文件，不含此文件",
-   "config.warnings": "{n} 个警告",
--  "config.writeHelp": "若加载后磁盘上的文件已更改，honk 会拒绝写入。",
-+  "config.writeHelp": "若加载后磁盘上的文件已更改，引擎 会拒绝写入。",
-   "config.writeRestart": "{n} 项设置需重启才会生效，未写入",
-   "conn.activeCount": "{n} 条进行中",
-   "conn.addRuleFor": "为 {target} 添加路由规则",
-@@ -1009,8 +1009,8 @@
-   "login.invalidCredentials": "用户名或密码错误。",
-   "login.mismatch": "两次输入的密码不一致。",
-   "login.needsSetup": "后端尚未设置管理员，请先创建账号。",
--  "login.noApiNote": "请使用提供原生 API 的 honk 构建。",
--  "login.noApiTitle": "此 honk 构建未提供原生 API",
-+  "login.noApiNote": "请使用提供原生 API 的 引擎 构建。",
-+  "login.noApiTitle": "此 引擎 构建未提供原生 API",
-   "login.note": "{backend} 要求提供 Bearer Token；Token 仅保存在此浏览器中，并随每个请求的 Authorization 请求头发送。",
-   "login.password": "密码",
-   "login.passwordLong": "密码超过 128 个字符。",
-@@ -1160,7 +1160,7 @@
-   "nodes.leaveAllGroups": "移出所有可修改组",
-   "nodes.link": "节点链接",
-   "nodes.linkInvalid": "节点链接须为 协议://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
--  "nodes.linkRejected": "honk 无法读取此链接：{reason}",
-+  "nodes.linkRejected": "引擎 无法读取此链接：{reason}",
-   "nodes.linkTooLong": "添加节点的链接最多 {n} 个字符；更长的链接请在配置编辑器中写入",
-   "nodes.manageGroups": "管理所属组",
-   "nodes.manageGroupsHelp": "勾选加入，取消勾选移除；改选其他组即可更换。通过订阅或地区自动匹配的节点也可单独移出。移出时同步清除该节点在组内的默认或固定选择。",
-@@ -1239,7 +1239,7 @@
-   "nodes.xhttp.headerDuplicate": "Header 名称不能重复（不区分大小写）。",
-   "nodes.xhttp.headerName": "Header {n} 名称",
-   "nodes.xhttp.headerValue": "Header {n} 值",
--  "nodes.xhttp.help": "留空使用所示默认值。honk 保存时校验，修改选项会改变节点 ID。",
-+  "nodes.xhttp.help": "留空使用所示默认值。引擎 保存时校验，修改选项会改变节点 ID。",
-   "nodes.xhttp.host": "HTTP host",
-   "nodes.xhttp.mode": "模式",
-   "nodes.xhttp.noGrpcHeader": "省略 gRPC 内容类型（noGRPCHeader）",
-@@ -1299,8 +1299,8 @@
-   "ov.kind.other": "其他",
-   "ov.lastReload": "上次重载",
-   "ov.lim.close": "关闭连接",
--  "ov.lim.configMissing": "honk 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
--  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 honk。honk 加载配置期间或存储阻止写入时，仍无法写入。",
-+  "ov.lim.configMissing": "引擎 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
-+  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 引擎。引擎 加载配置期间或存储阻止写入时，仍无法写入。",
-   "ov.lim.create": "配置文件创建",
-   "ov.lim.dnsCacheDelete": "DNS 缓存条目删除",
-   "ov.lim.dnsCacheFlush": "DNS 缓存清空",
-@@ -1314,7 +1314,7 @@
-   "ov.lim.docsVersion": "版本要求",
-   "ov.lim.export": "导出",
-   "ov.lim.geoNoAssets": "配置未加载任何 geosite 或 geoip 文件。",
--  "ov.lim.geoNoStateDb": "honk 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
-+  "ov.lim.geoNoStateDb": "引擎 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
-   "ov.lim.geoNoUrl": "有加载的文件没有下载网址或磁盘路径。",
-   "ov.lim.geoUnreadable": "路由与 DNS 加载了同一类型但不同的文件。",
-   "ov.lim.geodataSettings": "地理数据来源与更新计划",
-@@ -1329,7 +1329,7 @@
-   "ov.lim.h.geodataUnreadable": "地理数据无法使用",
-   "ov.lim.h.geodataUpdate": "无法更新地理数据",
-   "ov.lim.h.mainReadOnly": "无法编辑节点与节点来源",
--  "ov.lim.h.notProvided": "当前的 honk 版本没有 {n} 项功能",
-+  "ov.lim.h.notProvided": "当前的 引擎 版本没有 {n} 项功能",
-   "ov.lim.h.notProvidedOther": "后端未提供 {n} 项功能",
-   "ov.lim.h.notRunning": "{n} 项服务暂时无法使用",
-   "ov.lim.h.probes": "延迟探测暂时未运行",
-@@ -1340,17 +1340,17 @@
-   "ov.lim.h.subscriptions": "订阅暂时无法更新",
-   "ov.lim.howTo": "开启方法",
-   "ov.lim.import": "导入",
--  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，honk 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
-+  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，引擎 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
-   "ov.lim.manage": "节点与节点来源",
-   "ov.lim.mode": "出站模式",
--  "ov.lim.notRunningReason": "honk 正在启动或停止。",
--  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 honk。",
-+  "ov.lim.notRunningReason": "引擎 正在启动或停止。",
-+  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 引擎。",
-   "ov.lim.restore": "修订恢复",
-   "ov.lim.revisions": "修订历史",
-   "ov.lim.ruleEdit": "规则编辑",
-   "ov.lim.selection": "组成员选择",
--  "ov.lim.startFlag": "请以 {flag} 重启 honk。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
--  "ov.lim.stateDbClosed": "honk 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 honk。修改地理数据来源与更新计划无需开启 {key}。",
-+  "ov.lim.startFlag": "请以 {flag} 重启 引擎。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
-+  "ov.lim.stateDbClosed": "引擎 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 引擎。修改地理数据来源与更新计划无需开启 {key}。",
-   "ov.lim.subscriptions": "订阅",
-   "ov.lim.title": "未开启的功能",
-   "ov.lim.traceLive": "追踪中的实时解析",
-@@ -1392,8 +1392,8 @@
-   "ov.status.datapathFailed": "{status}，数据路径故障",
-   "ov.succeeded": "已完成",
-   "ov.suspend": "暂停",
--  "ov.suspendHelp": "代理会停止，直到恢复 honk。",
--  "ov.suspendTitle": "暂停 honk",
-+  "ov.suspendHelp": "代理会停止，直到恢复 引擎。",
-+  "ov.suspendTitle": "暂停 引擎",
-   "ov.unavailable": "此后端不提供该项数据",
-   "ov.unknown": "未知",
-   "ov.unknownHelp": "后端未确认此项状态。",
-@@ -2252,7 +2252,7 @@
-   "settings.probeWarmth": "连接",
-   "settings.probeWarmthHelp": "冷探测建立新连接，结果包含建立连接的时间。",
-   "settings.probes": "延迟探测",
--  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 honk 配置。",
-+  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 引擎 配置。",
-   "settings.probesConfig": "在配置中编辑健康检查",
-   "settings.probesNote": "保存在此浏览器。探测按钮使用这些设置，探测选项对话框也以此为初始值。",
-   "settings.probesUnavailable": "此后端不提供延迟探测",
-@@ -2364,9 +2364,9 @@
-   "shell.macShortcut": "⌘K",
-   "shell.notOffered": "此后端不提供该页面",
-   "shell.rateLimited": "已达请求次数上限：{n} 秒后重试",
--  "shell.reloadEngine": "重载 honk",
--  "shell.reloadHelp": "honk 会重新读取配置文件并重载。暂存的规则不会写入。",
--  "shell.reloadTitle": "重载 honk？",
-+  "shell.reloadEngine": "重载 引擎",
-+  "shell.reloadHelp": "引擎 会重新读取配置文件并重载。暂存的规则不会写入。",
-+  "shell.reloadTitle": "重载 引擎？",
-   "shell.report": "报告问题",
-   "shell.search": "搜索页面、连接、节点、组、节点来源和配置文件",
-   "shell.searchUnavailable": "无法打开搜索：搜索功能加载失败。",
-@@ -2561,15 +2561,15 @@
-   "ui.refresh": "刷新",
-   "ui.refreshFailed": "无法刷新数据",
-   "ui.refreshed": "数据已刷新。",
--  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 honk 的配置和服务状态，然后重试。",
--  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 honk，然后重试。",
--  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 honk，然后重试导入。",
--  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 honk 并重新登录。",
-+  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 引擎 的配置和服务状态，然后重试。",
-+  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 引擎，然后重试。",
-+  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 引擎，然后重试导入。",
-+  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 引擎 并重新登录。",
-   "ui.refusal.listenerSecretSource": "此文件声明了监听器密钥，或此次写入会新增此类声明。请在磁盘上编辑此文件。",
-   "ui.refusal.listenerSettingsChanged": "此更改会修改受保护的监听器设置或数据库目录。在此写入时，请保持 experimental.native_api、clash_api.secret 和 global.data_dir 不变。",
-   "ui.refusal.storeBlocked": "失败的配置修订阻止写入。请激活最新修订后重试。",
-   "ui.refusal.unsafePath": "配置存储拒绝了目标路径。请使用允许的配置目录中的常规文件，然后重试。",
--  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 honk 并重新登录。",
-+  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 引擎 并重新登录。",
-   "ui.reloadPage": "重新加载",
-   "ui.requestNote": "（request_id：{requestId}）",
-   "ui.required": "（必填）",
-@@ -2590,7 +2590,7 @@
-   "ui.tcp": "TCP",
-   "ui.theme": "主题",
-   "ui.time": "时间",
--  "ui.trafficUncounted": "只计入经过 honk 转发的流量；由内核直接转发的直连连接不计入。",
-+  "ui.trafficUncounted": "只计入经过 引擎 转发的流量；由内核直接转发的直连连接不计入。",
-   "ui.type": "类型",
-   "ui.udp": "UDP",
-   "ui.unavailable": "不可用",
-@@ -2604,7 +2604,7 @@
-   "ui.wordmark": "字标",
-   "ui.writeFailed": "无法写入配置",
-   "ui.writeInvalid": "校验发现 {n} 个错误，未写入",
--  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 honk",
-+  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 引擎",
-   "ui.writtenNotRead": "变更已保存，但无法重新读取配置。请重试以显示最新内容",
-   "ui.yes": "是",
-   "unit.byte": "{n} B",
-@@ -2713,5 +2713,6 @@
-   "lan.advertisedHelp": "Docker bridge 请填写宿主机局域网 IP，并发布同端口 UDP。",
-   "rr.poolFailover": "故障回退",
-   "rr.poolFailoverNone": "不使用备用池",
--  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。"
-+  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。",
-+  "rule.ipAutoDetected": "已识别为 IP，按目标 IP 匹配。"
- }
-diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
---- a/src/i18n/locales/zh-TW.json
-+++ b/src/i18n/locales/zh-TW.json
-@@ -38,8 +38,8 @@
-   "act.modeInterleaved": "routing 區段有一般規則排在 must 規則前面。請先把 must 規則移到 routing 區段最前面，再切換出站模式。",
-   "act.modeNoRouting": "主組態未包含 routing 區段",
-   "act.modeReadOnly": "唯讀",
--  "act.modeReadOnlyAction": "請確認 honk 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
--  "act.modeReadOnlyReason": "honk 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
-+  "act.modeReadOnlyAction": "請確認 引擎 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
-+  "act.modeReadOnlyReason": "引擎 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
-   "act.modeUnavailable": "此後端不提供",
-   "act.modeWhyReadOnly": "檢視唯讀原因",
-   "act.noConnections": "此後端不提供連線",
-@@ -200,7 +200,7 @@
-   "config.discard": "放棄修改",
-   "config.discardHelp": "離開後，以下項目的未儲存修改將遺失：{drafts}。",
-   "config.discardTitle": "放棄未套用的修改？",
--  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 honk 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 honk",
-+  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 引擎 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 引擎",
-   "config.draftBackend": "後端設定檔",
-   "config.draftConfig": "設定檔",
-   "config.draftDiagnostics": "目前草稿的診斷",
-@@ -319,7 +319,7 @@
-   "config.openSourceAt": "開啟設定檔：{where}",
-   "config.readOnly": "唯讀",
-   "config.readOnlyAttempt": "此檔案唯讀",
--  "config.readOnlyHelp": "後端未開放寫入組態。honk 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
-+  "config.readOnlyHelp": "後端未開放寫入組態。引擎 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
-   "config.readOnlyNote": "後端未開放寫入組態，只能在此檢視。啟用方式見上方說明。",
-   "config.recordingModule": "日誌與記錄",
-   "config.recordingModuleHelp": "在設定中調整日誌等級、流量與 DNS 記錄，在對應頁面查看日誌與事件。",
-@@ -332,7 +332,7 @@
-   "config.restart.copyFailed": "無法複製指令，請選取文字後自行複製",
-   "config.restart.docs": "重新載入與重新啟動",
-   "config.restart.effect": "需重新啟動才會生效",
--  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 honk。此指令適用於 systemd，其他 init 系統見安裝指南。",
-+  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 引擎。此指令適用於 systemd，其他 init 系統見安裝指南。",
-   "config.restart.planned": "預計下個版本支援直接寫入，並提示重新啟動。",
-   "config.restart.title": "{n} 項設定需重新啟動",
-   "config.revisionHelp": "目前生效的組態內容的版本識別碼，內容變更並生效後會改變。",
-@@ -382,7 +382,7 @@
-   "config.validateNoMain": "後端未回傳完整的主組態，因此無法驗證",
-   "config.validateOther": "驗證只涵蓋主組態與其引入檔，不含此檔案",
-   "config.warnings": "{n} 個警告",
--  "config.writeHelp": "若載入後磁碟上的檔案已變更，honk 會拒絕寫入。",
-+  "config.writeHelp": "若載入後磁碟上的檔案已變更，引擎 會拒絕寫入。",
-   "config.writeRestart": "{n} 項設定需重新啟動才會生效，未寫入",
-   "conn.activeCount": "{n} 條進行中",
-   "conn.addRuleFor": "為 {target} 新增路由規則",
-@@ -1003,8 +1003,8 @@
-   "login.invalidCredentials": "使用者名稱或密碼錯誤。",
-   "login.mismatch": "兩次輸入的密碼不一致。",
-   "login.needsSetup": "後端尚未設定管理員，請先建立帳號。",
--  "login.noApiNote": "請使用提供原生 API 的 honk 建置。",
--  "login.noApiTitle": "此 honk 建置沒有提供原生 API",
-+  "login.noApiNote": "請使用提供原生 API 的 引擎 建置。",
-+  "login.noApiTitle": "此 引擎 建置沒有提供原生 API",
-   "login.note": "{backend} 要求提供 Bearer Token；Token 僅儲存於此瀏覽器，並隨每個請求的 Authorization 標頭送出。",
-   "login.password": "密碼",
-   "login.passwordLong": "密碼超過 128 個字元。",
-@@ -1151,7 +1151,7 @@
-   "nodes.leaveAllGroups": "移出所有可修改群組",
-   "nodes.link": "節點連結",
-   "nodes.linkInvalid": "節點連結須為 協定://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
--  "nodes.linkRejected": "honk 無法讀取此連結：{reason}",
-+  "nodes.linkRejected": "引擎 無法讀取此連結：{reason}",
-   "nodes.linkTooLong": "新增節點的連結最多 {n} 個字元；更長的連結請在組態編輯器中寫入",
-   "nodes.manageGroups": "管理所屬群組",
-   "nodes.manageGroupsHelp": "勾選加入，取消勾選移除；改選其他群組即可更換。透過訂閱或地區自動匹配的節點也可單獨移出。移出時同步清除該節點在群組內的預設或固定選擇。",
-@@ -1230,7 +1230,7 @@
-   "nodes.xhttp.headerDuplicate": "Header 名稱不能重複（不區分大小寫）。",
-   "nodes.xhttp.headerName": "Header {n} 名稱",
-   "nodes.xhttp.headerValue": "Header {n} 值",
--  "nodes.xhttp.help": "留空使用所示預設值。honk 儲存時驗證，變更選項會改變節點 ID。",
-+  "nodes.xhttp.help": "留空使用所示預設值。引擎 儲存時驗證，變更選項會改變節點 ID。",
-   "nodes.xhttp.host": "HTTP host",
-   "nodes.xhttp.mode": "模式",
-   "nodes.xhttp.noGrpcHeader": "省略 gRPC 內容類型（noGRPCHeader）",
-@@ -1290,8 +1290,8 @@
-   "ov.kind.other": "其他",
-   "ov.lastReload": "上次重載",
-   "ov.lim.close": "關閉連線",
--  "ov.lim.configMissing": "honk 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
--  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 honk。honk 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
-+  "ov.lim.configMissing": "引擎 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
-+  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 引擎。引擎 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
-   "ov.lim.create": "設定檔建立",
-   "ov.lim.dnsCacheDelete": "DNS 快取項目刪除",
-   "ov.lim.dnsCacheFlush": "DNS 快取清除",
-@@ -1305,7 +1305,7 @@
-   "ov.lim.docsVersion": "版本需求",
-   "ov.lim.export": "匯出",
-   "ov.lim.geoNoAssets": "組態未載入任何 geosite 或 geoip 檔案。",
--  "ov.lim.geoNoStateDb": "honk 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
-+  "ov.lim.geoNoStateDb": "引擎 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
-   "ov.lim.geoNoUrl": "有載入的檔案沒有下載網址或磁碟路徑。",
-   "ov.lim.geoUnreadable": "路由與 DNS 載入了同一類型但不同的檔案。",
-   "ov.lim.geodataSettings": "地理資料來源與更新排程",
-@@ -1320,7 +1320,7 @@
-   "ov.lim.h.geodataUnreadable": "地理資料無法使用",
-   "ov.lim.h.geodataUpdate": "無法更新地理資料",
-   "ov.lim.h.mainReadOnly": "無法編輯節點與節點來源",
--  "ov.lim.h.notProvided": "目前的 honk 版本沒有 {n} 項功能",
-+  "ov.lim.h.notProvided": "目前的 引擎 版本沒有 {n} 項功能",
-   "ov.lim.h.notProvidedOther": "後端未提供 {n} 項功能",
-   "ov.lim.h.notRunning": "{n} 項服務暫時無法使用",
-   "ov.lim.h.probes": "延遲探測暫時未運作",
-@@ -1331,17 +1331,17 @@
-   "ov.lim.h.subscriptions": "訂閱暫時無法更新",
-   "ov.lim.howTo": "開啟方法",
-   "ov.lim.import": "匯入",
--  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，honk 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
-+  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，引擎 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
-   "ov.lim.manage": "節點與節點來源",
-   "ov.lim.mode": "出站模式",
--  "ov.lim.notRunningReason": "honk 正在啟動或停止。",
--  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 honk。",
-+  "ov.lim.notRunningReason": "引擎 正在啟動或停止。",
-+  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 引擎。",
-   "ov.lim.restore": "修訂還原",
-   "ov.lim.revisions": "修訂歷史",
-   "ov.lim.ruleEdit": "規則編輯",
-   "ov.lim.selection": "群組成員選擇",
--  "ov.lim.startFlag": "請以 {flag} 重新啟動 honk。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
--  "ov.lim.stateDbClosed": "honk 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 honk。修改地理資料來源與更新排程不需要開啟 {key}。",
-+  "ov.lim.startFlag": "請以 {flag} 重新啟動 引擎。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
-+  "ov.lim.stateDbClosed": "引擎 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 引擎。修改地理資料來源與更新排程不需要開啟 {key}。",
-   "ov.lim.subscriptions": "訂閱",
-   "ov.lim.title": "未開啟的功能",
-   "ov.lim.traceLive": "追蹤中的即時解析",
-@@ -1383,8 +1383,8 @@
-   "ov.status.datapathFailed": "{status}，資料路徑故障",
-   "ov.succeeded": "已完成",
-   "ov.suspend": "暫停",
--  "ov.suspendHelp": "代理會停止，直到恢復 honk。",
--  "ov.suspendTitle": "暫停 honk",
-+  "ov.suspendHelp": "代理會停止，直到恢復 引擎。",
-+  "ov.suspendTitle": "暫停 引擎",
-   "ov.unavailable": "此後端不提供該項資料",
-   "ov.unknown": "未知",
-   "ov.unknownHelp": "後端未確認此項狀態。",
-@@ -2236,7 +2236,7 @@
-   "settings.probeWarmth": "連線",
-   "settings.probeWarmthHelp": "冷探測建立新連線，結果包含建立連線的時間。",
-   "settings.probes": "延遲探測",
--  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 honk 組態。",
-+  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 引擎 組態。",
-   "settings.probesConfig": "在組態中編輯健康檢查",
-   "settings.probesNote": "儲存在此瀏覽器。探測按鈕使用這些設定，探測選項對話框也以此為初始值。",
-   "settings.probesUnavailable": "此後端不提供延遲探測",
-@@ -2348,9 +2348,9 @@
-   "shell.macShortcut": "⌘K",
-   "shell.notOffered": "此後端不提供該頁面",
-   "shell.rateLimited": "已達請求次數上限：{n} 秒後重試",
--  "shell.reloadEngine": "重載 honk",
--  "shell.reloadHelp": "honk 會重新讀取設定檔並重載。暫存的規則不會寫入。",
--  "shell.reloadTitle": "重載 honk？",
-+  "shell.reloadEngine": "重載 引擎",
-+  "shell.reloadHelp": "引擎 會重新讀取設定檔並重載。暫存的規則不會寫入。",
-+  "shell.reloadTitle": "重載 引擎？",
-   "shell.report": "回報問題",
-   "shell.search": "搜尋頁面、連線、節點、群組、節點來源與設定檔",
-   "shell.searchUnavailable": "無法開啟搜尋：搜尋功能載入失敗。",
-@@ -2545,15 +2545,15 @@
-   "ui.refresh": "重新整理",
-   "ui.refreshFailed": "無法重新整理資料",
-   "ui.refreshed": "資料已重新整理。",
--  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 honk 的設定和服務狀態，然後重試。",
--  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 honk，然後重試。",
--  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 honk，然後重試匯入。",
--  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 honk 並重新登入。",
-+  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 引擎 的設定和服務狀態，然後重試。",
-+  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 引擎，然後重試。",
-+  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 引擎，然後重試匯入。",
-+  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 引擎 並重新登入。",
-   "ui.refusal.listenerSecretSource": "此檔案宣告了監聽器金鑰，或此次寫入會新增此類宣告。請在磁碟上編輯此檔案。",
-   "ui.refusal.listenerSettingsChanged": "此變更會修改受保護的監聽器設定或資料庫目錄。在此寫入時，請保持 experimental.native_api、clash_api.secret 和 global.data_dir 不變。",
-   "ui.refusal.storeBlocked": "失敗的組態修訂阻止寫入。請啟用最新修訂後重試。",
-   "ui.refusal.unsafePath": "設定儲存拒絕了目標路徑。請使用允許的設定目錄中的一般檔案，然後重試。",
--  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 honk 並重新登入。",
-+  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 引擎 並重新登入。",
-   "ui.reloadPage": "重新載入",
-   "ui.requestNote": "（request_id：{requestId}）",
-   "ui.required": "（必填）",
-@@ -2574,7 +2574,7 @@
-   "ui.tcp": "TCP",
-   "ui.theme": "主題",
-   "ui.time": "時間",
--  "ui.trafficUncounted": "只計入經過 honk 轉發的流量；由核心直接轉發的直連連線不計入。",
-+  "ui.trafficUncounted": "只計入經過 引擎 轉發的流量；由核心直接轉發的直連連線不計入。",
-   "ui.type": "類型",
-   "ui.udp": "UDP",
-   "ui.unavailable": "無法使用",
-@@ -2588,7 +2588,7 @@
-   "ui.wordmark": "字標",
-   "ui.writeFailed": "無法寫入組態",
-   "ui.writeInvalid": "驗證發現 {n} 個錯誤，未寫入",
--  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 honk",
-+  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 引擎",
-   "ui.writtenNotRead": "變更已儲存，但無法重新讀取設定。請重試以顯示最新內容",
-   "ui.yes": "是",
-   "unit.byte": "{n} B",
-@@ -2680,5 +2680,6 @@
-   "widgets.unpin": "取消固定面板",
-   "widgets.up": "上移",
-   "wordmark.gradient": "漸層",
--  "wordmark.plain": "純色"
-+  "wordmark.plain": "純色",
-+  "rule.ipAutoDetected": "已辨識為 IP，按目標 IP 匹配。"
- }
-diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
---- a/src/i18n/locales/en.json
-+++ b/src/i18n/locales/en.json
-@@ -47,8 +47,8 @@
-   "act.modeInterleaved": "An ordinary rule comes before a must rule in the routing block. Move the must rules to the top of the routing block, then change the outbound mode.",
-   "act.modeNoRouting": "The main configuration has no routing section",
-   "act.modeReadOnly": "Read-only",
--  "act.modeReadOnlyAction": "Make the main file writable by honk and keep native_api in its own include file.",
--  "act.modeReadOnlyReason": "honk requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
-+  "act.modeReadOnlyAction": "Make the main file writable by engine and keep native_api in its own include file.",
-+  "act.modeReadOnlyReason": "Engine requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
-   "act.modeUnavailable": "Not provided by this backend",
-   "act.modeWhyReadOnly": "Why is the mode read-only?",
-   "act.noConnections": "This backend does not provide connections",
-@@ -212,7 +212,7 @@
-   "config.discard": "Discard changes",
-   "config.discardHelp": "Leaving discards these unsaved changes: {drafts}.",
-   "config.discardTitle": "Discard changes not applied?",
--  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload honk to apply the file, or restart honk if it changes a setting that needs a restart",
-+  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload engine to apply the file, or restart engine if it changes a setting that needs a restart",
-   "config.draftBackend": "Backend profile",
-   "config.draftConfig": "Config file",
-   "config.draftDiagnostics": "Current draft diagnostics",
-@@ -361,7 +361,7 @@
-   "config.openSourceAt": "Open config file: {where}",
-   "config.readOnly": "Read-only",
-   "config.readOnlyAttempt": "This file is read-only",
--  "config.readOnlyHelp": "The backend does not allow configuration writes. On honk, enable experimental.native_api.config_write and set a secret or password sign-in.",
-+  "config.readOnlyHelp": "The backend does not allow configuration writes. On engine, enable experimental.native_api.config_write and set a secret or password sign-in.",
-   "config.readOnlyNote": "The backend does not allow configuration writes, so this file can only be viewed. The help above explains how to turn writes on.",
-   "config.recordingModule": "Logs and recording",
-   "config.recordingModuleHelp": "Manage log level, traffic and DNS recording in Settings; inspect logs and events on their pages.",
-@@ -374,7 +374,7 @@
-   "config.restart.copyFailed": "Could not copy the command; select its text and copy it.",
-   "config.restart.docs": "Reload and restart",
-   "config.restart.effect": "takes effect only after a restart",
--  "config.restart.next": "To apply it, edit the config file on the host, then restart honk there. The command is for systemd; the install guide covers other init systems.",
-+  "config.restart.next": "To apply it, edit the config file on the host, then restart engine there. The command is for systemd; the install guide covers other init systems.",
-   "config.restart.planned": "Writing such a change directly, with a prompt to restart, is planned for the next version.",
-   "config.restart.title": {
-     "one": "{n} setting needs a restart",
-@@ -433,7 +433,7 @@
-     "one": "{n} warning",
-     "other": "{n} warnings"
-   },
--  "config.writeHelp": "If the file changed on disk since loading, honk refuses the write.",
-+  "config.writeHelp": "If the file changed on disk since loading, engine refuses the write.",
-   "config.writeRestart": {
-     "one": "{n} setting takes effect only after a restart; nothing written",
-     "other": "{n} settings take effect only after a restart; nothing written"
-@@ -1138,8 +1138,8 @@
-   "login.invalidCredentials": "The username or password is incorrect.",
-   "login.mismatch": "The passwords do not match.",
-   "login.needsSetup": "The backend has no administrator yet; create one first.",
--  "login.noApiNote": "Use a honk build that provides the native API.",
--  "login.noApiTitle": "This honk build has no native API",
-+  "login.noApiNote": "Use an engine build that provides the native API.",
-+  "login.noApiTitle": "This engine build has no native API",
-   "login.note": "{backend} requires a Bearer token; it is stored only in this browser and sent in the Authorization header of every request.",
-   "login.password": "Password",
-   "login.passwordLong": "The password is longer than 128 characters.",
-@@ -1307,7 +1307,7 @@
-   "nodes.leaveAllGroups": "Leave all editable groups",
-   "nodes.link": "Node link",
-   "nodes.linkInvalid": "The node link must be a protocol://… link, such as ss://, vmess://, vless://, trojan:// or hysteria2://",
--  "nodes.linkRejected": "honk cannot read this link: {reason}",
-+  "nodes.linkRejected": "Engine cannot read this link: {reason}",
-   "nodes.linkTooLong": "Adding a node takes a link of at most {n} characters; put a longer one in the configuration editor",
-   "nodes.manageGroups": "Manage groups",
-   "nodes.manageGroupsHelp": "Select groups to join; uncheck to leave or choose other groups to move. Nodes matched by a subscription or region can be excluded individually. Leaving also clears this node’s default or pinned selection in that group.",
-@@ -1392,7 +1392,7 @@
-   "nodes.xhttp.headerDuplicate": "Header names must be unique (case-insensitive).",
-   "nodes.xhttp.headerName": "Header {n} name",
-   "nodes.xhttp.headerValue": "Header {n} value",
--  "nodes.xhttp.help": "Blank fields use the shown defaults. honk validates on save; changed options give the node a new ID.",
-+  "nodes.xhttp.help": "Blank fields use the shown defaults. Engine validates on save; changed options give the node a new ID.",
-   "nodes.xhttp.host": "HTTP host",
-   "nodes.xhttp.mode": "Mode",
-   "nodes.xhttp.noGrpcHeader": "Omit the gRPC content type (noGRPCHeader)",
-@@ -1452,8 +1452,8 @@
-   "ov.kind.other": "Other",
-   "ov.lastReload": "Last reload",
-   "ov.lim.close": "Closing connections",
--  "ov.lim.configMissing": "honk is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
--  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart honk. Writes are still refused while honk loads the configuration or its store blocks writes.",
-+  "ov.lim.configMissing": "Engine is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
-+  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart engine. Writes are still refused while engine loads the configuration or its store blocks writes.",
-   "ov.lim.create": "Creating config files",
-   "ov.lim.dnsCacheDelete": "Deleting DNS cache entries",
-   "ov.lim.dnsCacheFlush": "Flushing the DNS cache",
-@@ -1467,7 +1467,7 @@
-   "ov.lim.docsVersion": "Version requirements",
-   "ov.lim.export": "Export",
-   "ov.lim.geoNoAssets": "The configuration loads no geosite or geoip file.",
--  "ov.lim.geoNoStateDb": "honk's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart honk. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
-+  "ov.lim.geoNoStateDb": "Engine's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart engine. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
-   "ov.lim.geoNoUrl": "A loaded file has no download URL or no path on disk.",
-   "ov.lim.geoUnreadable": "Routing and DNS loaded different files of the same kind.",
-   "ov.lim.geodataSettings": "Geodata sources and schedule",
-@@ -1483,8 +1483,8 @@
-   "ov.lim.h.geodataUpdate": "Geodata cannot be updated",
-   "ov.lim.h.mainReadOnly": "Nodes and node sources cannot be edited",
-   "ov.lim.h.notProvided": {
--    "one": "This honk build lacks {n} feature",
--    "other": "This honk build lacks {n} features"
-+    "one": "This engine build lacks {n} feature",
-+    "other": "This engine build lacks {n} features"
-   },
-   "ov.lim.h.notProvidedOther": {
-     "one": "The backend does not provide {n} feature",
-@@ -1508,17 +1508,17 @@
-   "ov.lim.h.subscriptions": "Subscriptions cannot be updated for now",
-   "ov.lim.howTo": "How to turn on",
-   "ov.lim.import": "Import",
--  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and honk does not write back a file with secrets. Move the secrets into their own include file.",
-+  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and engine does not write back a file with secrets. Move the secrets into their own include file.",
-   "ov.lim.manage": "Nodes and node sources",
-   "ov.lim.mode": "Outbound mode",
--  "ov.lim.notRunningReason": "honk is starting or stopping.",
--  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart honk.",
-+  "ov.lim.notRunningReason": "Engine is starting or stopping.",
-+  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart engine.",
-   "ov.lim.restore": "Restoring a revision",
-   "ov.lim.revisions": "Revision history",
-   "ov.lim.ruleEdit": "Editing rules",
-   "ov.lim.selection": "Selecting group members",
--  "ov.lim.startFlag": "Restart honk with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
--  "ov.lim.stateDbClosed": "honk could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart honk. Changing geodata sources and the update schedule does not require {key}.",
-+  "ov.lim.startFlag": "Restart engine with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
-+  "ov.lim.stateDbClosed": "Engine could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart engine. Changing geodata sources and the update schedule does not require {key}.",
-   "ov.lim.subscriptions": "Subscriptions",
-   "ov.lim.title": "Features that are off",
-   "ov.lim.traceLive": "Live resolution in traces",
-@@ -1560,8 +1560,8 @@
-   "ov.status.datapathFailed": "{status}, datapath failed",
-   "ov.succeeded": "Completed",
-   "ov.suspend": "Suspend",
--  "ov.suspendHelp": "Proxying stops until honk is resumed.",
--  "ov.suspendTitle": "Suspend honk",
-+  "ov.suspendHelp": "Proxying stops until engine is resumed.",
-+  "ov.suspendTitle": "Suspend engine",
-   "ov.unavailable": "This backend does not provide this data",
-   "ov.unknown": "Unknown",
-   "ov.unknownHelp": "The backend has not confirmed this state.",
-@@ -2459,7 +2459,7 @@
-   "settings.probeWarmth": "Measurement",
-   "settings.probeWarmthHelp": "A cold probe opens a new connection, so its result includes connection setup.",
-   "settings.probes": "Latency probes",
--  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the honk configuration.",
-+  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the engine configuration.",
-   "settings.probesConfig": "Edit health checks in Configuration",
-   "settings.probesNote": "Saved in this browser. Probe buttons use these settings, and the probe options dialog starts from them.",
-   "settings.probesUnavailable": "This backend does not provide latency probes",
-@@ -2574,9 +2574,9 @@
-   "shell.macShortcut": "⌘K",
-   "shell.notOffered": "This backend does not provide this page",
-   "shell.rateLimited": "Rate limit reached: retrying in {n} s",
--  "shell.reloadEngine": "Reload honk",
--  "shell.reloadHelp": "honk reads its config files again and reloads. Held rules are not written.",
--  "shell.reloadTitle": "Reload honk?",
-+  "shell.reloadEngine": "Reload engine",
-+  "shell.reloadHelp": "Engine reads its config files again and reloads. Held rules are not written.",
-+  "shell.reloadTitle": "Reload engine?",
-   "shell.report": "Report a problem",
-   "shell.search": "Search pages, connections, nodes, groups, node sources and config files",
-   "shell.searchUnavailable": "Could not open search: it did not load.",
-@@ -2774,15 +2774,15 @@
-   "ui.refresh": "Refresh",
-   "ui.refreshFailed": "Could not refresh data",
-   "ui.refreshed": "Data refreshed.",
--  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check honk’s configuration and service status, then retry.",
--  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload honk and retry.",
--  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start honk with -c pointing to the active entry, then retry the import.",
--  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart honk and sign in again.",
-+  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check engine’s configuration and service status, then retry.",
-+  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload engine and retry.",
-+  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start engine with -c pointing to the active entry, then retry the import.",
-+  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart engine and sign in again.",
-   "ui.refusal.listenerSecretSource": "This file declares a listener secret, or this write would add one. Edit the file on disk.",
-   "ui.refusal.listenerSettingsChanged": "This change alters protected listener settings or the database directory. Keep experimental.native_api, clash_api.secret and global.data_dir unchanged when writing here.",
-   "ui.refusal.storeBlocked": "A failed configuration revision blocks writes. Activate the head revision, then retry.",
-   "ui.refusal.unsafePath": "The configuration store refused the target path. Use a regular file within an allowed configuration directory and retry.",
--  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart honk and sign in again.",
-+  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart engine and sign in again.",
-   "ui.reloadPage": "Reload",
-   "ui.requestNote": " (request_id: {requestId})",
-   "ui.required": " (required)",
-@@ -2803,7 +2803,7 @@
-   "ui.tcp": "TCP",
-   "ui.theme": "Theme",
-   "ui.time": "Time",
--  "ui.trafficUncounted": "Only traffic that passes through honk is counted. Direct connections that the kernel forwards on its own are not counted.",
-+  "ui.trafficUncounted": "Only traffic that passes through engine is counted. Direct connections that the kernel forwards on its own are not counted.",
-   "ui.type": "Type",
-   "ui.udp": "UDP",
-   "ui.unavailable": "Unavailable",
-@@ -2820,7 +2820,7 @@
-     "one": "Validation found {n} error; nothing written",
-     "other": "Validation found {n} errors; nothing written"
-   },
--  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart honk",
-+  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart engine",
-   "ui.writtenNotRead": "The change was saved, but the configuration could not be read back. Retry to show it",
-   "ui.yes": "Yes",
-   "unit.byte": "{n} B",
-@@ -2932,5 +2932,6 @@
-   "lan.advertisedHelp": "For Docker bridge, enter the host LAN IP and publish the same UDP port.",
-   "rr.poolFailover": "Failover pool",
-   "rr.poolFailoverNone": "No failover",
--  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover."
-+  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover.",
-+  "rule.ipAutoDetected": "IP detected; matches the destination IP."
- }
-diff --git a/src/shell/WindowControls.tsx b/src/shell/WindowControls.tsx
---- a/src/shell/WindowControls.tsx
-+++ b/src/shell/WindowControls.tsx
-@@ -9,6 +9,7 @@ const act = (action: string) => invokeDesktop<boolean>('window_action', {action}
- const draggable = (event: MouseEvent<HTMLElement>) =>
-   framelessDesktop &&
-   event.target instanceof Element &&
-+  event.currentTarget.contains(event.target) &&
-   !event.target.closest('a, button, input, textarea, select, [contenteditable], [role="button"], [data-window-controls]');
- 
- export const titlebarDrag = {
-diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
---- a/src/shell/DesktopControls.tsx
-+++ b/src/shell/DesktopControls.tsx
-@@ -5,6 +5,7 @@ import {useCapabilities, useTun} from '../store';
- import {lanAvailable, tunAvailable, useDesktopStatus} from '../store/desktop';
- import {desktop, hasDesktop, invokeDesktop} from '../desktop';
- import {getApi} from '../api';
-+import {ApiError} from '../api/error';
- import {useResource} from '../store/resource';
- import {useAction} from '../store/action';
- import {href} from './route';
-@@ -20,6 +21,7 @@ export function DesktopControls() {
-   const lan = useResource({key: ['lanSettings'], every: 10000, fetch: signal => api.lanSettings!(signal)}, {enabled: lanUsable});
-   const lanAction = useAction<'set'>({shared: 'lan-settings', rethrow: true});
-   const [proxyBusy, setProxyBusy] = useState(false);
-+  const [tunRepairing, setTunRepairing] = useState(false);
-   const [error, setError] = useState<Error | null>(null);
-   const [errorCard, setErrorCard] = useState('tun');
-   useEffect(() => {
-@@ -31,23 +33,45 @@ export function DesktopControls() {
-     return () => window.removeEventListener('lemonvpn:desktop-error', receive);
-   }, []);
-   const changeProxy = async () => {
-+    if (proxyBusy) return;
-     setProxyBusy(true);
-+    setErrorCard('desktop');
-     setError(null);
-     try {
-       await invokeDesktop('proxy_set', {enabled: !proxy.data?.enabled});
--      proxy.refetch();
-+      await proxy.refetch();
-     } catch (error) {
-       setError(error instanceof Error ? error : new Error(String(error)));
-     } finally {
-       setProxyBusy(false);
-     }
-   };
-   const changeTun = async () => {
-+    if (tunRepairing) return;
-+    const nextEnabled = !tun.data?.enabled;
-     setErrorCard('tun');
-     setError(null);
-     try {
--      await tun.set(!tun.data?.enabled);
-+      await tun.set(nextEnabled);
-     } catch (error) {
-+      if (
-+        nextEnabled &&
-+        hasDesktop &&
-+        error instanceof ApiError &&
-+        error.code === 'admin_required'
-+      ) {
-+        setTunRepairing(true);
-+        try {
-+          await invokeDesktop('windows_service_install');
-+          await tun.set(true);
-+          return;
-+        } catch (repairError) {
-+          setError(repairError instanceof Error ? repairError : new Error(String(repairError)));
-+          return;
-+        } finally {
-+          setTunRepairing(false);
-+        }
-+      }
-       setError(error instanceof Error ? error : new Error(String(error)));
-     }
-   };
-@@ -64,6 +90,9 @@ export function DesktopControls() {
-     }
-   };
-   if (!proxyUsable && !tunUsable && !lanUsable) return null;
-+  const proxyError = proxyUsable ? (proxy.error ?? (proxy.data?.error ? new Error(proxy.data.error) : null)) : null;
-+  const activeError = error ?? proxyError ?? (lanUsable ? lan.error : null) ?? (tunUsable ? tun.error : null);
-+  const activeErrorCard = error ? errorCard : proxyError ? 'desktop' : lanUsable && lan.error ? 'lan' : 'tun';
-   return (
-     <div className="rp-desktop-controls">
-       <div className="rp-desktop-control-grid">
-@@ -110,7 +139,7 @@ export function DesktopControls() {
-             appearance="plain"
-             className="rp-desktop-toggle"
-             isSelected={tun.data?.enabled === true}
--            isDisabled={!tun.data || tun.busy}
-+            isDisabled={!tun.data || tun.busy || tunRepairing}
-             onPress={() => void changeTun()}
-           >
-             <span className="rp-desktop-toggle-top">
-@@ -123,10 +152,10 @@ export function DesktopControls() {
-         )}
-       </div>
-       {proxy.data?.scope === 'session' && <p className="rp-note">{t('desktop.proxySessionHelp')}</p>}
--      {(error || (lanUsable && lan.error) || (tunUsable && tun.error)) && (
-+      {activeError && (
-         <div className="rp-desktop-control-error" role="alert">
--          <span>{(error ?? lan.error ?? tun.error)?.message}</span>
--          <Link href={href('settings', {card: error ? errorCard : lan.error ? 'lan' : 'tun'})}>{t('nav.settings')}</Link>
-+          <span>{activeError.message}</span>
-+          <Link href={href('settings', {card: activeErrorCard})}>{t('nav.settings')}</Link>
-         </div>
-       )}
-     </div>
 diff --git a/src/desktop.ts b/src/desktop.ts
+index 2bb167e6..406b5852 100644
 --- a/src/desktop.ts
 +++ b/src/desktop.ts
 @@ -16,16 +16,26 @@ export const hasDesktop = !!desktop;
@@ -844,7 +184,924 @@ diff --git a/src/desktop.ts b/src/desktop.ts
      },
      {capture: true}
    );
+diff --git a/src/features/activity/view.ts b/src/features/activity/view.ts
+index c072f073..7e5e5975 100644
+--- a/src/features/activity/view.ts
++++ b/src/features/activity/view.ts
+@@ -156,7 +156,7 @@ export function activityOutbounds(outbounds: RuntimeOutbounds | undefined, local
+   return {
+     since: outbounds ? t('act.since', {time: localTime(outbounds.counter_since, locale)}) : '',
+     total: formatBytes(usage.total, locale),
+-    rows: usage.rows.map((row, i) => ({
++    rows: usage.rows.filter(row => row.bytes !== null && row.bytes > 0n).slice(0, 10).map((row, i) => ({
+       name: outboundLabel(row.name, t),
+       value: row.percent === null ? null : Math.round(row.percent),
+       text: formatBytes(row.bytes, locale),
+diff --git a/src/features/dns/FakeIpSettings.tsx b/src/features/dns/FakeIpSettings.tsx
+index c15b7e44..6471c4db 100644
+--- a/src/features/dns/FakeIpSettings.tsx
++++ b/src/features/dns/FakeIpSettings.tsx
+@@ -78,7 +78,13 @@ export function FakeIpSettings() {
+   const filterError = filters.length > 256 ? t('dns.fakeIpFilterError') : undefined;
+   return (
+     <Card title={t('dns.fakeIpTitle')} note={t('dns.fakeIpScope')}>
+-      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
++      <ErrorMessage
++        error={resource.error ?? action.error}
++        onRetry={() => {
++          action.setError(null);
++          resource.refetch();
++        }}
++      />
+       {!settings || !data ? (
+         <Empty>{t('ui.loading')}</Empty>
+       ) : (
+@@ -158,6 +164,7 @@ export function FakeIpSettings() {
+               isDisabled={busy || !draft}
+               onPress={() => {
+                 setDraft(null);
++                action.setError(null);
+                 guard.clear();
+                 resource.refetch();
+               }}
+diff --git a/src/features/nodes/NodeTable.tsx b/src/features/nodes/NodeTable.tsx
+index 58353fcb..eb796610 100644
+--- a/src/features/nodes/NodeTable.tsx
++++ b/src/features/nodes/NodeTable.tsx
+@@ -236,13 +236,20 @@ export function NodeTable({model: m}: {model: NodeTableView}) {
+           <LabeledSelect label={t('ui.group')} side value={m.group} onChange={m.setGroup} items={m.groups} />
+         )}
+         <LabeledSelect label={t('ui.protocol')} side value={m.protocol} onChange={m.setProtocol} items={m.protocols} />
++        <LabeledSelect label={t('act.latency')} side value={m.latency} onChange={m.setLatency} items={m.latencies} />
+         <span className="rp-label">{m.shown}</span>
+-        {m.clearNodes && <Button onPress={m.clearNodes}>{t('ui.clearFilters')}</Button>}
++        {m.clearFilters && <Button onPress={m.clearFilters}>{t('ui.clearFilters')}</Button>}
+         <span className="rp-grow" />
+         <Button onPress={m.testAll} isDisabled={!!m.testReason} tip={m.testReason ?? undefined}>
+           <span aria-live="polite">{m.testLabel}</span>
+         </Button>
+         {m.probeBusy === '*' && <Button onPress={m.cancelTest}>{t('ui.cancel')}</Button>}
++        {m.rows.length > 0 && (
++          <ChoiceMenu label={t('nodes.quickSelect')} items={m.quickSelectItems} onAction={m.quickSelect}>
++            {t('nodes.quickSelect')}
++          </ChoiceMenu>
++        )}
++        {m.selectUnavailableLabel && <Button onPress={m.selectUnavailable}>{m.selectUnavailableLabel}</Button>}
+         {m.batchGroupsLabel && (
+           <Button onPress={m.manageSelectedGroups} isDisabled={!!m.batchGroupsReason} tip={m.batchGroupsReason ?? undefined}>
+             {m.batchGroupsLabel}
+diff --git a/src/features/nodes/useNodeTable.test.ts b/src/features/nodes/useNodeTable.test.ts
+index 82d7a3cc..2c758030 100644
+--- a/src/features/nodes/useNodeTable.test.ts
++++ b/src/features/nodes/useNodeTable.test.ts
+@@ -210,10 +210,58 @@ it('prunes missing selections, preserves protected and read-only selections, and
+   overrides = {...overrides, scopeKey: 'another'};
+   expect(read().selection.keys.size).toBe(0);
+ });
+-it.each(['group', 'protocol', 'nodeIds'] as const)('clears selection when the %s filter changes', filter => {
++it.each(['group', 'protocol', 'latency', 'nodeIds'] as const)('clears selection when the %s filter changes', filter => {
+   read().selection.onChange(new Set([nodes[1].id]));
+   if (filter === 'group') read().setGroup('chosen');
+   else if (filter === 'protocol') read().setProtocol('vless');
++  else if (filter === 'latency') read().setLatency('unavailable');
+   else overrides = {nodeIds: [nodes[1].id]};
+   expect(read().selection.keys.size).toBe(0);
+ });
++it('filters unavailable (-1) nodes and supports one-click select -1, invert, and batch removal', () => {
++  const sample = {
++    transport: 'tcp' as const,
++    purpose: 'data' as const,
++    ip_version: 'ipv4' as const,
++    warmth: 'warm' as const,
++    measurement: 'http_headers' as const,
++    sample_source: 'probe' as const,
++    state: 'healthy' as const,
++    latency_ms: 60,
++    moving_avg_ms: null,
++    avg10_ms: null,
++    observed_at: '2026-01-01T00:00:00Z',
++    error: null
++  };
++  const mixed = [
++    {...nodes[0], provider_id: 'inline', health: [{...sample, latency_ms: 60}]},
++    {...nodes[1], provider_id: 'inline', health: [{...sample, state: 'unavailable' as const, latency_ms: null}]},
++    {...nodes[2], provider_id: 'inline', health: [{...sample, latency_ms: 420}]},
++    {...nodes[3], provider_id: 'inline', health: []}
++  ];
++  overrides = {
++    canManage: true,
++    providers: [{id: 'inline', kind: 'inline'}] as typeof input.providers,
++    nodes: mixed,
++    all: mixed
++  };
++  expect(read().selectUnavailableLabel).toBe('Select -1 (1)');
++  read().selectUnavailable();
++  expect(read().selection.keys).toEqual(new Set([mixed[1].id]));
++  expect(read().deleteSelectedLabel).toBe('Remove selected (1)');
++  read().removeSelected();
++  expect(vi.mocked(input.onRemoveSelected).mock.calls[0][0]).toEqual([mixed[1]]);
++
++  read().quickSelect('invert');
++  expect(read().selection.keys).toEqual(new Set([mixed[0].id, mixed[2].id, mixed[3].id]));
++
++  read().quickSelect('slow');
++  expect(read().selection.keys).toEqual(new Set([mixed[2].id]));
++
++  read().setLatency('unavailable');
++  expect(read().rows.map(row => row.id)).toEqual([mixed[1].id]);
++  expect(read().clearFilters).not.toBeNull();
++  read().clearFilters!();
++  expect(read().latency).toBe('');
++  expect(read().rows).toHaveLength(4);
++});
+diff --git a/src/features/nodes/useNodeTable.ts b/src/features/nodes/useNodeTable.ts
+index 24a5a707..910ad0bc 100644
+--- a/src/features/nodes/useNodeTable.ts
++++ b/src/features/nodes/useNodeTable.ts
+@@ -11,7 +11,7 @@ import type {OutboundNames} from '../../api/selectors';
+ import {cachedRows, toast, toastFailure, useLinked, type TableSort} from '../../ui/ui';
+ import {namedIn, type GroupEntry} from '../../dae/groups';
+ import type {MainSourceEdit} from '../../store/mainSource';
+-import {nodeRows, nodeRowView} from './view';
++import {matchesLatencyFilter, nodeRows, nodeRowView, type LatencyFilter} from './view';
+ import {compareNames} from '../../i18n/format';
+ import {longList} from '../../ui/longList';
+ import type {SearchSection} from '../../ui/SearchSelect';
+@@ -71,9 +71,11 @@ export function useNodeTable(input: NodeTableInput) {
+   const [group, setGroup] = useState(input.groupQuery ?? '');
+   useLinked(input.groupQuery, value => setGroup(value ?? ''));
+   const [protocol, setProtocol] = useState('');
++  const [latency, setLatency] = useState<LatencyFilter>('');
+   useLinked(JSON.stringify(input.nodeIds), () => {
+     setGroup(input.groupQuery ?? '');
+     setProtocol('');
++    setLatency('');
+   });
+   const [sort, setSort] = useState<TableSort>({column: 'name', direction: 'ascending'});
+   const selectedNodes = input.nodeIds.length > 0;
+@@ -103,10 +105,26 @@ export function useNodeTable(input: NodeTableInput) {
+   const activeGroup = group === input.groupQuery || groups.some(item => item.id === group) ? group : '';
+   const activeProtocol = protocols.some(item => item.id === protocol) ? protocol : '';
+   const {contains} = useFilter({sensitivity: 'base'});
+-  const members = useMemo(
+-    () => nodeRows(nodes, search, activeGroup, activeProtocol, sort, contains, locale),
++  const preLatencyMembers = useMemo(
++    () => nodeRows(nodes, search, activeGroup, activeProtocol, sort, contains, locale, ''),
+     [nodes, search, activeGroup, activeProtocol, sort, contains, locale]
+   );
++  const members = useMemo(
++    () => (latency ? preLatencyMembers.filter(node => matchesLatencyFilter(node, latency)) : preLatencyMembers),
++    [preLatencyMembers, latency]
++  );
++  const latencies = useMemo(() => {
++    const count = (kind: Exclude<LatencyFilter, ''>) => preLatencyMembers.filter(node => matchesLatencyFilter(node, kind)).length;
++    return [
++      {id: '', label: t('nodes.anyLatency')},
++      {id: 'unavailable', label: t('nodes.latencyUnavailable', {n: count('unavailable')})},
++      {id: 'untested', label: t('nodes.latencyUntested', {n: count('untested')})},
++      {id: 'available', label: t('nodes.latencyAvailable', {n: count('available')})},
++      {id: 'fast', label: t('nodes.latencyFast', {n: count('fast')})},
++      {id: 'slow', label: t('nodes.latencySlow', {n: count('slow')})},
++      {id: 'very_slow', label: t('nodes.latencyVerySlow', {n: count('very_slow')})}
++    ];
++  }, [preLatencyMembers, t]);
+   const entries = useMemo(() => input.joinable.map(entry => ({...entry, names: new Set(namedIn(entry))})), [input.joinable]);
+   // A new group is written to the main source.
+   const canCreate = source.writable && !source.busy && !!source.main;
+@@ -162,7 +180,7 @@ export function useNodeTable(input: NodeTableInput) {
+   const rows = useMemo(() => cachedRows(cache.rows, members, cache.build), [cache, members]);
+   const visible = useMemo(() => new Set(rows.map(row => row.id)), [rows]);
+   // Selection belongs to the visible filter and source, never to rows hidden by a later navigation.
+-  const selectionScope = JSON.stringify([input.scopeKey, input.nodeIds, search, activeGroup, activeProtocol]);
++  const selectionScope = JSON.stringify([input.scopeKey, input.nodeIds, search, activeGroup, activeProtocol, latency]);
+   const [selected, setSelected] = useState({scope: selectionScope, keys: new Set<string>()});
+   const selectedKeys = useMemo(
+     () => new Set(selected.scope === selectionScope ? [...selected.keys].filter(id => visible.has(id)) : []),
+@@ -174,9 +192,42 @@ export function useNodeTable(input: NodeTableInput) {
+     [members, choices, selectedKeys]
+   );
+   const removable = new Set(rows.filter(row => selectedKeys.has(row.id) && row.removable && !row.removeReason).map(row => row.id));
++  const unavailableIds = useMemo(() => members.filter(node => matchesLatencyFilter(node, 'unavailable')).map(node => node.id), [members]);
++  const slowIds = useMemo(() => members.filter(node => matchesLatencyFilter(node, 'slow')).map(node => node.id), [members]);
++  const untestedIds = useMemo(() => members.filter(node => matchesLatencyFilter(node, 'untested')).map(node => node.id), [members]);
+   const clearSelection = () => setSelected({scope: selectionScope, keys: new Set<string>()});
+   const onSelectionChange = (keys: Selection) =>
+     setSelected({scope: selectionScope, keys: keys === 'all' ? new Set(rows.map(row => row.id)) : (keys as Set<string>)});
++  const selectUnavailable = () => {
++    if (!unavailableIds.length) return;
++    setSelected({scope: selectionScope, keys: new Set(unavailableIds)});
++  };
++  const quickSelect = (action: string) => {
++    switch (action) {
++      case 'all':
++        setSelected({scope: selectionScope, keys: new Set(rows.map(row => row.id))});
++        return;
++      case 'unavailable':
++        if (unavailableIds.length) setSelected({scope: selectionScope, keys: new Set(unavailableIds)});
++        return;
++      case 'slow':
++        if (slowIds.length) setSelected({scope: selectionScope, keys: new Set(slowIds)});
++        return;
++      case 'untested':
++        if (untestedIds.length) setSelected({scope: selectionScope, keys: new Set(untestedIds)});
++        return;
++      case 'invert':
++        setSelected({scope: selectionScope, keys: new Set(rows.filter(row => !selectedKeys.has(row.id)).map(row => row.id))});
++        return;
++    }
++  };
++  const quickSelectItems = [
++    {id: 'all', label: t('nodes.selectAllVisible', {n: rows.length}), isDisabled: rows.length === 0},
++    {id: 'unavailable', label: t('nodes.selectUnavailable', {n: unavailableIds.length}), isDisabled: unavailableIds.length === 0},
++    {id: 'slow', label: t('nodes.selectSlow', {n: slowIds.length}), isDisabled: slowIds.length === 0},
++    {id: 'untested', label: t('nodes.selectUntested', {n: untestedIds.length}), isDisabled: untestedIds.length === 0},
++    {id: 'invert', label: t('nodes.selectInvert'), isDisabled: rows.length === 0}
++  ];
+   const removeSelected = () => {
+     if (!canManage || input.busy || !removable.size) return;
+     input.onRemoveSelected(
+@@ -215,6 +266,10 @@ export function useNodeTable(input: NodeTableInput) {
+     batchGroupsReason,
+     manageSelectedGroups,
+     clearSelection,
++    selectUnavailable,
++    selectUnavailableLabel: unavailableIds.length ? t('nodes.selectUnavailable', {n: unavailableIds.length}) : null,
++    quickSelect,
++    quickSelectItems,
+     removeSelected,
+     deleteSelectedLabel: canManage && removable.size ? t('nodes.deleteSelected', {n: removable.size}) : null,
+     probeBusy,
+@@ -256,29 +311,43 @@ export function useNodeTable(input: NodeTableInput) {
+     setGroup,
+     protocol: activeProtocol,
+     setProtocol,
++    latency,
++    setLatency: (value: string) => setLatency(value as LatencyFilter),
+     sort,
+     setSort,
+     groups: groupItems,
+     groupSections: longList(groups.length) ? [{id: 'groups', items: groupItems}] : null,
+     protocols: [{id: '', label: t('nodes.anyProtocol')}, ...protocols],
++    latencies,
+     shown: t('ui.fraction', {part: formatNumber(rows.length, locale), whole: formatNumber(nodes.length, locale)}),
+     loading: input.loading,
+     label: across || selectedNodes ? t('nav.nodes') : input.label,
+     scope: selectedNodes ? t('nodes.selectedNodes', {n: input.nodeIds.length}) : across ? t('nodes.searchAll') : input.scope,
+     scopePending: !!input.scopePending,
+     across: across || selectedNodes,
+-    empty: t(across ? 'nodes.noMatch' : 'nodes.empty'),
++    empty: t(across || !!latency || !!activeGroup || !!activeProtocol || search.trim() !== '' ? 'nodes.noMatch' : 'nodes.empty'),
+     canManage,
+     busy: input.busy,
+     writable: source.writable,
+     canJoin: canCreate || entries.length > 0,
+     canCreate,
+     sourceTip: source.error ? errorText(source.error, t) : undefined,
++    clearFilters:
++      selectedNodes || search.trim() !== '' || activeGroup !== '' || activeProtocol !== '' || latency !== ''
++        ? () => {
++            setSearch('');
++            setGroup('');
++            setProtocol('');
++            setLatency('');
++            if (selectedNodes) input.clearNodes();
++          }
++        : null,
+     clearNodes: selectedNodes
+       ? () => {
+           setSearch('');
+           setGroup('');
+           setProtocol('');
++          setLatency('');
+           input.clearNodes();
+         }
+       : null,
+@@ -292,6 +361,10 @@ export type NodeTableView = {
+   manageSelectedGroups?: () => void;
+   selection: {keys: Set<string>; onChange: (keys: Selection) => void};
+   clearSelection: () => void;
++  selectUnavailable: () => void;
++  selectUnavailableLabel: string | null;
++  quickSelect: (action: string) => void;
++  quickSelectItems: Array<{id: string; label: string; isDisabled?: boolean}>;
+   removeSelected: () => void;
+   deleteSelectedLabel: string | null;
+   rows: Array<{
+@@ -331,12 +404,15 @@ export type NodeTableView = {
+   setGroup: (value: string) => void;
+   protocol: string;
+   setProtocol: (value: string) => void;
++  latency: LatencyFilter;
++  setLatency: (value: string) => void;
+   sort: TableSort;
+   setSort: (value: TableSort) => void;
+   groups: Array<{id: string; label: string}>;
+   // The same choices for the searchable picker when there are more groups than a menu shows; null otherwise.
+   groupSections: SearchSection[] | null;
+   protocols: Array<{id: string; label: string}>;
++  latencies: Array<{id: string; label: string}>;
+   shown: string;
+   loading: boolean;
+   label: string;
+@@ -352,5 +428,6 @@ export type NodeTableView = {
+   canCreate: boolean;
+   sourceTip?: string;
+   onAdd: () => void;
++  clearFilters: (() => void) | null;
+   clearNodes: (() => void) | null;
+ };
+diff --git a/src/features/nodes/view.test.ts b/src/features/nodes/view.test.ts
+index 06e47889..25031f8a 100644
+--- a/src/features/nodes/view.test.ts
++++ b/src/features/nodes/view.test.ts
+@@ -9,6 +9,7 @@ import {
+   nodeEditState,
+   subscriptionRemoval,
+   nodeRows,
++  matchesLatencyFilter,
+   nodeSource,
+   ownedNodes,
+   providerRows,
+@@ -168,6 +169,41 @@ describe('node rows', () => {
+     expect(nodeRows(nodes, '', '', '', {column: 'latency', direction: 'ascending'}, contains, 'en-US').map(item => item.id)).toEqual(ascending);
+     expect(nodeRows(nodes, '', '', '', {column: 'latency', direction: 'descending'}, contains, 'en-US').map(item => item.id)).toEqual([...ascending].reverse());
+   });
++
++  it('filters nodes by latency state including unavailable (-1), untested, fast, slow and very slow', () => {
++    const sample = {
++      transport: 'tcp',
++      purpose: 'data',
++      ip_version: 'ipv4',
++      warmth: 'warm',
++      measurement: 'http_headers',
++      sample_source: 'probe',
++      state: 'healthy',
++      latency_ms: 80,
++      moving_avg_ms: null,
++      avg10_ms: null,
++      observed_at: '2026-01-01T00:00:00Z',
++      error: null
++    } satisfies Node['health'][number];
++    const list = [
++      node('fast', {health: [{...sample, latency_ms: 80}]}),
++      node('mid', {health: [{...sample, latency_ms: 220}]}),
++      node('slow', {health: [{...sample, latency_ms: 380}]}),
++      node('very-slow', {health: [{...sample, latency_ms: 620}]}),
++      node('down', {health: [{...sample, state: 'unavailable', latency_ms: null}]}),
++      node('untested')
++    ];
++    const ids = (filter: Parameters<typeof nodeRows>[7]) =>
++      nodeRows(list, '', '', '', {column: 'name', direction: 'ascending'}, contains, 'en-US', filter).map(item => item.id);
++    expect(ids('unavailable')).toEqual(['down']);
++    expect(ids('untested')).toEqual(['untested']);
++    expect(ids('available')).toEqual(['fast', 'mid', 'slow', 'very-slow']);
++    expect(ids('fast')).toEqual(['fast']);
++    expect(ids('slow')).toEqual(['slow', 'very-slow']);
++    expect(ids('very_slow')).toEqual(['very-slow']);
++    expect(matchesLatencyFilter(list[4], 'unavailable')).toBe(true);
++    expect(matchesLatencyFilter(list[5], 'unavailable')).toBe(false);
++  });
+ });
+ 
+ it.each([
+diff --git a/src/features/nodes/view.ts b/src/features/nodes/view.ts
+index cf7360fc..06671ab8 100644
+--- a/src/features/nodes/view.ts
++++ b/src/features/nodes/view.ts
+@@ -223,6 +223,28 @@ export function nodeSource(names: Map<string, string>, providers: Array<Pick<Pro
+   return node => names.get(nodeOwner(node, providers)) ?? '—';
+ }
+ 
++export type LatencyFilter = '' | 'unavailable' | 'untested' | 'available' | 'fast' | 'slow' | 'very_slow';
++
++export function matchesLatencyFilter(node: Node, filter: LatencyFilter): boolean {
++  if (!filter) return true;
++  const health = preferredHealth(node);
++  const ms = healthMillis(health);
++  switch (filter) {
++    case 'unavailable':
++      return health?.state === 'unavailable';
++    case 'untested':
++      return ms === undefined && health?.state !== 'unavailable';
++    case 'available':
++      return ms !== undefined;
++    case 'fast':
++      return ms !== undefined && ms <= 150;
++    case 'slow':
++      return ms !== undefined && ms > 300;
++    case 'very_slow':
++      return ms !== undefined && ms > 500;
++  }
++}
++
+ // `contains` is the locale-aware matcher the policy grid also uses, so both pages find the same names.
+ export function nodeRows(
+   owned: Node[],
+@@ -231,11 +253,16 @@ export function nodeRows(
+   protocol: string,
+   sort: TableSort,
+   contains: (value: string, query: string) => boolean,
+-  locale: string
++  locale: string,
++  latencyFilter: LatencyFilter = ''
+ ) {
+   const needle = search.trim();
+   const kept = owned.filter(
+-    node => (!needle || contains(node.name, needle)) && (!group || node.group_ids.includes(group)) && (!protocol || node.protocol === protocol)
++    node =>
++      (!needle || contains(node.name, needle)) &&
++      (!group || node.group_ids.includes(group)) &&
++      (!protocol || node.protocol === protocol) &&
++      matchesLatencyFilter(node, latencyFilter)
+   );
+   const sign = sort.direction === 'ascending' ? 1 : -1;
+   const byName = compareNames(locale);
+diff --git a/src/features/overview/desktopView.ts b/src/features/overview/desktopView.ts
+index f16e928f..e2ec034c 100644
+--- a/src/features/overview/desktopView.ts
++++ b/src/features/overview/desktopView.ts
+@@ -35,7 +35,7 @@ export function desktopDatapathFields(status: DesktopStatus, proxy: DesktopProxy
+   return [
+     [t('desktop.mode'), mode],
+     [t('desktop.mixed'), status.mixed.address ?? '—'],
+-    [t('desktop.systemProxy'), !proxy ? '—' : proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
++    [t('desktop.systemProxy'), !proxy ? '—' : proxy.supported === false || proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
+     [t('desktop.tun'), status.tun.supported === false ? t('ov.unavailable') : t(status.tun.enabled ? 'desktop.enabled' : 'desktop.disabled')],
+     ...(status.tun.enabled
+       ? ([
+diff --git a/src/features/policies/Policies.tsx b/src/features/policies/Policies.tsx
+index 704d8fb9..da5debaa 100644
+--- a/src/features/policies/Policies.tsx
++++ b/src/features/policies/Policies.tsx
+@@ -219,6 +219,11 @@ function PolicyDetail(props: PolicyGroupInput) {
+                     {g.down}
+                   </Light>
+                 )}
++                {!m.chain && g.degraded && (
++                  <Light small tone="warn">
++                    {g.degraded}
++                  </Light>
++                )}
+                 {!m.chain && g.untested && (
+                   <HelpRow help={m.untestedHelp}>
+                     <Light small tone="neutral">
+diff --git a/src/features/policies/group/GroupDialog.tsx b/src/features/policies/group/GroupDialog.tsx
+index 17602ba0..d6fef4a2 100644
+--- a/src/features/policies/group/GroupDialog.tsx
++++ b/src/features/policies/group/GroupDialog.tsx
+@@ -131,6 +131,17 @@ export function GroupDialog({model: m, details}: {model: GroupDialogView; detail
+               ) : (
+                 <>
+                   <LabeledSelect label={t('group.policy')} value={policy.selected} onChange={m.setPolicy} items={policy.items} isDisabled={m.busy} />
++                  {m.fixedIndex && (
++                    <TextField
++                      label={t('group.policy.fixedIndex')}
++                      value={m.fixedIndex.value}
++                      onChange={m.fixedIndex.change}
++                      description={m.fixedIndex.description}
++                      error={m.fixedIndex.error ?? undefined}
++                      spellCheck={false}
++                      isDisabled={m.busy}
++                    />
++                  )}
+                   <IncludesEditor model={m} />
+                 </>
+               )}
+diff --git a/src/features/policies/group/IncludesEditor.tsx b/src/features/policies/group/IncludesEditor.tsx
+index 8e36e696..5ec375c8 100644
+--- a/src/features/policies/group/IncludesEditor.tsx
++++ b/src/features/policies/group/IncludesEditor.tsx
+@@ -79,12 +79,13 @@ export function IncludesEditor({model: m}: {model: GroupDialogView}) {
+         onChange={value => m.includes.change('node', value)}
+         isDisabled={m.busy}
+       />
+-      {m.includes.names.length > 0 && (
++      {m.includes.matched.length > 0 && (
+         <Disclosure flush title={t('group.matchingNodes')}>
+           <Tags label={t('group.matchingNodes')}>
+-            {m.includes.names.map(name => (
+-              <Tag key={name}>
+-                <NodeName name={name} />
++            {m.includes.matched.map(item => (
++              <Tag key={item.name}>
++                <NodeName name={item.name} />
++                {item.latency && <span className={item.tone ? `ms ${item.tone}` : 'ms'}> {item.latency}</span>}
+               </Tag>
+             ))}
+           </Tags>
+diff --git a/src/features/policies/group/useGroupDialog.ts b/src/features/policies/group/useGroupDialog.ts
+index 25349f69..4e872cbf 100644
+--- a/src/features/policies/group/useGroupDialog.ts
++++ b/src/features/policies/group/useGroupDialog.ts
+@@ -35,7 +35,10 @@ import type {ConfigSource, Group, Node} from '../../../api/model';
+ import {toast, type Problem} from '../../../ui/ui';
+ import {useDialogSession, useDraftGuard} from '../../../shell/draft';
+ import {LocalError, noticeText} from '../../../api/error';
+-import {groupEditSafe, groupNameError, manualPolicy, policyChoices} from '../../shared/policyText';
++import {groupEditSafe, groupNameError, manualPolicy, policyChoices, fixedPolicyIndex, selectorOnlyPolicy} from '../../shared/policyText';
++import {healthMillis, preferredHealth} from '../../../api/selectors';
++import {formatLatency} from '../../../i18n/format';
++import {latencyTone} from '../../../ui/ui';
+ import {newGroupPolicies} from '../../../dae/vocab';
+ import type {SearchSection} from '../../../ui/SearchSelect';
+ import type {CheckboxChoice} from '../../../ui/CheckboxSet';
+@@ -88,6 +91,7 @@ export type GroupDialogView = {
+   removed: string | null;
+   policy: string | null;
+   policyOptions: ReturnType<typeof policyChoices>;
++  fixedIndex: {value: string; description: string; error: string | null; change: (value: string) => void} | null;
+   membershipFilters: string[] | null;
+   chain: {
+     enabled: boolean;
+@@ -137,6 +141,7 @@ export type GroupDialogView = {
+     change: (kind: IncludeKind, value: string[]) => void;
+     count: string;
+     names: string[];
++    matched: Array<{name: string; latency?: string; tone?: 'ok' | 'warn' | 'err'}>;
+     everyNode: boolean;
+     changeEveryNode: (value: boolean) => void;
+     advanced: boolean;
+@@ -184,6 +189,7 @@ type Draft = {
+   opened: GroupEntry | null;
+   refused: boolean;
+   policy: string | null;
++  fixedIndex: string;
+   filters: GroupFilterDraft[];
+   default: string | null;
+   final: string | null;
+@@ -247,11 +253,13 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     () => includeChoices(filters, nodes, providers.data?.providers ?? [], lang, declaredTags),
+     [filters, nodes, providers.data, lang, declaredTags]
+   );
+-  const routes: RouteField[] = creating
++  const rawRoutes: RouteField[] = creating
+     ? manualPolicy(draft?.policy ?? null)
+       ? ['default_member_id', 'final_outbound']
+       : ['final_outbound']
+     : routeFields(context.g, draft?.policy ?? null);
++  const routes: RouteField[] =
++    engine.id === 'lemonvpn' && !selectorOnlyPolicy(draft?.policy ?? null) ? rawRoutes.filter(id => id !== 'default_member_id') : rawRoutes;
+   const members = draft && manualPolicy(draft.policy) ? draftMembers(filters, nodes, t) : creating ? [] : context.members;
+   const groupName = creating ? (draft?.name.trim() ?? '') : (draft?.name ?? '');
+   const excluded = finalExcluded(groupName, context.outbounds.links);
+@@ -264,7 +272,11 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           ? t('chain.exitMissing')
+           : null
+     : null;
+-  const invalid = draft?.chainEnabled ? !!chainError : filterInvalid;
++  const isFixedPolicy = !!draft && !draft.chainEnabled && fixedPolicyIndex(draft.policy) !== null;
++  const fixedIndexTrimmed = draft?.fixedIndex.trim() ?? '';
++  const fixedIndexValid = /^\d+$/.test(fixedIndexTrimmed) && Number.isSafeInteger(Number(fixedIndexTrimmed));
++  const fixedIndexInvalid = isFixedPolicy && !fixedIndexValid;
++  const invalid = draft?.chainEnabled ? !!chainError : filterInvalid || fixedIndexInvalid;
+   const [tried, setTried] = useState(false);
+   const saving = useRef(false);
+   const nameProblem = creating && draft ? groupNameError(draft.name.trim(), input.taken, t) : null;
+@@ -417,6 +429,29 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     removed,
+     policy: draft?.policy ?? null,
+     policyOptions: policyChoices(draft?.policy ?? null, t, policies),
++    fixedIndex: isFixedPolicy
++      ? (() => {
++          const parsed = fixedIndexValid ? Number(fixedIndexTrimmed) : null;
++          const target = parsed !== null ? members[parsed] : undefined;
++          const description =
++            parsed !== null && members.length > 0
++              ? target
++                ? t('group.policy.fixedTarget', {name: target.name})
++                : t('group.policy.fixedOutOfRange', {n: members.length})
++              : t('group.policy.fixedIndexHint');
++          return {
++            value: draft.fixedIndex,
++            description,
++            error: fixedIndexInvalid ? t('group.policy.fixedIndexInvalid') : null,
++            change: (value: string) =>
++              edit(prev => {
++                const trimmed = value.trim();
++                const ok = /^\d+$/.test(trimmed) && Number.isSafeInteger(Number(trimmed));
++                return {...prev, fixedIndex: value, ...(ok ? {policy: `fixed(${Number(trimmed)})`} : {})};
++              })
++          };
++        })()
++      : null,
+     membershipFilters: draft ? filters : (entry?.filters ?? null),
+     chain:
+       draft && chainAvailable
+@@ -504,6 +539,20 @@ export function useGroupDialog(input: Input): GroupDialogView {
+       change: (kind, value) => edit(prev => ({...prev, filters: editMembership(prev.filters, filters => setIncludes(filters, kind, value))})),
+       count: t('group.memberCount', {n: choices.matchedNodes.length}),
+       names: [...new Set(choices.matchedNodes.map(node => node.name))],
++      matched: (() => {
++        const seen = new Set<string>();
++        const list: Array<{name: string; latency?: string; tone?: 'ok' | 'warn' | 'err'}> = [];
++        for (const node of choices.matchedNodes) {
++          if (seen.has(node.name)) continue;
++          seen.add(node.name);
++          const health = preferredHealth(node);
++          const ms = healthMillis(health);
++          if (ms !== undefined) list.push({name: node.name, latency: formatLatency(ms, t), tone: latencyTone(ms)});
++          else if (health?.state === 'unavailable') list.push({name: node.name, latency: '-1', tone: 'err'});
++          else list.push({name: node.name});
++        }
++        return list;
++      })(),
+       everyNode:
+         includesEveryNode(filters) &&
+         !draft?.filters.some(filter => advancedFilter(filter) && describeFilters([groupFilterText(filter) ?? filter.source]).everyNode),
+@@ -574,6 +623,7 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           opened: null,
+           refused: false,
+           policy: defaultPolicy,
++          fixedIndex: String(fixedPolicyIndex(defaultPolicy) ?? 0),
+           filters: filters.map(filter => groupFilterDraft(filter)),
+           default: null,
+           final: null,
+@@ -589,6 +639,7 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           opened: declared.entry,
+           refused: false,
+           policy: declared.entry.policy,
++          fixedIndex: String(fixedPolicyIndex(declared.entry.policy) ?? 0),
+           filters: (filters.length
+             ? [...declared.entry.filters, ...filters.filter(filter => !declared.entry.filters.includes(filter))]
+             : declared.entry.filters
+@@ -611,7 +662,12 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     close,
+     dismiss: () => (dirty ? setDiscarding(true) : close()),
+     discard: {isOpen: discarding, onCancel: () => setDiscarding(false), onConfirm: close},
+-    setPolicy: policy => edit(prev => ({...prev, policy})),
++    setPolicy: policy =>
++      edit(prev => {
++        if (policy === 'fixed(0)' && fixedPolicyIndex(prev.policy) !== null) return prev;
++        const idx = fixedPolicyIndex(policy);
++        return {...prev, policy, ...(idx !== null ? {fixedIndex: String(idx)} : {})};
++      }),
+     add: () => edit(prev => ({...prev, filters: [...prev.filters, newGroupFilter()]})),
+     save,
+     interrupt: draft ? (draft.interrupt === null ? null : unquote(draft.interrupt) === 'true') : undefined,
+diff --git a/src/features/policies/usePolicyGroup.ts b/src/features/policies/usePolicyGroup.ts
+index 3df1399f..4a54ef6a 100644
+--- a/src/features/policies/usePolicyGroup.ts
++++ b/src/features/policies/usePolicyGroup.ts
+@@ -10,7 +10,7 @@ import {engineOf} from '../../api/engines';
+ import type {GroupSummary, HealthObservation, Node, Provider} from '../../api/model';
+ import type {MainSourceEdit} from '../../store/mainSource';
+ import {memberHealth} from './health';
+-import {actionErrorText, groupActionsReason, memberViews, policyCardView, selectionSummary, probeSummary, untestedHelp} from './view';
++import {actionErrorText, groupActionsReason, memberViews, policyCardView, policyDegradations, selectionSummary, probeSummary, untestedHelp} from './view';
+ import {useGroupDialog, type PolicyDeclaration} from './group/useGroupDialog';
+ import type {OutboundCatalogue} from '../shared/groupText';
+ import {useCheckEdit} from './useCheckEdit';
+@@ -80,7 +80,13 @@ export function usePolicyGroup(input: PolicyGroupInput) {
+   const {memberSources} = input;
+   const {udpHealth} = input;
+   const members = useMemo(
+-    () => memberViews(memberHealth(g, control.network === 'udp' ? (udpHealth ?? health) : health, control.network), t, memberSources),
++    () =>
++      memberViews(
++        memberHealth(g, control.network === 'udp' ? (udpHealth ?? health) : health, control.network),
++        t,
++        memberSources,
++        policyDegradations(g, control.network)
++      ),
+     [g, health, udpHealth, control.network, t, memberSources]
+   );
+   const card = g ? policyCardView(g, members, control.network, t, outbounds) : null;
+diff --git a/src/features/policies/view.test.ts b/src/features/policies/view.test.ts
+index 413289c5..9ef6dfe3 100644
+--- a/src/features/policies/view.test.ts
++++ b/src/features/policies/view.test.ts
+@@ -23,6 +23,7 @@ import {
+   memberViews,
+   nodeGridView,
+   policyCardView,
++  policyDegradations,
+   probeSummary,
+   selectionSummary,
+   subscriptionSources,
+@@ -591,3 +592,38 @@ it('keeps the card being edited after the list drops its group, until the editor
+   expect(editedCard([other], null, office)).toEqual({kept: null, gone: null});
+   expect(editedCard([other], 'other', office)).toEqual({kept: other, gone: null});
+ });
++
++it('surfaces runtime policy degradation warnings on member tiles and group header', () => {
++  const base = nodeFixtures(0, true).groups[0];
++  const g: Group = {
++    ...base,
++    runtime: {
++      ...base.runtime,
++      'x-lemonvpn-policy-health': {
++        tcp: {
++          held_member_id: 'hk-02',
++          degraded_members: [
++            {
++              member_id: 'hk-01',
++              penalty_ms: 1200,
++              host_penalty_ms: 0,
++              cooldown_remaining_ms: 0,
++              consecutive_failures: 0,
++              degradations: 1,
++              reason: 'write_stall'
++            }
++          ]
++        },
++        udp: {held_member_id: null, degraded_members: []}
++      }
++    }
++  };
++  const degraded = policyDegradations(g, 'tcp');
++  const members = memberViews(memberHealth(g, new Map()), t, undefined, degraded);
++  const hk01 = members.find(member => member.id === 'hk-01')!;
++  expect(hk01.degraded).toBe(true);
++  expect(hk01.status).toMatchObject({text: '84 ms', tone: 'warn', badge: t('policy.degraded.badge')});
++  expect(hk01.description).toContain(t('policy.degraded.writeStall'));
++  expect(policyCardView(g, members, 'tcp', t).degraded).toBe(t('policy.degradedCount', {n: 1}));
++  expect(policyDegradations(g, 'udp').size).toBe(0);
++});
+diff --git a/src/features/policies/view.ts b/src/features/policies/view.ts
+index d6e93f3a..f045e7b3 100644
+--- a/src/features/policies/view.ts
++++ b/src/features/policies/view.ts
+@@ -1,7 +1,7 @@
+ import {groupConfigLabels, healthStatus, type OutboundCatalogue} from '../shared/groupText';
+ import {compareNames} from '../../i18n/format';
+ import {enumLabel} from '../../i18n/enum';
+-import type {Group, HealthObservation, JsonPatch, Node, ProbeResult, Provider} from '../../api/model';
++import type {Group, HealthObservation, JsonPatch, Node, PolicyDegradedMember, ProbeResult, Provider} from '../../api/model';
+ import type {Key} from '../../i18n';
+ import {compareLatency, foldFamilies, healthMillis, safeHttpUrl, type MessageRef} from '../../api/selectors';
+ import {groupPolicyText} from '../shared/policyText';
+@@ -128,12 +128,53 @@ export type MemberView = {
+   tcp?: number;
+   unavailable: boolean;
+   healthy: boolean;
++  degraded?: boolean;
+   status: NodeStatus;
+   description: string;
+   // The subscription a node member comes from, as the nodes page names it.
+   source?: string;
+   region: string;
+ };
++// Reads passive degradation signals emitted by the LemonVPN engine (`runtime['x-lemonvpn-policy-health']`).
++export function policyDegradations(g: Group | undefined, network: 'both' | 'tcp' | 'udp'): Map<string, PolicyDegradedMember> {
++  const map = new Map<string, PolicyDegradedMember>();
++  const health = g?.runtime['x-lemonvpn-policy-health'];
++  if (!health) return map;
++  const buckets = network === 'tcp' ? [health.tcp] : network === 'udp' ? [health.udp] : [health.tcp, health.udp];
++  for (const bucket of buckets) {
++    for (const item of bucket?.degraded_members ?? []) {
++      const prev = map.get(item.member_id);
++      if (
++        !prev ||
++        item.cooldown_remaining_ms > prev.cooldown_remaining_ms ||
++        item.penalty_ms + item.host_penalty_ms > prev.penalty_ms + prev.host_penalty_ms
++      ) {
++        map.set(item.member_id, item);
++      }
++    }
++  }
++  return map;
++}
++function degradationReason(entry: PolicyDegradedMember, t: Translator): string {
++  switch (entry.reason) {
++    case 'write_stall':
++      return t('policy.degraded.writeStall');
++    case 'midstream_reset':
++      return t('policy.degraded.midstreamReset');
++    case 'dial_failed':
++      return t('policy.degraded.dialFailed');
++    case 'relay_failed':
++      return t('policy.degraded.relayFailed');
++    default:
++      return entry.host_penalty_ms > 0 && entry.penalty_ms === 0 ? t('policy.degraded.sharedHost') : t('policy.degraded.penalized');
++  }
++}
++function degradationText(entry: PolicyDegradedMember, t: Translator): string {
++  const reason = degradationReason(entry, t);
++  if (entry.cooldown_remaining_ms > 0) return t('policy.degraded.cooldown', {reason, n: Math.max(1, Math.ceil(entry.cooldown_remaining_ms / 1000))});
++  const totalPenalty = Math.round(entry.penalty_ms + entry.host_penalty_ms);
++  return totalPenalty > 0 ? t('policy.degraded.penalty', {reason, n: totalPenalty}) : reason;
++}
+ // The subscription each node comes from, by node id, named as the nodes page names it; other nodes are left out.
+ export function subscriptionSources(providers: readonly Provider[], nodes: readonly Node[], entries: readonly SubscriptionText[]) {
+   const names = subscriptionNames(providers, nodes, entries);
+@@ -142,18 +183,25 @@ export function subscriptionSources(providers: readonly Provider[], nodes: reado
+ const purposes: Record<HealthObservation['purpose'], Key> = {data: 'policy.purpose.data', dns: 'nav.dns', shared: 'policy.purpose.shared'};
+ // The tile's status slot: a latency with its tone, or the state when there is no latency. A group member adds its
+ // badge and shows a status only when it has an observation.
+-function memberStatus(member: {kind: string; health?: HealthObservation}, t: Translator): NodeStatus {
++function memberStatus(member: {kind: string; health?: HealthObservation}, t: Translator, degraded?: PolicyDegradedMember): NodeStatus {
+   if (member.kind === 'group') return {...(member.health ? healthStatus(member.health, t) : {text: ''}), badge: t('ui.group')};
+-  return healthStatus(member.health, t);
++  const base = healthStatus(member.health, t);
++  if (!degraded) return base;
++  const severity: 'warn' | 'err' = degraded.cooldown_remaining_ms > 0 ? 'err' : 'warn';
++  const tone = base.tone === 'err' ? 'err' : severity;
++  const badge = degraded.cooldown_remaining_ms > 0 || degraded.penalty_ms >= 300 ? t('policy.degraded.badge') : base.badge;
++  return {...base, tone, ...(badge ? {badge} : {})};
+ }
+ // `sources` maps a node's id to the subscription it comes from, which tells same-named nodes apart.
+ export function memberViews(
+   members: Array<Group['members'][number] & {health?: HealthObservation}>,
+   t: Translator,
+-  sources?: ReadonlyMap<string, string>
++  sources?: ReadonlyMap<string, string>,
++  degradedMap?: ReadonlyMap<string, PolicyDegradedMember>
+ ): MemberView[] {
+   return members.map(member => {
+     const source = member.kind === 'node' ? sources?.get(member.id) : undefined;
++    const degraded = member.kind === 'node' ? degradedMap?.get(member.id) : undefined;
+     // Only an observation other than the usual TCP on the data path says how it was made.
+     const via =
+       member.health && (member.health.transport !== 'tcp' || member.health.purpose !== 'data')
+@@ -162,6 +210,7 @@ export function memberViews(
+             purpose: enumLabel(purposes, member.health.purpose, t)
+           })
+         : undefined;
++    const warning = degraded ? degradationText(degraded, t) : undefined;
+     return {
+       id: member.id,
+       name: member.name,
+@@ -169,8 +218,9 @@ export function memberViews(
+       tcp: healthMillis(member.health),
+       unavailable: member.health?.state === 'unavailable',
+       healthy: member.health?.state === 'healthy',
+-      status: memberStatus(member, t),
+-      description: [source, via].filter(Boolean).join(t('ui.separator')) || ' ',
++      ...(degraded ? {degraded: true} : {}),
++      status: memberStatus(member, t, degraded),
++      description: [warning, source, via].filter(Boolean).join(t('ui.separator')) || ' ',
+       source,
+       region: regionOf(member.name) ?? '?'
+     };
+@@ -242,6 +292,7 @@ export function policyCardView(g: Group, members: MemberView[], network: 'both'
+   const interruptable = g.capabilities.mutable_config.includes('interrupt_connections');
+   const healthy = members.filter(member => member.healthy).length;
+   const down = members.filter(member => member.unavailable).length;
++  const degraded = members.filter(member => member.degraded).length;
+   const untested = members.length - healthy - down;
+   return {
+     id: g.id,
+@@ -262,6 +313,7 @@ export function policyCardView(g: Group, members: MemberView[], network: 'both'
+     networkLabel: t('policy.network', {name: g.name}),
+     healthy: t('policy.healthy', {n: healthy}),
+     down: down ? t('policy.down', {n: down}) : null,
++    degraded: degraded ? t('policy.degradedCount', {n: degraded}) : null,
+     untested: untested ? t('policy.untested', {n: untested}) : null,
+     fields: groupConfigFields(g)
+       .filter(([key]) => !(interruptable && key === 'policy.cfg.interruptConnections'))
+diff --git a/src/features/rules/view.ts b/src/features/rules/view.ts
+index 24b51a39..e4cbbea8 100644
+--- a/src/features/rules/view.ts
++++ b/src/features/rules/view.ts
+@@ -24,7 +24,7 @@ import type {Key} from '../../i18n';
+ import {isFragment, scanConfig, unquote} from '../../dae/text';
+ import {localTime, formatLatency} from '../../i18n/format';
+ import {outboundLabel, preferredHealth, simulatedAddress} from '../../api/selectors';
+-import {conditionKinds, type RuleConditionKind} from '../../dae/groups';
++import {conditionKinds, ipRuleValue, type RuleConditionKind} from '../../dae/groups';
+ import {fileName} from '../../dae/sources';
+ import {coverageView, type CoverageView} from '../shared/coverageView';
+ import {word} from '../../api/labels';
+@@ -395,7 +395,9 @@ export function ruleDraftView(
+   return {
+     choices: kinds.map(id => ({id, label: t(ruleKindLabels[id])})),
+     hint: kindHints[kind],
+-    help: ['domain', 'qnameFull'].includes(kind)
++    help: ['domain', 'domainSuffix'].includes(kind) && (tokens => tokens.length > 0 && tokens.every(v => ipRuleValue(v) !== null))(value.split(/[,\s]+/).filter(Boolean))
++      ? t('rule.ipAutoDetected')
++      : ['domain', 'qnameFull'].includes(kind)
+       ? t('rule.fullDomainScope')
+       : ['domainSuffix', 'qnameSuffix'].includes(kind)
+         ? t('rule.suffixDomainScope')
+diff --git a/src/features/settings/LanSettings.tsx b/src/features/settings/LanSettings.tsx
+index 6735b135..e27c89ac 100644
+--- a/src/features/settings/LanSettings.tsx
++++ b/src/features/settings/LanSettings.tsx
+@@ -66,7 +66,13 @@ export function LanSettingsCard() {
+   if (settings && !choices.some(choice => choice.id === settings.bind_address)) choices.push({id: settings.bind_address, label: settings.bind_address});
+   return (
+     <Card level={2} title={t('lan.title')} titleId="settings-lan" note={t('lan.scope')}>
+-      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
++      <ErrorMessage
++        error={resource.error ?? action.error}
++        onRetry={() => {
++          action.setError(null);
++          resource.refetch();
++        }}
++      />
+       {!settings || !data ? (
+         <Empty>{t('ui.loading')}</Empty>
+       ) : (
+@@ -139,6 +145,7 @@ export function LanSettingsCard() {
+               isDisabled={busy}
+               onPress={() => {
+                 setDraft(null);
++                action.setError(null);
+                 guard.clear();
+                 resource.refetch();
+               }}
 diff --git a/src/features/settings/Settings.tsx b/src/features/settings/Settings.tsx
+index 41507cef..35807514 100644
 --- a/src/features/settings/Settings.tsx
 +++ b/src/features/settings/Settings.tsx
 @@ -98,7 +98,7 @@ export function Settings({query}: PageProps) {
@@ -856,65 +1113,8 @@ diff --git a/src/features/settings/Settings.tsx b/src/features/settings/Settings
    const profileFormId = useId();
    const mirrorHelpId = useId();
    const countryFlagsHelpId = useId();
-diff --git a/src/features/settings/useBackendForm.ts b/src/features/settings/useBackendForm.ts
---- a/src/features/settings/useBackendForm.ts
-+++ b/src/features/settings/useBackendForm.ts
-@@ -12,6 +12,7 @@ import {readSettings} from '../../shell/preferences';
- import {useDraftGuard} from '../../shell/draft';
- import {parseHash, replaceAddress, replaceRoute} from '../../shell/route';
- import {defaultRoute, type RoutePath} from '../../shell/routes';
-+import {hasDesktop} from '../../desktop';
- import {useConnectionTest} from './connectionTest';
- import {cardHeadingId} from './nav';
- import type {ConnectionDocs} from './view';
-@@ -49,7 +50,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
-   const [lastQuery, setLastQuery] = useState<string | null>(null);
-   if (lastQuery !== query) {
-     setLastQuery(query);
--    const pair = readPairing(query);
-+    const pair = hasDesktop ? null : readPairing(query);
-     if (pair) {
-       setPaired(true);
-       setApi(pair.api);
-@@ -58,6 +59,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
-     }
-   }
-   useEffect(() => {
-+    if (hasDesktop) return;
-     const params = new URLSearchParams(query);
-     if (params.has('api')) {
-       params.delete('api');
-@@ -108,7 +110,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
-       clearTimeout(stop);
-     };
-   }, [card, field]);
--  const params = new URLSearchParams(query);
-+  const params = new URLSearchParams(hasDesktop ? '' : query);
-   const loginProfile = params.get('profile');
-   const [changedLogin, setChangedLogin] = useState(false);
-   const loginApi = params.get('endpoint');
-@@ -126,7 +128,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
-   }, [cancelProbe]);
-   // A pairing link drops the test in flight; its result was cleared with the pairing.
-   useLayoutEffect(() => {
--    if (readPairing(query)) cancelProbe();
-+    if (!hasDesktop && readPairing(query)) cancelProbe();
-   }, [query, cancelProbe]);
-   // How the backend in the address field signs in, as its public discovery says: read for the saved backend when the
-   // page opens and again by each connection test. A password backend has no bearer to paste, so its field is hidden.
-diff --git a/src/store/runtime.ts b/src/store/runtime.ts
---- a/src/store/runtime.ts
-+++ b/src/store/runtime.ts
-@@ -86,7 +86,7 @@ export function useTun(enabled = true) {
-   const api = getApi();
-   const resource = useResource({key: ['tun'], fetch: signal => api.tun(signal)}, {enabled});
-   const {refetch} = resource;
--  const {busy, run} = useAction<'set'>({rethrow: true});
-+  const {busy, run} = useAction<'set'>({rethrow: true, shared: 'tun'});
-   const set = useCallback(
-     (next: boolean) =>
-       run('set', async signal => {
 diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSettings.tsx
+index 6c582428..b5def007 100644
 --- a/src/features/settings/TunSettings.tsx
 +++ b/src/features/settings/TunSettings.tsx
 @@ -1,4 +1,4 @@
@@ -990,7 +1190,7 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
      }
    };
    const admin = actionError instanceof ApiError && actionError.code === 'admin_required';
-@@ -73,7 +90,7 @@ export function TunSettingsCard() {
+@@ -72,7 +90,7 @@ export function TunSettingsCard() {
      <Card level={2} title={t(card.titleKey)} titleId={card.headingId}>
        <span className="rp-label">{t('settings.tunHelp')}</span>
        <ErrorMessage error={tun.error} onRetry={tun.refetch} />
@@ -999,7 +1199,7 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
        {status?.recovering && <InlineAlert>{status.recovering}</InlineAlert>}
        <Toolbar>
          <div className="rp-contents">
-@@ -100,14 +117,16 @@ export function TunSettingsCard() {
+@@ -100,14 +118,16 @@ export function TunSettingsCard() {
            <Toolbar>
              <span className="rp-label">
                {t(
@@ -1022,7 +1222,7 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
                {t(service?.service_installed ? 'desktop.serviceRepair' : 'desktop.serviceInstall')}
              </Button>
              {service?.service_installed && (
-@@ -119,6 +138,6 @@ export function TunSettingsCard() {
+@@ -119,7 +139,7 @@ export function TunSettingsCard() {
            <p className="rp-note">{t('desktop.serviceHelp')}</p>
          </div>
        )}
@@ -1030,7 +1230,9 @@ diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSe
 +      {admin && !desktopService && <InlineAlert>{t('settings.tunDesktopHelp')}</InlineAlert>}
      </Card>
    );
+ }
 diff --git a/src/features/settings/nav.ts b/src/features/settings/nav.ts
+index f1b550f7..40c6f98d 100644
 --- a/src/features/settings/nav.ts
 +++ b/src/features/settings/nav.ts
 @@ -80,7 +80,14 @@ type SettingsFieldId =
@@ -1070,7 +1272,1073 @@ diff --git a/src/features/settings/nav.ts b/src/features/settings/nav.ts
  ];
  
  // The runtime card's field labels by runtime settings field, for the card and for search; the card shows the fields
+diff --git a/src/features/settings/useBackendForm.ts b/src/features/settings/useBackendForm.ts
+index 70703bd7..4a52d7f6 100644
+--- a/src/features/settings/useBackendForm.ts
++++ b/src/features/settings/useBackendForm.ts
+@@ -12,6 +12,7 @@ import {readSettings} from '../../shell/preferences';
+ import {useDraftGuard} from '../../shell/draft';
+ import {parseHash, replaceAddress, replaceRoute} from '../../shell/route';
+ import {defaultRoute, type RoutePath} from '../../shell/routes';
++import {hasDesktop} from '../../desktop';
+ import {useConnectionTest} from './connectionTest';
+ import {cardHeadingId} from './nav';
+ import type {ConnectionDocs} from './view';
+@@ -49,7 +50,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+   const [lastQuery, setLastQuery] = useState<string | null>(null);
+   if (lastQuery !== query) {
+     setLastQuery(query);
+-    const pair = readPairing(query);
++    const pair = hasDesktop ? null : readPairing(query);
+     if (pair) {
+       setPaired(true);
+       setApi(pair.api);
+@@ -58,6 +59,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+     }
+   }
+   useEffect(() => {
++    if (hasDesktop) return;
+     const params = new URLSearchParams(query);
+     if (params.has('api')) {
+       params.delete('api');
+@@ -108,7 +110,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+       clearTimeout(stop);
+     };
+   }, [card, field]);
+-  const params = new URLSearchParams(query);
++  const params = new URLSearchParams(hasDesktop ? '' : query);
+   const loginProfile = params.get('profile');
+   const [changedLogin, setChangedLogin] = useState(false);
+   const loginApi = params.get('endpoint');
+@@ -126,7 +128,7 @@ export function useBackendForm(query: string, startPage: RoutePath = defaultRout
+   }, [cancelProbe]);
+   // A pairing link drops the test in flight; its result was cleared with the pairing.
+   useLayoutEffect(() => {
+-    if (readPairing(query)) cancelProbe();
++    if (!hasDesktop && readPairing(query)) cancelProbe();
+   }, [query, cancelProbe]);
+   // How the backend in the address field signs in, as its public discovery says: read for the saved backend when the
+   // page opens and again by each connection test. A password backend has no bearer to paste, so its field is hidden.
+diff --git a/src/features/shared/policyText.test.ts b/src/features/shared/policyText.test.ts
+index 3256b1e9..3808e915 100644
+--- a/src/features/shared/policyText.test.ts
++++ b/src/features/shared/policyText.test.ts
+@@ -1,6 +1,7 @@
+ import {expect, it} from 'vitest';
+ import {translate, type Translator} from '../../i18n';
+-import {groupEditSafe, groupPolicyText, policyChoices, policyLabel} from './policyText';
++import {groupEditSafe, groupPolicyText, policyChoices, policyLabel, fixedPolicyIndex, selectorOnlyPolicy} from './policyText';
++import {lemonvpn} from '../../api/engines/lemonvpn';
+ const t: Translator = (key, params) => translate('en', key, params);
+ 
+ for (const lang of ['en', 'zh-TW', 'zh-CN'] as const) {
+@@ -72,3 +73,20 @@ it('distinguishes an empty group name from invalid characters', async () => {
+   expect(groupNameError('  ', new Set(), t)).toBe(t('nodes.nameMissing'));
+   expect(groupNameError('bad/name', new Set(), t)).toBe(t('group.badName'));
+ });
++
++it('parses fixed(n) indices and maps any fixed(n) onto LemonVPN fixed policy choice with descriptions', () => {
++  expect(fixedPolicyIndex('fixed(0)')).toBe(0);
++  expect(fixedPolicyIndex('Fixed( 3 )')).toBe(3);
++  expect(fixedPolicyIndex('select')).toBeNull();
++  const choices = policyChoices('fixed(2)', t, lemonvpn.groupPolicies);
++  expect(choices.selected).toBe('fixed(0)');
++  expect(choices.items.filter(item => item.id.startsWith('fixed'))).toHaveLength(1);
++  expect(choices.items.find(item => item.id === 'random')?.desc).toBe(t('group.policy.randomHint'));
++  expect(choices.items.find(item => item.id === 'fixed(0)')?.desc).toBe(t('group.policy.fixedHint'));
++  expect(selectorOnlyPolicy(null)).toBe(true);
++  expect(selectorOnlyPolicy('select')).toBe(true);
++  expect(selectorOnlyPolicy('selector')).toBe(true);
++  expect(selectorOnlyPolicy('fixed(0)')).toBe(false);
++  expect(selectorOnlyPolicy('random')).toBe(false);
++  expect(selectorOnlyPolicy('min_moving_avg')).toBe(false);
++});
+diff --git a/src/features/shared/policyText.ts b/src/features/shared/policyText.ts
+index b8340a59..cb2d38f0 100644
+--- a/src/features/shared/policyText.ts
++++ b/src/features/shared/policyText.ts
+@@ -27,6 +27,22 @@ export function groupPolicyText(policy: Pick<Group['policy'], 'kind' | 'native'>
+ // Whether a policy as written picks by hand. honk reads a policy it does not recognise as a selector too.
+ export const manualPolicy = (value: string | null): boolean => (policyKind(value ?? IMPLIED) ?? 'selector') === 'selector';
+ 
++// Whether a policy is an explicit manual selector (`select` / `selector`), excluding `fixed(n)` and `random`
++// which do not read `default` in LemonVPN.
++export function selectorOnlyPolicy(value: string | null): boolean {
++  const base = (value ?? IMPLIED).split('(', 1)[0].trim().toLowerCase();
++  return base === 'select' || base === 'selector';
++}
++
++const FIXED_POLICY = /^fixed\(\s*(\d+)\s*\)$/i;
++export function fixedPolicyIndex(value: string | null): number | null {
++  if (!value) return null;
++  const match = FIXED_POLICY.exec(value.trim());
++  if (!match) return null;
++  const index = Number(match[1]);
++  return Number.isSafeInteger(index) ? index : null;
++}
++
+ // The picker keeps a policy it does not offer as its own choice, so opening an editor never rewrites it.
+ export function policyChoices(value: string | null, t: Translator, choices: NonNullable<Engine['groupPolicies']> = newGroupPolicies) {
+   const items: Array<{id: string; label: string; desc?: string}> = choices.map(item => ({
+@@ -34,6 +50,7 @@ export function policyChoices(value: string | null, t: Translator, choices: NonN
+     label: t(item.label),
+     ...(item.description ? {desc: t(item.description)} : {})
+   }));
++  if (items.some(item => item.id === 'fixed(0)') && fixedPolicyIndex(value) !== null) return {selected: 'fixed(0)', items};
+   return {selected: value ?? IMPLIED, items: value && !items.some(item => item.id === value) ? [{id: value, label: policyLabel(value, t)}, ...items] : items};
+ }
+ 
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 3a2d8ef0..24fb3bb3 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1,5 +1,35 @@
+ {
++  "group.policy.fixedHint": "Always uses the member at the configured zero-based index (defaults to 0)",
++  "group.policy.fixedIndex": "Fixed member index",
++  "group.policy.fixedIndexHint": "Zero-based index in the matched member list (0 is the first member).",
++  "group.policy.fixedIndexInvalid": "Enter a whole number, 0 or more.",
++  "group.policy.fixedOutOfRange": "Exceeds the {n} matched members; falls back to index 0.",
++  "group.policy.fixedTarget": "Targets: {name}",
++  "group.policy.randomHint": "Picks a random healthy node for each connection while avoiding stalled or failed ones",
++  "nodes.anyLatency": "All latencies",
+   "nodes.deleteNoChange": "Node was not deleted. Refresh and try again.",
++  "nodes.latencyAvailable": "Available ({n})",
++  "nodes.latencyFast": "Low ≤150 ms ({n})",
++  "nodes.latencySlow": "High >300 ms ({n})",
++  "nodes.latencyUnavailable": "Unavailable -1 ({n})",
++  "nodes.latencyUntested": "Untested ({n})",
++  "nodes.latencyVerySlow": "Very high >500 ms ({n})",
++  "nodes.quickSelect": "Quick select",
++  "nodes.selectAllVisible": "Select all shown ({n})",
++  "nodes.selectInvert": "Invert selection",
++  "nodes.selectSlow": "Select high latency >300 ms ({n})",
++  "nodes.selectUnavailable": "Select -1 ({n})",
++  "nodes.selectUntested": "Select untested ({n})",
++  "policy.degraded.badge": "Degraded",
++  "policy.degraded.cooldown": "{reason} · cooldown {n}s",
++  "policy.degraded.dialFailed": "Dial failed",
++  "policy.degraded.midstreamReset": "Midstream reset",
++  "policy.degraded.penalized": "Penalized",
++  "policy.degraded.penalty": "{reason} · +{n} ms",
++  "policy.degraded.relayFailed": "Relay error",
++  "policy.degraded.sharedHost": "Shared host penalized",
++  "policy.degraded.writeStall": "Upload stalled",
++  "policy.degradedCount": "{n} degraded",
+   "rr.bootstrapFailures": "Bootstrap lookup failures",
+   "rr.bootstrapBackoffHint": "Failed domains retry later; other domains continue. {n} duplicate requests suppressed.",
+   "rr.bootstrapRetryAfter": "Retry in {n}s",
+@@ -47,8 +77,8 @@
+   "act.modeInterleaved": "An ordinary rule comes before a must rule in the routing block. Move the must rules to the top of the routing block, then change the outbound mode.",
+   "act.modeNoRouting": "The main configuration has no routing section",
+   "act.modeReadOnly": "Read-only",
+-  "act.modeReadOnlyAction": "Make the main file writable by honk and keep native_api in its own include file.",
+-  "act.modeReadOnlyReason": "honk requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
++  "act.modeReadOnlyAction": "Make the main file writable by engine and keep native_api in its own include file.",
++  "act.modeReadOnlyReason": "Engine requires configuration writes and authenticated control. It marks the main config file read-only if it contains a secret field or nested block in native_api or clash_api, or an active listener secret.",
+   "act.modeUnavailable": "Not provided by this backend",
+   "act.modeWhyReadOnly": "Why is the mode read-only?",
+   "act.noConnections": "This backend does not provide connections",
+@@ -212,7 +242,7 @@
+   "config.discard": "Discard changes",
+   "config.discardHelp": "Leaving discards these unsaved changes: {drafts}.",
+   "config.discardTitle": "Discard changes not applied?",
+-  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload honk to apply the file, or restart honk if it changes a setting that needs a restart",
++  "config.diskAhead": "The file on disk is not the running configuration, so nothing was written. Reload engine to apply the file, or restart engine if it changes a setting that needs a restart",
+   "config.draftBackend": "Backend profile",
+   "config.draftConfig": "Config file",
+   "config.draftDiagnostics": "Current draft diagnostics",
+@@ -361,7 +391,7 @@
+   "config.openSourceAt": "Open config file: {where}",
+   "config.readOnly": "Read-only",
+   "config.readOnlyAttempt": "This file is read-only",
+-  "config.readOnlyHelp": "The backend does not allow configuration writes. On honk, enable experimental.native_api.config_write and set a secret or password sign-in.",
++  "config.readOnlyHelp": "The backend does not allow configuration writes. On engine, enable experimental.native_api.config_write and set a secret or password sign-in.",
+   "config.readOnlyNote": "The backend does not allow configuration writes, so this file can only be viewed. The help above explains how to turn writes on.",
+   "config.recordingModule": "Logs and recording",
+   "config.recordingModuleHelp": "Manage log level, traffic and DNS recording in Settings; inspect logs and events on their pages.",
+@@ -374,7 +404,7 @@
+   "config.restart.copyFailed": "Could not copy the command; select its text and copy it.",
+   "config.restart.docs": "Reload and restart",
+   "config.restart.effect": "takes effect only after a restart",
+-  "config.restart.next": "To apply it, edit the config file on the host, then restart honk there. The command is for systemd; the install guide covers other init systems.",
++  "config.restart.next": "To apply it, edit the config file on the host, then restart engine there. The command is for systemd; the install guide covers other init systems.",
+   "config.restart.planned": "Writing such a change directly, with a prompt to restart, is planned for the next version.",
+   "config.restart.title": {
+     "one": "{n} setting needs a restart",
+@@ -433,7 +463,7 @@
+     "one": "{n} warning",
+     "other": "{n} warnings"
+   },
+-  "config.writeHelp": "If the file changed on disk since loading, honk refuses the write.",
++  "config.writeHelp": "If the file changed on disk since loading, engine refuses the write.",
+   "config.writeRestart": {
+     "one": "{n} setting takes effect only after a restart; nothing written",
+     "other": "{n} settings take effect only after a restart; nothing written"
+@@ -990,11 +1020,11 @@
+   "group.nestedGroups": "Groups",
+   "group.newGroup": "New group",
+   "group.policy": "Selection policy",
+-  "group.policy.fallbackHint": "Uses the current node until it fails, then the next in order",
+-  "group.policy.fastestHint": "Uses the node with the lowest recent average latency (recommended)",
++  "group.policy.fallbackHint": "Uses the first healthy node in order, fails over on stalls or errors, and fails back when recovered",
++  "group.policy.fastestHint": "Picks the node with the lowest recent average latency and avoids stalled nodes (recommended)",
+   "group.policy.manualHint": "Select the node on the Policies page",
+-  "group.policy.scoreHint": "Picks a node by its observed reliability and recent connection quality",
+-  "group.policy.spreadHint": "Spreads connections across all nodes in turn",
++  "group.policy.scoreHint": "Balances latency, jitter, and success rate to favor stable nodes",
++  "group.policy.spreadHint": "Rotates new connections across healthy nodes while skipping stalled or failed ones",
+   "group.readOnly": "This backend does not provide configuration writes, so this view is read-only.",
+   "group.reference.chain": "Chain endpoint",
+   "group.reference.global": "Global outbound",
+@@ -1138,8 +1168,8 @@
+   "login.invalidCredentials": "The username or password is incorrect.",
+   "login.mismatch": "The passwords do not match.",
+   "login.needsSetup": "The backend has no administrator yet; create one first.",
+-  "login.noApiNote": "Use a honk build that provides the native API.",
+-  "login.noApiTitle": "This honk build has no native API",
++  "login.noApiNote": "Use an engine build that provides the native API.",
++  "login.noApiTitle": "This engine build has no native API",
+   "login.note": "{backend} requires a Bearer token; it is stored only in this browser and sent in the Authorization header of every request.",
+   "login.password": "Password",
+   "login.passwordLong": "The password is longer than 128 characters.",
+@@ -1307,7 +1337,7 @@
+   "nodes.leaveAllGroups": "Leave all editable groups",
+   "nodes.link": "Node link",
+   "nodes.linkInvalid": "The node link must be a protocol://… link, such as ss://, vmess://, vless://, trojan:// or hysteria2://",
+-  "nodes.linkRejected": "honk cannot read this link: {reason}",
++  "nodes.linkRejected": "Engine cannot read this link: {reason}",
+   "nodes.linkTooLong": "Adding a node takes a link of at most {n} characters; put a longer one in the configuration editor",
+   "nodes.manageGroups": "Manage groups",
+   "nodes.manageGroupsHelp": "Select groups to join; uncheck to leave or choose other groups to move. Nodes matched by a subscription or region can be excluded individually. Leaving also clears this node’s default or pinned selection in that group.",
+@@ -1392,7 +1422,7 @@
+   "nodes.xhttp.headerDuplicate": "Header names must be unique (case-insensitive).",
+   "nodes.xhttp.headerName": "Header {n} name",
+   "nodes.xhttp.headerValue": "Header {n} value",
+-  "nodes.xhttp.help": "Blank fields use the shown defaults. honk validates on save; changed options give the node a new ID.",
++  "nodes.xhttp.help": "Blank fields use the shown defaults. Engine validates on save; changed options give the node a new ID.",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "Mode",
+   "nodes.xhttp.noGrpcHeader": "Omit the gRPC content type (noGRPCHeader)",
+@@ -1452,8 +1482,8 @@
+   "ov.kind.other": "Other",
+   "ov.lastReload": "Last reload",
+   "ov.lim.close": "Closing connections",
+-  "ov.lim.configMissing": "honk is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
+-  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart honk. Writes are still refused while honk loads the configuration or its store blocks writes.",
++  "ov.lim.configMissing": "Engine is still starting, or the configuration has more than 32 files or more than 8 MiB in total.",
++  "ov.lim.configWrite": "Add the setting below and one of password_auth: true or secret to the configuration, then restart engine. Writes are still refused while engine loads the configuration or its store blocks writes.",
+   "ov.lim.create": "Creating config files",
+   "ov.lim.dnsCacheDelete": "Deleting DNS cache entries",
+   "ov.lim.dnsCacheFlush": "Flushing the DNS cache",
+@@ -1467,7 +1497,7 @@
+   "ov.lim.docsVersion": "Version requirements",
+   "ov.lim.export": "Export",
+   "ov.lim.geoNoAssets": "The configuration loads no geosite or geoip file.",
+-  "ov.lim.geoNoStateDb": "honk's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart honk. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
++  "ov.lim.geoNoStateDb": "Engine's state database did not open, so it has no built-in download URLs. Add the URLs below to the configuration, then restart engine. If experimental.native_api already sets geosite_download_url or geoip_download_url, remove the matching legacy setting to avoid a conflict between the old and new settings. A loaded file without a path on disk still cannot be updated.",
+   "ov.lim.geoNoUrl": "A loaded file has no download URL or no path on disk.",
+   "ov.lim.geoUnreadable": "Routing and DNS loaded different files of the same kind.",
+   "ov.lim.geodataSettings": "Geodata sources and schedule",
+@@ -1483,8 +1513,8 @@
+   "ov.lim.h.geodataUpdate": "Geodata cannot be updated",
+   "ov.lim.h.mainReadOnly": "Nodes and node sources cannot be edited",
+   "ov.lim.h.notProvided": {
+-    "one": "This honk build lacks {n} feature",
+-    "other": "This honk build lacks {n} features"
++    "one": "This engine build lacks {n} feature",
++    "other": "This engine build lacks {n} features"
+   },
+   "ov.lim.h.notProvidedOther": {
+     "one": "The backend does not provide {n} feature",
+@@ -1508,17 +1538,17 @@
+   "ov.lim.h.subscriptions": "Subscriptions cannot be updated for now",
+   "ov.lim.howTo": "How to turn on",
+   "ov.lim.import": "Import",
+-  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and honk does not write back a file with secrets. Move the secrets into their own include file.",
++  "ov.lim.mainReadOnly": "The main config file contains the native API secret or a listener secret, and engine does not write back a file with secrets. Move the secrets into their own include file.",
+   "ov.lim.manage": "Nodes and node sources",
+   "ov.lim.mode": "Outbound mode",
+-  "ov.lim.notRunningReason": "honk is starting or stopping.",
+-  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart honk.",
++  "ov.lim.notRunningReason": "Engine is starting or stopping.",
++  "ov.lim.recordOff": "These recorders are on by default. Add the settings below to the configuration, then restart engine.",
+   "ov.lim.restore": "Restoring a revision",
+   "ov.lim.revisions": "Revision history",
+   "ov.lim.ruleEdit": "Editing rules",
+   "ov.lim.selection": "Selecting group members",
+-  "ov.lim.startFlag": "Restart honk with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
+-  "ov.lim.stateDbClosed": "honk could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart honk. Changing geodata sources and the update schedule does not require {key}.",
++  "ov.lim.startFlag": "Restart engine with {flag}. Before the first database import, add the settings below to the configuration, plus either {credential}.",
++  "ov.lim.stateDbClosed": "Engine could not open the state database or initialize its geodata settings. Check the logs, fix the reported problem, and restart engine. Changing geodata sources and the update schedule does not require {key}.",
+   "ov.lim.subscriptions": "Subscriptions",
+   "ov.lim.title": "Features that are off",
+   "ov.lim.traceLive": "Live resolution in traces",
+@@ -1560,8 +1590,8 @@
+   "ov.status.datapathFailed": "{status}, datapath failed",
+   "ov.succeeded": "Completed",
+   "ov.suspend": "Suspend",
+-  "ov.suspendHelp": "Proxying stops until honk is resumed.",
+-  "ov.suspendTitle": "Suspend honk",
++  "ov.suspendHelp": "Proxying stops until engine is resumed.",
++  "ov.suspendTitle": "Suspend engine",
+   "ov.unavailable": "This backend does not provide this data",
+   "ov.unknown": "Unknown",
+   "ov.unknownHelp": "The backend has not confirmed this state.",
+@@ -2459,7 +2489,7 @@
+   "settings.probeWarmth": "Measurement",
+   "settings.probeWarmthHelp": "A cold probe opens a new connection, so its result includes connection setup.",
+   "settings.probes": "Latency probes",
+-  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the honk configuration.",
++  "settings.probesChecks": "Background health checks, including the check URLs and interval, are part of the engine configuration.",
+   "settings.probesConfig": "Edit health checks in Configuration",
+   "settings.probesNote": "Saved in this browser. Probe buttons use these settings, and the probe options dialog starts from them.",
+   "settings.probesUnavailable": "This backend does not provide latency probes",
+@@ -2574,9 +2604,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "This backend does not provide this page",
+   "shell.rateLimited": "Rate limit reached: retrying in {n} s",
+-  "shell.reloadEngine": "Reload honk",
+-  "shell.reloadHelp": "honk reads its config files again and reloads. Held rules are not written.",
+-  "shell.reloadTitle": "Reload honk?",
++  "shell.reloadEngine": "Reload engine",
++  "shell.reloadHelp": "Engine reads its config files again and reloads. Held rules are not written.",
++  "shell.reloadTitle": "Reload engine?",
+   "shell.report": "Report a problem",
+   "shell.search": "Search pages, connections, nodes, groups, node sources and config files",
+   "shell.searchUnavailable": "Could not open search: it did not load.",
+@@ -2774,15 +2804,15 @@
+   "ui.refresh": "Refresh",
+   "ui.refreshFailed": "Could not refresh data",
+   "ui.refreshed": "Data refreshed.",
+-  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check honk’s configuration and service status, then retry.",
+-  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload honk and retry.",
+-  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start honk with -c pointing to the active entry, then retry the import.",
+-  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart honk and sign in again.",
++  "ui.refusal.configurationUnavailable": "The configuration service is unavailable. Check engine’s configuration and service status, then retry.",
++  "ui.refusal.credentialSourcesChanged": "The sources declaring API secrets have changed. Reload engine and retry.",
++  "ui.refusal.importEntryChanged": "The import entry differs from the active database entry. Start engine with -c pointing to the active entry, then retry the import.",
++  "ui.refusal.listenerSecretInContent": "The file content or source path contains an API secret value. Use a random secret that appears nowhere else, restart engine and sign in again.",
+   "ui.refusal.listenerSecretSource": "This file declares a listener secret, or this write would add one. Edit the file on disk.",
+   "ui.refusal.listenerSettingsChanged": "This change alters protected listener settings or the database directory. Keep experimental.native_api, clash_api.secret and global.data_dir unchanged when writing here.",
+   "ui.refusal.storeBlocked": "A failed configuration revision blocks writes. Activate the head revision, then retry.",
+   "ui.refusal.unsafePath": "The configuration store refused the target path. Use a regular file within an allowed configuration directory and retry.",
+-  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart honk and sign in again.",
++  "ui.refusal.writesDisabled": "Configuration writes are disabled. Enable config_write and configure an API secret or password authentication, then restart engine and sign in again.",
+   "ui.reloadPage": "Reload",
+   "ui.requestNote": " (request_id: {requestId})",
+   "ui.required": " (required)",
+@@ -2803,7 +2833,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "Theme",
+   "ui.time": "Time",
+-  "ui.trafficUncounted": "Only traffic that passes through honk is counted. Direct connections that the kernel forwards on its own are not counted.",
++  "ui.trafficUncounted": "Only traffic that passes through engine is counted. Direct connections that the kernel forwards on its own are not counted.",
+   "ui.type": "Type",
+   "ui.udp": "UDP",
+   "ui.unavailable": "Unavailable",
+@@ -2820,7 +2850,7 @@
+     "one": "Validation found {n} error; nothing written",
+     "other": "Validation found {n} errors; nothing written"
+   },
+-  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart honk",
++  "ui.writtenNotApplied": "Written to the config file but not applied; the running configuration is unchanged. Fix the file, then reload or restart engine",
+   "ui.writtenNotRead": "The change was saved, but the configuration could not be read back. Retry to show it",
+   "ui.yes": "Yes",
+   "unit.byte": "{n} B",
+@@ -2932,5 +2962,6 @@
+   "lan.advertisedHelp": "For Docker bridge, enter the host LAN IP and publish the same UDP port.",
+   "rr.poolFailover": "Failover pool",
+   "rr.poolFailoverNone": "No failover",
+-  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover."
++  "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover.",
++  "rule.ipAutoDetected": "IP detected; matches the destination IP."
+ }
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 10989f54..4c9c3dee 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -1,5 +1,35 @@
+ {
++  "group.policy.fixedHint": "始终使用成员列表中指定序号的节点（从 0 开始，默认第 0 个）",
++  "group.policy.fixedIndex": "固定节点序号",
++  "group.policy.fixedIndexHint": "从 0 开始的匹配成员序号（0 表示第 1 个成员）。",
++  "group.policy.fixedIndexInvalid": "请输入 0 或正整数。",
++  "group.policy.fixedOutOfRange": "超出当前匹配的 {n} 个成员，将自动回退到序号 0。",
++  "group.policy.fixedTarget": "当前指向：{name}",
++  "group.policy.randomHint": "从健康节点中随机分配新连接，自动避开卡顿或失效节点",
++  "nodes.anyLatency": "全部延迟",
+   "nodes.deleteNoChange": "节点未删除，请刷新后重试",
++  "nodes.latencyAvailable": "可用（{n}）",
++  "nodes.latencyFast": "低延迟 ≤150 ms（{n}）",
++  "nodes.latencySlow": "高延迟 >300 ms（{n}）",
++  "nodes.latencyUnavailable": "不可用 -1（{n}）",
++  "nodes.latencyUntested": "未测速（{n}）",
++  "nodes.latencyVerySlow": "极高延迟 >500 ms（{n}）",
++  "nodes.quickSelect": "快捷选择",
++  "nodes.selectAllVisible": "全选当前（{n}）",
++  "nodes.selectInvert": "反选当前",
++  "nodes.selectSlow": "选中高延迟 >300 ms（{n}）",
++  "nodes.selectUnavailable": "选中 -1（{n}）",
++  "nodes.selectUntested": "选中未测速（{n}）",
++  "policy.degraded.badge": "降权",
++  "policy.degraded.cooldown": "{reason} · 冷却 {n}s",
++  "policy.degraded.dialFailed": "拨号失败",
++  "policy.degraded.midstreamReset": "中途断流",
++  "policy.degraded.penalized": "已降权",
++  "policy.degraded.penalty": "{reason} · +{n} ms",
++  "policy.degraded.relayFailed": "转发异常",
++  "policy.degraded.sharedHost": "同入口降权",
++  "policy.degraded.writeStall": "上传卡顿",
++  "policy.degradedCount": "{n} 个降权",
+   "rr.bootstrapFailures": "引导解析异常",
+   "rr.bootstrapBackoffHint": "失败域名稍后重试，不影响其他域名。已合并或跳过 {n} 次重复请求。",
+   "rr.bootstrapRetryAfter": "{n} 秒后重试",
+@@ -44,8 +74,8 @@
+   "act.modeInterleaved": "routing 区段有普通规则排在 must 规则前面。请先把 must 规则移到 routing 区段最前面，再切换出站模式。",
+   "act.modeNoRouting": "主配置未包含 routing 区段",
+   "act.modeReadOnly": "只读",
+-  "act.modeReadOnlyAction": "请确认 honk 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
+-  "act.modeReadOnlyReason": "honk 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
++  "act.modeReadOnlyAction": "请确认 引擎 对主配置文件有写入权限，并将 native_api 设置放在独立的 include 文件。",
++  "act.modeReadOnlyReason": "引擎 须允许配置写入，且控制端已设置身份验证。主配置若含 native_api 或 clash_api 的密钥字段或嵌套区块，会标记为只读。配置含当前的监听密钥时也一样。",
+   "act.modeUnavailable": "此后端不提供",
+   "act.modeWhyReadOnly": "查看只读原因",
+   "act.noConnections": "此后端不提供连接",
+@@ -206,7 +236,7 @@
+   "config.discard": "放弃修改",
+   "config.discardHelp": "离开后，以下项目的未保存修改将丢失：{drafts}。",
+   "config.discardTitle": "放弃未应用的修改？",
+-  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 honk 以应用该文件；若文件更改了需重启的设置，请重启 honk",
++  "config.diskAhead": "磁盘上的文件与运行中的配置不同，因此未写入。请重载 引擎 以应用该文件；若文件更改了需重启的设置，请重启 引擎",
+   "config.draftBackend": "后端配置",
+   "config.draftConfig": "配置文件",
+   "config.draftDiagnostics": "当前草稿的诊断",
+@@ -325,7 +355,7 @@
+   "config.openSourceAt": "打开配置文件：{where}",
+   "config.readOnly": "只读",
+   "config.readOnlyAttempt": "此文件只读",
+-  "config.readOnlyHelp": "后端未开放写入配置。honk 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
++  "config.readOnlyHelp": "后端未开放写入配置。引擎 须启用 experimental.native_api.config_write，并设置密钥或密码登录。",
+   "config.readOnlyNote": "后端未开放写入配置，只能在此查看。启用方法见上方说明。",
+   "config.recordingModule": "日志与记录",
+   "config.recordingModuleHelp": "在设置中调整日志级别、流量与 DNS 记录，在对应页面查看日志和事件。",
+@@ -338,7 +368,7 @@
+   "config.restart.copyFailed": "无法复制命令，请选中文本后手动复制",
+   "config.restart.docs": "重新加载与重启",
+   "config.restart.effect": "需重启才会生效",
+-  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 honk。此命令适用于 systemd，其他 init 系统见安装指南。",
++  "config.restart.next": "请在主机上修改配置文件，再在该主机上重启 引擎。此命令适用于 systemd，其他 init 系统见安装指南。",
+   "config.restart.planned": "预计下个版本支持直接写入，并提示重启。",
+   "config.restart.title": "{n} 项设置需重启",
+   "config.revisionHelp": "当前生效的配置内容的版本标识，内容变更并生效后会改变。",
+@@ -388,7 +418,7 @@
+   "config.validateNoMain": "后端未返回完整的主配置，因此无法校验",
+   "config.validateOther": "校验只涵盖主配置及其引入文件，不含此文件",
+   "config.warnings": "{n} 个警告",
+-  "config.writeHelp": "若加载后磁盘上的文件已更改，honk 会拒绝写入。",
++  "config.writeHelp": "若加载后磁盘上的文件已更改，引擎 会拒绝写入。",
+   "config.writeRestart": "{n} 项设置需重启才会生效，未写入",
+   "conn.activeCount": "{n} 条进行中",
+   "conn.addRuleFor": "为 {target} 添加路由规则",
+@@ -879,11 +909,11 @@
+   "group.nestedGroups": "子组",
+   "group.newGroup": "新建组",
+   "group.policy": "选择方式",
+-  "group.policy.fallbackHint": "使用当前节点直到失效，再按顺序切换",
+-  "group.policy.fastestHint": "自动使用近期平均延迟最低的节点（推荐）",
++  "group.policy.fallbackHint": "按成员顺序使用首个健康节点，卡顿或失效时顺延，恢复后自动回切",
++  "group.policy.fastestHint": "优先选择近期平均延迟最低的节点，卡顿或断流时自动避让（推荐）",
+   "group.policy.manualHint": "在策略页选择节点",
+-  "group.policy.scoreHint": "根据节点的可靠性与近期连接质量自动选择",
+-  "group.policy.spreadHint": "将连接轮流分配到所有节点",
++  "group.policy.scoreHint": "综合延迟、抖动与连接成功率评分，优先稳定节点",
++  "group.policy.spreadHint": "将新连接轮流分配到所有健康节点，自动跳过拥塞或失效节点",
+   "group.readOnly": "此后端不提供配置写入，仅供查看。",
+   "group.reference.chain": "链路端点",
+   "group.reference.global": "全局出站",
+@@ -1009,8 +1039,8 @@
+   "login.invalidCredentials": "用户名或密码错误。",
+   "login.mismatch": "两次输入的密码不一致。",
+   "login.needsSetup": "后端尚未设置管理员，请先创建账号。",
+-  "login.noApiNote": "请使用提供原生 API 的 honk 构建。",
+-  "login.noApiTitle": "此 honk 构建未提供原生 API",
++  "login.noApiNote": "请使用提供原生 API 的 引擎 构建。",
++  "login.noApiTitle": "此 引擎 构建未提供原生 API",
+   "login.note": "{backend} 要求提供 Bearer Token；Token 仅保存在此浏览器中，并随每个请求的 Authorization 请求头发送。",
+   "login.password": "密码",
+   "login.passwordLong": "密码超过 128 个字符。",
+@@ -1160,7 +1190,7 @@
+   "nodes.leaveAllGroups": "移出所有可修改组",
+   "nodes.link": "节点链接",
+   "nodes.linkInvalid": "节点链接须为 协议://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
+-  "nodes.linkRejected": "honk 无法读取此链接：{reason}",
++  "nodes.linkRejected": "引擎 无法读取此链接：{reason}",
+   "nodes.linkTooLong": "添加节点的链接最多 {n} 个字符；更长的链接请在配置编辑器中写入",
+   "nodes.manageGroups": "管理所属组",
+   "nodes.manageGroupsHelp": "勾选加入，取消勾选移除；改选其他组即可更换。通过订阅或地区自动匹配的节点也可单独移出。移出时同步清除该节点在组内的默认或固定选择。",
+@@ -1239,7 +1269,7 @@
+   "nodes.xhttp.headerDuplicate": "Header 名称不能重复（不区分大小写）。",
+   "nodes.xhttp.headerName": "Header {n} 名称",
+   "nodes.xhttp.headerValue": "Header {n} 值",
+-  "nodes.xhttp.help": "留空使用所示默认值。honk 保存时校验，修改选项会改变节点 ID。",
++  "nodes.xhttp.help": "留空使用所示默认值。引擎 保存时校验，修改选项会改变节点 ID。",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "模式",
+   "nodes.xhttp.noGrpcHeader": "省略 gRPC 内容类型（noGRPCHeader）",
+@@ -1299,8 +1329,8 @@
+   "ov.kind.other": "其他",
+   "ov.lastReload": "上次重载",
+   "ov.lim.close": "关闭连接",
+-  "ov.lim.configMissing": "honk 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
+-  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 honk。honk 加载配置期间或存储阻止写入时，仍无法写入。",
++  "ov.lim.configMissing": "引擎 仍在启动，或配置文件超过 32 个，或总大小超过 8 MiB。",
++  "ov.lim.configWrite": "在配置中加入以下设置，并在 password_auth: true 与 secret 中任选其一，然后重启 引擎。引擎 加载配置期间或存储阻止写入时，仍无法写入。",
+   "ov.lim.create": "配置文件创建",
+   "ov.lim.dnsCacheDelete": "DNS 缓存条目删除",
+   "ov.lim.dnsCacheFlush": "DNS 缓存清空",
+@@ -1314,7 +1344,7 @@
+   "ov.lim.docsVersion": "版本要求",
+   "ov.lim.export": "导出",
+   "ov.lim.geoNoAssets": "配置未加载任何 geosite 或 geoip 文件。",
+-  "ov.lim.geoNoStateDb": "honk 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
++  "ov.lim.geoNoStateDb": "引擎 的状态数据库未打开，没有内置下载网址；请在配置中加入以下网址并重启 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，请移除对应的旧网址设置，避免新旧设置冲突。文件没有磁盘路径时，仍无法更新。",
+   "ov.lim.geoNoUrl": "有加载的文件没有下载网址或磁盘路径。",
+   "ov.lim.geoUnreadable": "路由与 DNS 加载了同一类型但不同的文件。",
+   "ov.lim.geodataSettings": "地理数据来源与更新计划",
+@@ -1329,7 +1359,7 @@
+   "ov.lim.h.geodataUnreadable": "地理数据无法使用",
+   "ov.lim.h.geodataUpdate": "无法更新地理数据",
+   "ov.lim.h.mainReadOnly": "无法编辑节点与节点来源",
+-  "ov.lim.h.notProvided": "当前的 honk 版本没有 {n} 项功能",
++  "ov.lim.h.notProvided": "当前的 引擎 版本没有 {n} 项功能",
+   "ov.lim.h.notProvidedOther": "后端未提供 {n} 项功能",
+   "ov.lim.h.notRunning": "{n} 项服务暂时无法使用",
+   "ov.lim.h.probes": "延迟探测暂时未运行",
+@@ -1340,17 +1370,17 @@
+   "ov.lim.h.subscriptions": "订阅暂时无法更新",
+   "ov.lim.howTo": "开启方法",
+   "ov.lim.import": "导入",
+-  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，honk 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
++  "ov.lim.mainReadOnly": "主配置文件含有 native API 或监听器的密钥，引擎 不会写回含密钥的文件。请将密钥移至单独的 include 文件。",
+   "ov.lim.manage": "节点与节点来源",
+   "ov.lim.mode": "出站模式",
+-  "ov.lim.notRunningReason": "honk 正在启动或停止。",
+-  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 honk。",
++  "ov.lim.notRunningReason": "引擎 正在启动或停止。",
++  "ov.lim.recordOff": "这些记录默认为开启。在配置中加入以下设置，然后重启 引擎。",
+   "ov.lim.restore": "修订恢复",
+   "ov.lim.revisions": "修订历史",
+   "ov.lim.ruleEdit": "规则编辑",
+   "ov.lim.selection": "组成员选择",
+-  "ov.lim.startFlag": "请以 {flag} 重启 honk。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
+-  "ov.lim.stateDbClosed": "honk 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 honk。修改地理数据来源与更新计划无需开启 {key}。",
++  "ov.lim.startFlag": "请以 {flag} 重启 引擎。首次导入数据库前，须在配置中加入以下设置，并配置 {credential}。",
++  "ov.lim.stateDbClosed": "引擎 未能打开状态数据库或初始化其中的地理数据设置。请查看日志、修复错误并重启 引擎。修改地理数据来源与更新计划无需开启 {key}。",
+   "ov.lim.subscriptions": "订阅",
+   "ov.lim.title": "未开启的功能",
+   "ov.lim.traceLive": "追踪中的实时解析",
+@@ -1392,8 +1422,8 @@
+   "ov.status.datapathFailed": "{status}，数据路径故障",
+   "ov.succeeded": "已完成",
+   "ov.suspend": "暂停",
+-  "ov.suspendHelp": "代理会停止，直到恢复 honk。",
+-  "ov.suspendTitle": "暂停 honk",
++  "ov.suspendHelp": "代理会停止，直到恢复 引擎。",
++  "ov.suspendTitle": "暂停 引擎",
+   "ov.unavailable": "此后端不提供该项数据",
+   "ov.unknown": "未知",
+   "ov.unknownHelp": "后端未确认此项状态。",
+@@ -2252,7 +2282,7 @@
+   "settings.probeWarmth": "连接",
+   "settings.probeWarmthHelp": "冷探测建立新连接，结果包含建立连接的时间。",
+   "settings.probes": "延迟探测",
+-  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 honk 配置。",
++  "settings.probesChecks": "后台健康检查的检查 URL 与间隔属于 引擎 配置。",
+   "settings.probesConfig": "在配置中编辑健康检查",
+   "settings.probesNote": "保存在此浏览器。探测按钮使用这些设置，探测选项对话框也以此为初始值。",
+   "settings.probesUnavailable": "此后端不提供延迟探测",
+@@ -2364,9 +2394,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "此后端不提供该页面",
+   "shell.rateLimited": "已达请求次数上限：{n} 秒后重试",
+-  "shell.reloadEngine": "重载 honk",
+-  "shell.reloadHelp": "honk 会重新读取配置文件并重载。暂存的规则不会写入。",
+-  "shell.reloadTitle": "重载 honk？",
++  "shell.reloadEngine": "重载 引擎",
++  "shell.reloadHelp": "引擎 会重新读取配置文件并重载。暂存的规则不会写入。",
++  "shell.reloadTitle": "重载 引擎？",
+   "shell.report": "报告问题",
+   "shell.search": "搜索页面、连接、节点、组、节点来源和配置文件",
+   "shell.searchUnavailable": "无法打开搜索：搜索功能加载失败。",
+@@ -2561,15 +2591,15 @@
+   "ui.refresh": "刷新",
+   "ui.refreshFailed": "无法刷新数据",
+   "ui.refreshed": "数据已刷新。",
+-  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 honk 的配置和服务状态，然后重试。",
+-  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 honk，然后重试。",
+-  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 honk，然后重试导入。",
+-  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 honk 并重新登录。",
++  "ui.refusal.configurationUnavailable": "配置服务不可用。请检查 引擎 的配置和服务状态，然后重试。",
++  "ui.refusal.credentialSourcesChanged": "声明 API 密钥的配置源已更改。请重新加载 引擎，然后重试。",
++  "ui.refusal.importEntryChanged": "导入入口与当前数据库入口不同。请使用 -c 指定当前入口启动 引擎，然后重试导入。",
++  "ui.refusal.listenerSecretInContent": "文件内容或源路径包含 API 密钥值。请使用未在其他位置出现的随机密钥，然后重启 引擎 并重新登录。",
+   "ui.refusal.listenerSecretSource": "此文件声明了监听器密钥，或此次写入会新增此类声明。请在磁盘上编辑此文件。",
+   "ui.refusal.listenerSettingsChanged": "此更改会修改受保护的监听器设置或数据库目录。在此写入时，请保持 experimental.native_api、clash_api.secret 和 global.data_dir 不变。",
+   "ui.refusal.storeBlocked": "失败的配置修订阻止写入。请激活最新修订后重试。",
+   "ui.refusal.unsafePath": "配置存储拒绝了目标路径。请使用允许的配置目录中的常规文件，然后重试。",
+-  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 honk 并重新登录。",
++  "ui.refusal.writesDisabled": "配置写入未启用。请启用 config_write，并配置 API 密钥或密码认证，然后重启 引擎 并重新登录。",
+   "ui.reloadPage": "重新加载",
+   "ui.requestNote": "（request_id：{requestId}）",
+   "ui.required": "（必填）",
+@@ -2590,7 +2620,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "主题",
+   "ui.time": "时间",
+-  "ui.trafficUncounted": "只计入经过 honk 转发的流量；由内核直接转发的直连连接不计入。",
++  "ui.trafficUncounted": "只计入经过 引擎 转发的流量；由内核直接转发的直连连接不计入。",
+   "ui.type": "类型",
+   "ui.udp": "UDP",
+   "ui.unavailable": "不可用",
+@@ -2604,7 +2634,7 @@
+   "ui.wordmark": "字标",
+   "ui.writeFailed": "无法写入配置",
+   "ui.writeInvalid": "校验发现 {n} 个错误，未写入",
+-  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 honk",
++  "ui.writtenNotApplied": "已写入配置文件，但未生效，运行中的配置未变更。请修正文件后重载，或重启 引擎",
+   "ui.writtenNotRead": "变更已保存，但无法重新读取配置。请重试以显示最新内容",
+   "ui.yes": "是",
+   "unit.byte": "{n} B",
+@@ -2713,5 +2743,6 @@
+   "lan.advertisedHelp": "Docker bridge 请填写宿主机局域网 IP，并发布同端口 UDP。",
+   "rr.poolFailover": "故障回退",
+   "rr.poolFailoverNone": "不使用备用池",
+-  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。"
++  "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。",
++  "rule.ipAutoDetected": "已识别为 IP，按目标 IP 匹配。"
+ }
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index 86dc8f33..0e3a0aed 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -38,8 +38,8 @@
+   "act.modeInterleaved": "routing 區段有一般規則排在 must 規則前面。請先把 must 規則移到 routing 區段最前面，再切換出站模式。",
+   "act.modeNoRouting": "主組態未包含 routing 區段",
+   "act.modeReadOnly": "唯讀",
+-  "act.modeReadOnlyAction": "請確認 honk 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
+-  "act.modeReadOnlyReason": "honk 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
++  "act.modeReadOnlyAction": "請確認 引擎 對主設定檔有寫入權限，並將 native_api 設定放在獨立的 include 檔案。",
++  "act.modeReadOnlyReason": "引擎 須允許組態寫入，且控制端已設定驗證。主組態若含 native_api 或 clash_api 的密鑰欄位或巢狀區塊，會標記為唯讀。組態含目前的監聽密鑰時也一樣。",
+   "act.modeUnavailable": "此後端不提供",
+   "act.modeWhyReadOnly": "檢視唯讀原因",
+   "act.noConnections": "此後端不提供連線",
+@@ -200,7 +200,7 @@
+   "config.discard": "放棄修改",
+   "config.discardHelp": "離開後，以下項目的未儲存修改將遺失：{drafts}。",
+   "config.discardTitle": "放棄未套用的修改？",
+-  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 honk 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 honk",
++  "config.diskAhead": "磁碟上的檔案與執行中的組態不同，因此未寫入。請重載 引擎 以套用該檔案；若檔案變更了需重新啟動的設定，請重新啟動 引擎",
+   "config.draftBackend": "後端設定檔",
+   "config.draftConfig": "設定檔",
+   "config.draftDiagnostics": "目前草稿的診斷",
+@@ -319,7 +319,7 @@
+   "config.openSourceAt": "開啟設定檔：{where}",
+   "config.readOnly": "唯讀",
+   "config.readOnlyAttempt": "此檔案唯讀",
+-  "config.readOnlyHelp": "後端未開放寫入組態。honk 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
++  "config.readOnlyHelp": "後端未開放寫入組態。引擎 須啟用 experimental.native_api.config_write，並設定密鑰或密碼登入。",
+   "config.readOnlyNote": "後端未開放寫入組態，只能在此檢視。啟用方式見上方說明。",
+   "config.recordingModule": "日誌與記錄",
+   "config.recordingModuleHelp": "在設定中調整日誌等級、流量與 DNS 記錄，在對應頁面查看日誌與事件。",
+@@ -332,7 +332,7 @@
+   "config.restart.copyFailed": "無法複製指令，請選取文字後自行複製",
+   "config.restart.docs": "重新載入與重新啟動",
+   "config.restart.effect": "需重新啟動才會生效",
+-  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 honk。此指令適用於 systemd，其他 init 系統見安裝指南。",
++  "config.restart.next": "請在主機上修改組態檔，再於該主機重新啟動 引擎。此指令適用於 systemd，其他 init 系統見安裝指南。",
+   "config.restart.planned": "預計下個版本支援直接寫入，並提示重新啟動。",
+   "config.restart.title": "{n} 項設定需重新啟動",
+   "config.revisionHelp": "目前生效的組態內容的版本識別碼，內容變更並生效後會改變。",
+@@ -382,7 +382,7 @@
+   "config.validateNoMain": "後端未回傳完整的主組態，因此無法驗證",
+   "config.validateOther": "驗證只涵蓋主組態與其引入檔，不含此檔案",
+   "config.warnings": "{n} 個警告",
+-  "config.writeHelp": "若載入後磁碟上的檔案已變更，honk 會拒絕寫入。",
++  "config.writeHelp": "若載入後磁碟上的檔案已變更，引擎 會拒絕寫入。",
+   "config.writeRestart": "{n} 項設定需重新啟動才會生效，未寫入",
+   "conn.activeCount": "{n} 條進行中",
+   "conn.addRuleFor": "為 {target} 新增路由規則",
+@@ -873,11 +873,18 @@
+   "group.nestedGroups": "子群組",
+   "group.newGroup": "新增群組",
+   "group.policy": "選擇方式",
+-  "group.policy.fallbackHint": "使用目前節點直到失效，再依序切換",
+-  "group.policy.fastestHint": "自動使用近期平均延遲最低的節點（建議）",
++  "group.policy.fallbackHint": "依成員順序使用首個健康節點，卡頓或失效時順延，恢復後自動回切",
++  "group.policy.fastestHint": "優先選用近期平均延遲最低的節點，卡頓或斷流時自動避讓（建議）",
++  "group.policy.fixedHint": "一律使用成員清單中指定序號的節點（從 0 開始，預設第 0 個）",
++  "group.policy.fixedIndex": "固定節點序號",
++  "group.policy.fixedIndexHint": "從 0 開始的比對成員序號（0 表示第 1 個成員）。",
++  "group.policy.fixedIndexInvalid": "請輸入 0 或正整數。",
++  "group.policy.fixedOutOfRange": "超出目前比對的 {n} 個成員，將自動回退到序號 0。",
++  "group.policy.fixedTarget": "目前指向：{name}",
+   "group.policy.manualHint": "在策略頁選取節點",
+-  "group.policy.scoreHint": "依節點的可靠度與近期連線品質自動選擇",
+-  "group.policy.spreadHint": "將連線輪流分配到所有節點",
++  "group.policy.randomHint": "從健康節點中隨機分配新連線，自動避開卡頓或失效節點",
++  "group.policy.scoreHint": "綜合延遲、抖動與連線成功率評分，優先穩定節點",
++  "group.policy.spreadHint": "將新連線輪流分配到所有健康節點，自動略過壅塞或失效節點",
+   "group.readOnly": "此後端不提供組態寫入，僅供檢視。",
+   "group.reference.chain": "鏈路端點",
+   "group.reference.global": "全域出站",
+@@ -1003,8 +1010,8 @@
+   "login.invalidCredentials": "使用者名稱或密碼錯誤。",
+   "login.mismatch": "兩次輸入的密碼不一致。",
+   "login.needsSetup": "後端尚未設定管理員，請先建立帳號。",
+-  "login.noApiNote": "請使用提供原生 API 的 honk 建置。",
+-  "login.noApiTitle": "此 honk 建置沒有提供原生 API",
++  "login.noApiNote": "請使用提供原生 API 的 引擎 建置。",
++  "login.noApiTitle": "此 引擎 建置沒有提供原生 API",
+   "login.note": "{backend} 要求提供 Bearer Token；Token 僅儲存於此瀏覽器，並隨每個請求的 Authorization 標頭送出。",
+   "login.password": "密碼",
+   "login.passwordLong": "密碼超過 128 個字元。",
+@@ -1063,6 +1070,7 @@
+   "nodes.agentDefault": "留空使用引擎預設值。",
+   "nodes.agentInvalid": "最多 256 個可列印的 ASCII 字元",
+   "nodes.anyGroup": "全部群組",
++  "nodes.anyLatency": "全部延遲",
+   "nodes.anyProtocol": "全部協定",
+   "nodes.autoLinkHelp": "貼上訂閱網址或節點分享連結，自動辨識類型；多條節點連結每行一條。",
+   "nodes.autoLinkLabel": "訂閱網址或節點連結",
+@@ -1148,10 +1156,16 @@
+   "nodes.latency.slower": "明顯慢於平均",
+   "nodes.latency.unavailableList": "無法使用（{n} 個）：{names}",
+   "nodes.latency.unmeasuredList": "尚未測量（{n} 個）：{names}",
++  "nodes.latencyAvailable": "可用（{n}）",
++  "nodes.latencyFast": "低延遲 ≤150 ms（{n}）",
++  "nodes.latencySlow": "高延遲 >300 ms（{n}）",
++  "nodes.latencyUnavailable": "無法使用 -1（{n}）",
++  "nodes.latencyUntested": "未測速（{n}）",
++  "nodes.latencyVerySlow": "極高延遲 >500 ms（{n}）",
+   "nodes.leaveAllGroups": "移出所有可修改群組",
+   "nodes.link": "節點連結",
+   "nodes.linkInvalid": "節點連結須為 協定://… 格式，例如 ss://、vmess://、vless://、trojan://、hysteria2://",
+-  "nodes.linkRejected": "honk 無法讀取此連結：{reason}",
++  "nodes.linkRejected": "引擎 無法讀取此連結：{reason}",
+   "nodes.linkTooLong": "新增節點的連結最多 {n} 個字元；更長的連結請在組態編輯器中寫入",
+   "nodes.manageGroups": "管理所屬群組",
+   "nodes.manageGroupsHelp": "勾選加入，取消勾選移除；改選其他群組即可更換。透過訂閱或地區自動匹配的節點也可單獨移出。移出時同步清除該節點在群組內的預設或固定選擇。",
+@@ -1182,6 +1196,7 @@
+   "nodes.probed": "{name}：{n} ms",
+   "nodes.provider": "節點來源",
+   "nodes.providers": "節點來源",
++  "nodes.quickSelect": "快速選取",
+   "nodes.referenced": "按 {name} 篩選節點的群組：{groups}。請先在策略頁修改這些篩選條件。",
+   "nodes.refresh": "更新 {name}",
+   "nodes.refreshFailed": "無法更新 {name}",
+@@ -1201,6 +1216,11 @@
+   "nodes.scope": "目前顯示 {name} 的節點。可從上方清單選取其他節點來源。",
+   "nodes.search": "搜尋節點",
+   "nodes.searchAll": "搜尋範圍：所有節點來源。",
++  "nodes.selectAllVisible": "全選目前（{n}）",
++  "nodes.selectInvert": "反選目前",
++  "nodes.selectSlow": "選取高延遲 >300 ms（{n}）",
++  "nodes.selectUnavailable": "選取 -1（{n}）",
++  "nodes.selectUntested": "選取未測速（{n}）",
+   "nodes.selectedNodes": "已篩選 {n} 個節點",
+   "nodes.sourceHelp": "節點來源包括訂閱、檔案與組態內的節點。後端支援時，可新增訂閱或貼上節點連結（含 XHTTP）；變更會寫入主組態並重載。",
+   "nodes.status.error": "失敗",
+@@ -1230,7 +1250,7 @@
+   "nodes.xhttp.headerDuplicate": "Header 名稱不能重複（不區分大小寫）。",
+   "nodes.xhttp.headerName": "Header {n} 名稱",
+   "nodes.xhttp.headerValue": "Header {n} 值",
+-  "nodes.xhttp.help": "留空使用所示預設值。honk 儲存時驗證，變更選項會改變節點 ID。",
++  "nodes.xhttp.help": "留空使用所示預設值。引擎 儲存時驗證，變更選項會改變節點 ID。",
+   "nodes.xhttp.host": "HTTP host",
+   "nodes.xhttp.mode": "模式",
+   "nodes.xhttp.noGrpcHeader": "省略 gRPC 內容類型（noGRPCHeader）",
+@@ -1290,8 +1310,8 @@
+   "ov.kind.other": "其他",
+   "ov.lastReload": "上次重載",
+   "ov.lim.close": "關閉連線",
+-  "ov.lim.configMissing": "honk 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
+-  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 honk。honk 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
++  "ov.lim.configMissing": "引擎 仍在啟動，或設定檔超過 32 個，或總大小超過 8 MiB。",
++  "ov.lim.configWrite": "在組態加入以下設定，並在 password_auth: true 與 secret 中擇一設定，然後重新啟動 引擎。引擎 載入組態期間或儲存區阻擋寫入時，仍無法寫入。",
+   "ov.lim.create": "設定檔建立",
+   "ov.lim.dnsCacheDelete": "DNS 快取項目刪除",
+   "ov.lim.dnsCacheFlush": "DNS 快取清除",
+@@ -1305,7 +1325,7 @@
+   "ov.lim.docsVersion": "版本需求",
+   "ov.lim.export": "匯出",
+   "ov.lim.geoNoAssets": "組態未載入任何 geosite 或 geoip 檔案。",
+-  "ov.lim.geoNoStateDb": "honk 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 honk。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
++  "ov.lim.geoNoStateDb": "引擎 的狀態資料庫未開啟，沒有內建下載網址；請在組態中加入以下網址並重新啟動 引擎。若 experimental.native_api 下已有 geosite_download_url 或 geoip_download_url，請移除對應的舊網址設定，避免新舊設定衝突。檔案沒有磁碟路徑時，仍無法更新。",
+   "ov.lim.geoNoUrl": "有載入的檔案沒有下載網址或磁碟路徑。",
+   "ov.lim.geoUnreadable": "路由與 DNS 載入了同一類型但不同的檔案。",
+   "ov.lim.geodataSettings": "地理資料來源與更新排程",
+@@ -1320,7 +1340,7 @@
+   "ov.lim.h.geodataUnreadable": "地理資料無法使用",
+   "ov.lim.h.geodataUpdate": "無法更新地理資料",
+   "ov.lim.h.mainReadOnly": "無法編輯節點與節點來源",
+-  "ov.lim.h.notProvided": "目前的 honk 版本沒有 {n} 項功能",
++  "ov.lim.h.notProvided": "目前的 引擎 版本沒有 {n} 項功能",
+   "ov.lim.h.notProvidedOther": "後端未提供 {n} 項功能",
+   "ov.lim.h.notRunning": "{n} 項服務暫時無法使用",
+   "ov.lim.h.probes": "延遲探測暫時未運作",
+@@ -1331,17 +1351,17 @@
+   "ov.lim.h.subscriptions": "訂閱暫時無法更新",
+   "ov.lim.howTo": "開啟方法",
+   "ov.lim.import": "匯入",
+-  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，honk 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
++  "ov.lim.mainReadOnly": "主設定檔含有 native API 或監聽器的密鑰，引擎 不會寫回含密鑰的檔案。請將密鑰移至獨立的 include 檔案。",
+   "ov.lim.manage": "節點與節點來源",
+   "ov.lim.mode": "出站模式",
+-  "ov.lim.notRunningReason": "honk 正在啟動或停止。",
+-  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 honk。",
++  "ov.lim.notRunningReason": "引擎 正在啟動或停止。",
++  "ov.lim.recordOff": "這些記錄預設為開啟。在組態加入以下設定，然後重新啟動 引擎。",
+   "ov.lim.restore": "修訂還原",
+   "ov.lim.revisions": "修訂歷史",
+   "ov.lim.ruleEdit": "規則編輯",
+   "ov.lim.selection": "群組成員選擇",
+-  "ov.lim.startFlag": "請以 {flag} 重新啟動 honk。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
+-  "ov.lim.stateDbClosed": "honk 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 honk。修改地理資料來源與更新排程不需要開啟 {key}。",
++  "ov.lim.startFlag": "請以 {flag} 重新啟動 引擎。首次匯入資料庫前，須在組態加入以下設定，並設定 {credential}。",
++  "ov.lim.stateDbClosed": "引擎 未能開啟狀態資料庫或初始化其中的地理資料設定。請查看記錄、修復錯誤並重新啟動 引擎。修改地理資料來源與更新排程不需要開啟 {key}。",
+   "ov.lim.subscriptions": "訂閱",
+   "ov.lim.title": "未開啟的功能",
+   "ov.lim.traceLive": "追蹤中的即時解析",
+@@ -1383,8 +1403,8 @@
+   "ov.status.datapathFailed": "{status}，資料路徑故障",
+   "ov.succeeded": "已完成",
+   "ov.suspend": "暫停",
+-  "ov.suspendHelp": "代理會停止，直到恢復 honk。",
+-  "ov.suspendTitle": "暫停 honk",
++  "ov.suspendHelp": "代理會停止，直到恢復 引擎。",
++  "ov.suspendTitle": "暫停 引擎",
+   "ov.unavailable": "此後端不提供該項資料",
+   "ov.unknown": "未知",
+   "ov.unknownHelp": "後端未確認此項狀態。",
+@@ -1478,6 +1498,16 @@
+   "policy.checkUrlInvalid": "請輸入含主機名稱的 http 或 https 網址，長度不超過 2048 位元組，且不含使用者名稱、空白或逗號。",
+   "policy.current": "目前",
+   "policy.defaultMemberHelp": "手動選擇的初始成員；無表示使用第一個成員。",
++  "policy.degraded.badge": "降權",
++  "policy.degraded.cooldown": "{reason} · 冷卻 {n}s",
++  "policy.degraded.dialFailed": "撥號失敗",
++  "policy.degraded.midstreamReset": "中途斷流",
++  "policy.degraded.penalized": "已降權",
++  "policy.degraded.penalty": "{reason} · +{n} ms",
++  "policy.degraded.relayFailed": "轉發異常",
++  "policy.degraded.sharedHost": "同入口降權",
++  "policy.degraded.writeStall": "上傳卡頓",
++  "policy.degradedCount": "{n} 個降權",
+   "policy.down": "{n} 個無法使用",
+   "policy.edit": "編輯群組",
+   "policy.editAmbiguous": "此群組在組態中有多處定義，無法在此編輯",
+@@ -2236,7 +2266,7 @@
+   "settings.probeWarmth": "連線",
+   "settings.probeWarmthHelp": "冷探測建立新連線，結果包含建立連線的時間。",
+   "settings.probes": "延遲探測",
+-  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 honk 組態。",
++  "settings.probesChecks": "背景健康檢查的檢查 URL 與間隔屬於 引擎 組態。",
+   "settings.probesConfig": "在組態中編輯健康檢查",
+   "settings.probesNote": "儲存在此瀏覽器。探測按鈕使用這些設定，探測選項對話框也以此為初始值。",
+   "settings.probesUnavailable": "此後端不提供延遲探測",
+@@ -2348,9 +2378,9 @@
+   "shell.macShortcut": "⌘K",
+   "shell.notOffered": "此後端不提供該頁面",
+   "shell.rateLimited": "已達請求次數上限：{n} 秒後重試",
+-  "shell.reloadEngine": "重載 honk",
+-  "shell.reloadHelp": "honk 會重新讀取設定檔並重載。暫存的規則不會寫入。",
+-  "shell.reloadTitle": "重載 honk？",
++  "shell.reloadEngine": "重載 引擎",
++  "shell.reloadHelp": "引擎 會重新讀取設定檔並重載。暫存的規則不會寫入。",
++  "shell.reloadTitle": "重載 引擎？",
+   "shell.report": "回報問題",
+   "shell.search": "搜尋頁面、連線、節點、群組、節點來源與設定檔",
+   "shell.searchUnavailable": "無法開啟搜尋：搜尋功能載入失敗。",
+@@ -2545,15 +2575,15 @@
+   "ui.refresh": "重新整理",
+   "ui.refreshFailed": "無法重新整理資料",
+   "ui.refreshed": "資料已重新整理。",
+-  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 honk 的設定和服務狀態，然後重試。",
+-  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 honk，然後重試。",
+-  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 honk，然後重試匯入。",
+-  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 honk 並重新登入。",
++  "ui.refusal.configurationUnavailable": "設定服務無法使用。請檢查 引擎 的設定和服務狀態，然後重試。",
++  "ui.refusal.credentialSourcesChanged": "宣告 API 金鑰的設定來源已變更。請重新載入 引擎，然後重試。",
++  "ui.refusal.importEntryChanged": "匯入入口與目前資料庫入口不同。請使用 -c 指定目前入口啟動 引擎，然後重試匯入。",
++  "ui.refusal.listenerSecretInContent": "檔案內容或來源路徑包含 API 金鑰值。請使用未在其他位置出現的隨機金鑰，然後重新啟動 引擎 並重新登入。",
+   "ui.refusal.listenerSecretSource": "此檔案宣告了監聽器金鑰，或此次寫入會新增此類宣告。請在磁碟上編輯此檔案。",
+   "ui.refusal.listenerSettingsChanged": "此變更會修改受保護的監聽器設定或資料庫目錄。在此寫入時，請保持 experimental.native_api、clash_api.secret 和 global.data_dir 不變。",
+   "ui.refusal.storeBlocked": "失敗的組態修訂阻止寫入。請啟用最新修訂後重試。",
+   "ui.refusal.unsafePath": "設定儲存拒絕了目標路徑。請使用允許的設定目錄中的一般檔案，然後重試。",
+-  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 honk 並重新登入。",
++  "ui.refusal.writesDisabled": "設定寫入未啟用。請啟用 config_write，並設定 API 金鑰或密碼驗證，然後重新啟動 引擎 並重新登入。",
+   "ui.reloadPage": "重新載入",
+   "ui.requestNote": "（request_id：{requestId}）",
+   "ui.required": "（必填）",
+@@ -2574,7 +2604,7 @@
+   "ui.tcp": "TCP",
+   "ui.theme": "主題",
+   "ui.time": "時間",
+-  "ui.trafficUncounted": "只計入經過 honk 轉發的流量；由核心直接轉發的直連連線不計入。",
++  "ui.trafficUncounted": "只計入經過 引擎 轉發的流量；由核心直接轉發的直連連線不計入。",
+   "ui.type": "類型",
+   "ui.udp": "UDP",
+   "ui.unavailable": "無法使用",
+@@ -2588,7 +2618,7 @@
+   "ui.wordmark": "字標",
+   "ui.writeFailed": "無法寫入組態",
+   "ui.writeInvalid": "驗證發現 {n} 個錯誤，未寫入",
+-  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 honk",
++  "ui.writtenNotApplied": "已寫入設定檔，但未生效，執行中的組態未變更。請修正檔案後重載，或重新啟動 引擎",
+   "ui.writtenNotRead": "變更已儲存，但無法重新讀取設定。請重試以顯示最新內容",
+   "ui.yes": "是",
+   "unit.byte": "{n} B",
+@@ -2680,5 +2710,6 @@
+   "widgets.unpin": "取消固定面板",
+   "widgets.up": "上移",
+   "wordmark.gradient": "漸層",
+-  "wordmark.plain": "純色"
++  "wordmark.plain": "純色",
++  "rule.ipAutoDetected": "已辨識為 IP，按目標 IP 匹配。"
+ }
+diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
+index 1a04bd8b..a765e949 100644
+--- a/src/shell/DesktopControls.tsx
++++ b/src/shell/DesktopControls.tsx
+@@ -5,6 +5,7 @@ import {useCapabilities, useTun} from '../store';
+ import {lanAvailable, tunAvailable, useDesktopStatus} from '../store/desktop';
+ import {desktop, hasDesktop, invokeDesktop} from '../desktop';
+ import {getApi} from '../api';
++import {ApiError} from '../api/error';
+ import {useResource} from '../store/resource';
+ import {useAction} from '../store/action';
+ import {href} from './route';
+@@ -21,6 +22,7 @@ export function DesktopControls() {
+   const lan = useResource({key: ['lanSettings'], every: 10000, fetch: signal => api.lanSettings!(signal)}, {enabled: lanUsable});
+   const lanAction = useAction<'set'>({shared: 'lan-settings', rethrow: true});
+   const [proxyBusy, setProxyBusy] = useState(false);
++  const [tunRepairing, setTunRepairing] = useState(false);
+   const [error, setError] = useState<Error | null>(null);
+   const [errorCard, setErrorCard] = useState('tun');
+   useEffect(() => {
+@@ -31,11 +33,13 @@ export function DesktopControls() {
+     return () => window.removeEventListener('lemonvpn:desktop-error', receive);
+   }, []);
+   const changeProxy = async () => {
++    if (proxyBusy) return;
+     setProxyBusy(true);
++    setErrorCard('desktop');
+     setError(null);
+     try {
+       await invokeDesktop('proxy_set', {enabled: !proxy.data?.enabled});
+-      proxy.refetch();
++      await proxy.refetch();
+     } catch (error) {
+       setError(error instanceof Error ? error : new Error(String(error)));
+     } finally {
+@@ -43,11 +47,31 @@ export function DesktopControls() {
+     }
+   };
+   const changeTun = async () => {
++    if (tunRepairing) return;
++    const nextEnabled = !tun.data?.enabled;
+     setErrorCard('tun');
+     setError(null);
+     try {
+-      await tun.set(!tun.data?.enabled);
++      await tun.set(nextEnabled);
+     } catch (error) {
++      if (
++        nextEnabled &&
++        hasDesktop &&
++        error instanceof ApiError &&
++        error.code === 'admin_required'
++      ) {
++        setTunRepairing(true);
++        try {
++          await invokeDesktop('windows_service_install');
++          await tun.set(true);
++          return;
++        } catch (repairError) {
++          setError(repairError instanceof Error ? repairError : new Error(String(repairError)));
++          return;
++        } finally {
++          setTunRepairing(false);
++        }
++      }
+       setError(error instanceof Error ? error : new Error(String(error)));
+     }
+   };
+@@ -64,6 +88,9 @@ export function DesktopControls() {
+     }
+   };
+   if (!proxyUsable && !tunUsable && !lanUsable) return null;
++  const proxyError = proxyUsable ? (proxy.error ?? (proxy.data?.error ? new Error(proxy.data.error) : null)) : null;
++  const activeError = error ?? proxyError ?? (lanUsable ? lan.error : null) ?? (tunUsable ? tun.error : null);
++  const activeErrorCard = error ? errorCard : proxyError ? 'desktop' : lanUsable && lan.error ? 'lan' : 'tun';
+   return (
+     <div className="rp-desktop-controls">
+       <div className="rp-desktop-control-grid">
+@@ -108,7 +135,7 @@ export function DesktopControls() {
+             appearance="plain"
+             className="rp-desktop-toggle"
+             isSelected={tun.data?.enabled === true}
+-            isDisabled={!tun.data || tun.busy}
++            isDisabled={!tun.data || tun.busy || tunRepairing}
+             onPress={() => void changeTun()}
+           >
+             <span className="rp-desktop-toggle-top">
+@@ -123,10 +150,10 @@ export function DesktopControls() {
+         )}
+       </div>
+       {proxy.data?.scope === 'session' && <p className="rp-note">{t('desktop.proxySessionHelp')}</p>}
+-      {(error || (lanUsable && lan.error) || (tunUsable && tun.error)) && (
++      {activeError && (
+         <div className="rp-desktop-control-error" role="alert">
+-          <span>{(error ?? lan.error ?? tun.error)?.message}</span>
+-          <Link href={href('settings', {card: error ? errorCard : lan.error ? 'lan' : 'tun'})}>{t('nav.settings')}</Link>
++          <span>{activeError.message}</span>
++          <Link href={href('settings', {card: activeErrorCard})}>{t('nav.settings')}</Link>
+         </div>
+       )}
+     </div>
+diff --git a/src/shell/WindowControls.tsx b/src/shell/WindowControls.tsx
+index 98622bbf..5a576e96 100644
+--- a/src/shell/WindowControls.tsx
++++ b/src/shell/WindowControls.tsx
+@@ -9,6 +9,7 @@ const act = (action: string) => invokeDesktop<boolean>('window_action', {action}
+ const draggable = (event: MouseEvent<HTMLElement>) =>
+   framelessDesktop &&
+   event.target instanceof Element &&
++  event.currentTarget.contains(event.target) &&
+   !event.target.closest('a, button, input, textarea, select, [contenteditable], [role="button"], [data-window-controls]');
+ 
+ export const titlebarDrag = {
+diff --git a/src/shell/search/view.test.ts b/src/shell/search/view.test.ts
+index aa6e1b64..293705c1 100644
+--- a/src/shell/search/view.test.ts
++++ b/src/shell/search/view.test.ts
+@@ -259,7 +259,11 @@ describe('settings, features and aliases', () => {
+     expect(settings.map(hit => hit.id).sort()).toEqual(ids.map(id => `setting:${id}`).sort());
+     for (const field of settingsFields) {
+       const hit = settings.find(item => item.id === `setting:${field.id}`)!;
+-      expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
++      if (field.target) {
++        expect([hit.route, new URLSearchParams(hit.query).get('tab')]).toEqual([field.target.route, field.target.params.tab]);
++      } else {
++        expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
++      }
+     }
+   });
+ 
 diff --git a/src/shell/search/view.ts b/src/shell/search/view.ts
+index 68ade4c4..075223b0 100644
 --- a/src/shell/search/view.ts
 +++ b/src/shell/search/view.ts
 @@ -101,14 +101,15 @@ export function settingsEntries(capabilities: Capabilities | undefined, t: Trans
@@ -1091,150 +2359,16 @@ diff --git a/src/shell/search/view.ts b/src/shell/search/view.ts
        )
      ];
    });
-diff --git a/src/shell/search/view.test.ts b/src/shell/search/view.test.ts
---- a/src/shell/search/view.test.ts
-+++ b/src/shell/search/view.test.ts
-@@ -259,7 +259,11 @@ describe('settings, features and aliases', () => {
-     expect(settings.map(hit => hit.id).sort()).toEqual(ids.map(id => `setting:${id}`).sort());
-     for (const field of settingsFields) {
-       const hit = settings.find(item => item.id === `setting:${field.id}`)!;
--      expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
-+      if (field.target) {
-+        expect([hit.route, new URLSearchParams(hit.query).get('tab')]).toEqual([field.target.route, field.target.params.tab]);
-+      } else {
-+        expect([hit.route, new URLSearchParams(hit.query).get('card'), new URLSearchParams(hit.query).get('field')]).toEqual(['settings', field.card, field.id]);
-+      }
-     }
-   });
- 
-diff --git a/src/features/settings/LanSettings.tsx b/src/features/settings/LanSettings.tsx
---- a/src/features/settings/LanSettings.tsx
-+++ b/src/features/settings/LanSettings.tsx
-@@ -66,7 +66,13 @@ export function LanSettingsCard() {
-   if (settings && !choices.some(choice => choice.id === settings.bind_address)) choices.push({id: settings.bind_address, label: settings.bind_address});
-   return (
-     <Card level={2} title={t('lan.title')} titleId="settings-lan" note={t('lan.scope')}>
--      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
-+      <ErrorMessage
-+        error={resource.error ?? action.error}
-+        onRetry={() => {
-+          action.setError(null);
-+          resource.refetch();
-+        }}
-+      />
-       {!settings || !data ? (
-         <Empty>{t('ui.loading')}</Empty>
-       ) : (
-@@ -139,6 +145,7 @@ export function LanSettingsCard() {
-               isDisabled={busy}
-               onPress={() => {
-                 setDraft(null);
-+                action.setError(null);
-                 guard.clear();
-                 resource.refetch();
-               }}
-diff --git a/src/features/dns/FakeIpSettings.tsx b/src/features/dns/FakeIpSettings.tsx
---- a/src/features/dns/FakeIpSettings.tsx
-+++ b/src/features/dns/FakeIpSettings.tsx
-@@ -78,7 +78,13 @@ export function FakeIpSettings() {
-   const filterError = filters.length > 256 ? t('dns.fakeIpFilterError') : undefined;
-   return (
-     <Card title={t('dns.fakeIpTitle')} note={t('dns.fakeIpScope')}>
--      <ErrorMessage error={resource.error ?? action.error} onRetry={resource.refetch} />
-+      <ErrorMessage
-+        error={resource.error ?? action.error}
-+        onRetry={() => {
-+          action.setError(null);
-+          resource.refetch();
-+        }}
-+      />
-       {!settings || !data ? (
-         <Empty>{t('ui.loading')}</Empty>
-       ) : (
-@@ -158,6 +164,7 @@ export function FakeIpSettings() {
-               isDisabled={busy || !draft}
-               onPress={() => {
-                 setDraft(null);
-+                action.setError(null);
-                 guard.clear();
-                 resource.refetch();
-               }}
-diff --git a/src/features/overview/desktopView.ts b/src/features/overview/desktopView.ts
---- a/src/features/overview/desktopView.ts
-+++ b/src/features/overview/desktopView.ts
-@@ -35,7 +35,7 @@ export function desktopDatapathFields(status: DesktopStatus, proxy: DesktopProxy
-   return [
-     [t('desktop.mode'), mode],
-     [t('desktop.mixed'), status.mixed.address ?? '—'],
--    [t('desktop.systemProxy'), !proxy ? '—' : proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
-+    [t('desktop.systemProxy'), !proxy ? '—' : proxy.supported === false || proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
-     [t('desktop.tun'), status.tun.supported === false ? t('ov.unavailable') : t(status.tun.enabled ? 'desktop.enabled' : 'desktop.disabled')],
-     ...(status.tun.enabled
-       ? ([
-diff --git a/src/api/client.ts b/src/api/client.ts
---- a/src/api/client.ts
-+++ b/src/api/client.ts
-@@ -245,23 +245,25 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
-     while (true) {
-       await wait(delay, signal);
-       let response: Response;
-+      let operation: OperationState;
-       try {
-         response = await send(url, {headers, cache: 'no-store', signal});
-+        if (!response.ok) {
-+          const error = await responseError(response);
-+          // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
-+          if (!error.transient) throw error;
-+          dropped = 0;
-+          delay = error.retryAfter!;
-+          continue;
-+        }
-+        operation = await response.json();
-         dropped = 0;
-       } catch (error) {
--        // A dropped connection says nothing about the accepted operation; ask again a few times before giving up.
--        if (signal?.aborted || ++dropped > 3) throw error;
-+        // Definitive HTTP errors fail immediately; dropped connections or truncated bodies ask again before giving up.
-+        if (signal?.aborted || (error instanceof ApiError && error.status > 0 && !error.transient) || ++dropped > 3) throw error;
-         delay = Math.min(delay * 2, 30);
-         continue;
-       }
--      if (!response.ok) {
--        const error = await responseError(response);
--        // Rate limited or briefly unavailable: the accepted operation is still running, so keep polling.
--        if (!error.transient) throw error;
--        delay = error.retryAfter!;
--        continue;
--      }
--      const operation: OperationState = await response.json();
-       if (operationDone(operation.status)) return operation;
-       delay = retryAfter(response);
-     }
-@@ -307,11 +309,13 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
-             throw error;
-           }
-           if (!response.body) throw clientError(response.status, 'empty_stream', 'Response has no event stream', 'ui.errNoStream');
-+          let sawReady = false;
-           await readSse(
-             response.body,
-             frame => {
-               if (frame.id !== undefined) cursor = frame.id;
-               if (frame.event === 'stream.ready') {
-+                sawReady = true;
-                 backoff = 1;
-                 onConnectionChange?.(true);
-               }
-@@ -329,7 +333,12 @@ export function createApi(base: string, token?: string, clock: ServerClock = cre
-             alive
-           );
-           onConnectionChange?.(false);
--          await wait(retryAfter(response), signal);
-+          if (sawReady) {
-+            await wait(retryAfter(response), signal);
-+          } else {
-+            await wait(Math.max(backoff, retryAfter(response)), signal);
-+            backoff = Math.min(backoff * 2, 30);
-+          }
-         } catch (error) {
-           if (signal?.aborted) throw error;
-           // An oversized frame would arrive again on resuming, so it ends the stream like a definitive 4xx.
+diff --git a/src/store/runtime.ts b/src/store/runtime.ts
+index 918dcbf6..7b3a913a 100644
+--- a/src/store/runtime.ts
++++ b/src/store/runtime.ts
+@@ -86,7 +86,7 @@ export function useTun(enabled = true) {
+   const api = getApi();
+   const resource = useResource({key: ['tun'], fetch: signal => api.tun(signal)}, {enabled});
+   const {refetch} = resource;
+-  const {busy, run} = useAction<'set'>({rethrow: true});
++  const {busy, run} = useAction<'set'>({rethrow: true, shared: 'tun'});
+   const set = useCallback(
+     (next: boolean) =>
+       run('set', async signal => {

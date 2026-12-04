@@ -186,6 +186,20 @@ pub(crate) fn lan_datagram_target(decision: &config::Decision, host: &str) -> io
     Ok(host.to_owned())
 }
 
+fn is_local_kernel_transient(error: &io::Error) -> bool {
+    let text = error.to_string();
+    text.contains("协议内核恢复中")
+        || text.contains("协议内核正在启动")
+        || text.contains("协议内核正在恢复")
+        || text.contains("协议内核正在更新")
+}
+
+fn target_is_ipv6_literal(host: &str) -> bool {
+    host.trim_matches(['[', ']'])
+        .parse::<std::net::Ipv6Addr>()
+        .is_ok()
+}
+
 pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result<TcpStream> {
     if let config::Target::Chain{nodes,..}=&decision.target {if !crate::group_policy::chain_ready(nodes,"tcp",true){return Err(io::Error::new(io::ErrorKind::NotConnected,"链路处于失败退避期，稍后自动恢复"));}}
     let started = Instant::now();
@@ -198,12 +212,13 @@ pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result
         config::Target::Node(node) => crate::outbound::connect(node, host, port),
         config::Target::Chain { nodes, .. } => crate::compat::connect_chain(nodes, host, port),
     };
+    let local_transient = result.as_ref().err().is_some_and(is_local_kernel_transient);
     if let config::Target::Node(node) = &decision.target {
-        if result.is_err() || !crate::compat::available() {
+        if !local_transient && (result.is_err() || !crate::compat::available()) {
             if !crate::io_budget::cancelled(){crate::group_policy::dial_result(node, "tcp", result.is_ok(), started.elapsed());}
         }
     }
-    if result.is_err() && !crate::io_budget::cancelled() {
+    if result.is_err() && !local_transient && !crate::io_budget::cancelled() {
         if let config::Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_result(nodes,"tcp",false);}
         outbounds::record_error(decision);
     }
@@ -312,6 +327,10 @@ pub fn tunnel(
         config::Target::Chain{nodes,..}=>Some(Feedback::Chain(nodes.clone())),
         _ => None,
     };
+    let degraded_node = match &decision.target {
+        config::Target::Node(node) => Some(node.as_ref().clone()),
+        _ => None,
+    };
     let outbound = meter.handle();
 
     let mut client_read = Counted {
@@ -327,6 +346,13 @@ pub fn tunnel(
         inner: upstream.try_clone()?,
         relay: Arc::clone(&relay),
         stage: RelayStage::UpstreamWrite,
+        stall: degraded_node.clone().map(|node| {
+            WriteStallMonitor::new(
+                node,
+                decision.outbound.clone(),
+                connections::target_address(target.0, target.1),
+            )
+        }),
     };
     let upload_relay = Arc::clone(&relay);
     let upload = thread::Builder::new()
@@ -356,21 +382,24 @@ pub fn tunnel(
         inner: client,
         relay: Arc::clone(&relay),
         stage: RelayStage::ClientWrite,
+        stall: None,
     };
     let download = io::copy(&mut upstream_read, &mut client_write);
     let download_error = download.as_ref().err().map(|e| format!("{:?}", e.kind())).unwrap_or_default();
     let cancelled = relay.external_stop();
     // Preserve the health signal for a clean upstream EOF before a response
-    // while the client still has its sending side open.
+    // while the client still has its sending side open. Skip literal IPv6
+    // targets so IPv4-only relays are not penalized when clients probe IPv6.
+    let ipv6_target = target_is_ipv6_literal(target.0);
     let no_response = !cancelled
         && download.is_ok()
         && relay.first_error().is_none()
         && !relay.client_done.load(Ordering::Acquire)
         && counters.upload.load(Ordering::Relaxed) > 0
         && counters.download.load(Ordering::Relaxed) == 0;
-    if no_response {
+    if no_response && !ipv6_target {
         if let Some(node) = &feedback {
-            node.record(false);
+            node.record(false, Some(target.0));
         }
     }
     if download.is_err() {
@@ -401,9 +430,23 @@ pub fn tunnel(
     );
     // The upload worker exits after an upstream write failure too. Its exit
     // alone cannot tell us whether the client cancelled the transfer.
-    if !cancelled && !no_response && upstream_failed && counters.download.load(Ordering::Relaxed) == 0 {
-        if let Some(node) = &feedback {
-            node.record(false);
+    if !cancelled && !no_response && upstream_failed {
+        if counters.download.load(Ordering::Relaxed) == 0 {
+            if !ipv6_target {
+                if let Some(node) = &feedback {
+                    node.record(false, Some(target.0));
+                }
+            }
+        } else if !client_disconnected {
+            // An established transfer dropped by the upstream relay (e.g.
+            // ConnectionReset / BrokenPipe during a large upload) still signals
+            // relay degradation even though handshake bytes already arrived.
+            if let Some(node) = &degraded_node {
+                crate::group_policy::relay_degraded(
+                    node,
+                    crate::group_policy::DegradationKind::MidstreamReset,
+                );
+            }
         }
     }
     relay.abort();
@@ -514,10 +557,102 @@ impl RelayStage {
     }
 }
 
+const STALL_WINDOW: Duration = Duration::from_secs(10);
+const STALL_BLOCKED_MIN: Duration = Duration::from_secs(6);
+const STALL_THROUGHPUT_MAX_BPS: u64 = 128 * 1024;
+const STALL_REPORT_COOLDOWN: Duration = Duration::from_secs(30);
+
+struct WriteStallMonitor {
+    node: config::Node,
+    outbound: String,
+    target: String,
+    window_start: Instant,
+    last_activity: Instant,
+    window_bytes: u64,
+    window_blocked: Duration,
+    last_report: Option<Instant>,
+}
+
+impl WriteStallMonitor {
+    fn new(node: config::Node, outbound: String, target: String) -> Self {
+        let now = Instant::now();
+        Self {
+            node,
+            outbound,
+            target,
+            window_start: now,
+            last_activity: now,
+            window_bytes: 0,
+            window_blocked: Duration::ZERO,
+            last_report: None,
+        }
+    }
+
+    fn reset_if_idle(&mut self, now: Instant) {
+        if now.saturating_duration_since(self.last_activity) > STALL_WINDOW {
+            self.window_start = now;
+            self.window_bytes = 0;
+            self.window_blocked = Duration::ZERO;
+        }
+        self.last_activity = now;
+    }
+
+    fn on_blocked(&mut self, elapsed: Duration) {
+        let now = Instant::now();
+        self.reset_if_idle(now);
+        self.window_blocked = self.window_blocked.saturating_add(elapsed);
+        self.evaluate(now);
+    }
+
+    fn on_written(&mut self, bytes: u64) {
+        let now = Instant::now();
+        self.reset_if_idle(now);
+        self.window_bytes = self.window_bytes.saturating_add(bytes);
+        self.evaluate(now);
+    }
+
+    fn evaluate(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.window_start);
+        if elapsed < STALL_WINDOW {
+            return;
+        }
+        let secs = elapsed.as_secs_f64().max(1.0);
+        let throughput_bps = (self.window_bytes as f64 / secs) as u64;
+        if self.window_blocked >= STALL_BLOCKED_MIN && throughput_bps < STALL_THROUGHPUT_MAX_BPS {
+            let can_report = self
+                .last_report
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= STALL_REPORT_COOLDOWN);
+            if can_report {
+                self.last_report = Some(now);
+                crate::group_policy::relay_degraded(
+                    &self.node,
+                    crate::group_policy::DegradationKind::WriteStall,
+                );
+                crate::logs::warn(
+                    "engine::tunnel",
+                    "上游写入持续拥塞，已自动降权节点。",
+                    Some(crate::logs::fields(&[
+                        ("outbound", &self.outbound),
+                        ("node", &self.node.name),
+                        ("target", &self.target),
+                        ("window_bytes", &self.window_bytes.to_string()),
+                        ("blocked_ms", &self.window_blocked.as_millis().to_string()),
+                        ("throughput_bps", &throughput_bps.to_string()),
+                    ])),
+                );
+            }
+        }
+        self.window_start = now;
+        self.window_bytes = 0;
+        self.window_blocked = Duration::ZERO;
+    }
+}
+
 struct RelayWriter {
     inner: TcpStream,
     relay: Arc<RelayState>,
     stage: RelayStage,
+    stall: Option<WriteStallMonitor>,
 }
 impl Write for RelayWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -528,6 +663,7 @@ impl Write for RelayWriter {
                     "转发已结束",
                 ));
             }
+            let attempt = self.stall.as_ref().map(|_| Instant::now());
             match self.inner.write(bytes) {
                 Err(e)
                     if matches!(
@@ -537,14 +673,24 @@ impl Write for RelayWriter {
                             | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if let (Some(monitor), Some(started)) = (self.stall.as_mut(), attempt) {
+                        if !matches!(e.kind(), io::ErrorKind::Interrupted) {
+                            monitor.on_blocked(started.elapsed());
+                        }
+                    }
                     continue
                 }
                 result => {
                     if let Err(error) = &result {
                         self.relay.record_error(self.stage, error.kind());
                     }
-                    if result.as_ref().is_ok_and(|n| *n > 0) {
-                        self.relay.progress();
+                    if let Ok(n) = result {
+                        if n > 0 {
+                            self.relay.progress();
+                            if let Some(monitor) = self.stall.as_mut() {
+                                monitor.on_written(n as u64);
+                            }
+                        }
                     }
                     return result;
                 }
@@ -583,7 +729,7 @@ struct Counted<R> {
 }
 #[derive(Clone)]
 enum Feedback {Node(config::Node),Chain(Vec<config::Node>)}
-impl Feedback{fn record(&self,good:bool){match self{Self::Node(node)=>crate::group_policy::relay_result(node,good),Self::Chain(nodes)=>crate::group_policy::chain_result(nodes,"tcp",good)}}}
+impl Feedback{fn record(&self,good:bool,target_host:Option<&str>){match self{Self::Node(node)=>crate::group_policy::relay_result_for_target(node,target_host,good),Self::Chain(nodes)=>crate::group_policy::chain_result(nodes,"tcp",good)}}}
 
 impl<R: Read> Read for Counted<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -624,7 +770,7 @@ impl<R: Read> Read for Counted<R> {
             };
             counter.fetch_add(count as u64, Ordering::Relaxed);
             if let Some(node) = self.feedback.take() {
-                node.record(true);
+                node.record(true, None);
             }
             if let Some(outbound) = &self.outbound {
                 if self.upload {

@@ -32,6 +32,7 @@ struct Session {
     recovering: Option<String>,
     next_health: Instant,
     health_failures: u8,
+    checking_health: bool,
 }
 impl Session {
     fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
@@ -376,6 +377,7 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                     recovering: None,
                     next_health: Instant::now() + Duration::from_secs(2),
                     health_failures: 0,
+                    checking_health: false,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
             }
@@ -424,7 +426,7 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                 }
                 let enabled = session.is_some();
                 let recovering = session.as_mut().and_then(|s| {
-                    if !s.process.as_mut().is_some_and(|p| p.alive()) {
+                    if !s.checking_health && !s.process.as_mut().is_some_and(|p| p.alive()) {
                         Some(s.recovering.clone().unwrap_or_else(|| "协议内核恢复中".to_owned()))
                     } else {
                         s.recovering.clone()
@@ -517,7 +519,10 @@ fn run(owner: u32) -> io::Result<()> {
                 let alive = s.process.as_mut().is_some_and(|p| p.alive());
                 let health_work = if alive && s.next_health <= Instant::now() {
                     s.next_health = Instant::now() + Duration::from_secs(2);
-                    s.process.take().map(|process| (process, s.config.clone()))
+                    s.process.take().map(|process| {
+                        s.checking_health = true;
+                        (process, s.config.clone())
+                    })
                 } else {
                     None
                 };
@@ -534,6 +539,7 @@ fn run(owner: u32) -> io::Result<()> {
                     drop(process);
                     continue;
                 };
+                s.checking_health = false;
                 s.process = Some(process);
                 match health {
                     Ok(()) => s.health_failures = 0,

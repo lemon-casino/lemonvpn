@@ -51,7 +51,7 @@ impl SelectionWatch {
         for group in config.groups.iter().filter(|group| {
             wanted.contains(&group.name)
                 && group.policy.automatic()
-                && !matches!(group.policy, Policy::RoundRobin)
+                && !matches!(group.policy, Policy::RoundRobin | Policy::Random)
         }) {
             for network in ["tcp", "udp"] {
                 if crate::control::selection_override_for(&group.name, network).is_some() {

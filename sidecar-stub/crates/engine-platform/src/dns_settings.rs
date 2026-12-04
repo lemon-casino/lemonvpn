@@ -5,6 +5,7 @@ use std::{io, net::IpAddr};
 
 const LOCAL_EXCLUSIONS: [&str; 6] =
     ["localhost", "+.localhost", "+.local", "+.lan", "+.localdomain", "+.home.arpa"];
+const TUNNEL_EXCLUSIONS: [&str; 2] = ["+.argotunnel.com", "+.cftunnel.com"];
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -165,6 +166,8 @@ impl DnsSettings {
         } else {
             json!(["0.0.0.0/1", "128.0.0.0/1"])
         };
+        config["tun"]["route-exclude-address"] =
+            json!(crate::tun_bridge::route_exclude_addresses(self.ipv6_enabled));
         config["sniffer"] = json!({"enable":self.sniff_enabled,"parse-pure-ip":true,"override-destination":true,"skip-domain":["Mijia Cloud","+.push.apple.com"],"sniff":{"HTTP":{"ports":[80,"8080-8880"]},"TLS":{"ports":[443,8443]},"QUIC":{"ports":[443,8443]}}});
         config["dns"]["enhanced-mode"] = json!(self.mode);
         config["dns"]["fake-ip-range"] = json!(self.ipv4_range);
@@ -174,9 +177,14 @@ impl DnsSettings {
         let filters: Vec<_> = self.filters.iter().map(String::as_str)
             .chain(config["hosts"][crate::managed::DNS_HEALTH_NAME].as_str()
                 .map(|_| crate::managed::DNS_HEALTH_NAME))
-            .chain(LOCAL_EXCLUSIONS.into_iter().filter(|pattern| {
-                !self.filters.iter().any(|user_filter| user_filter == pattern)
-            }))
+            .chain(
+                LOCAL_EXCLUSIONS
+                    .into_iter()
+                    .chain(TUNNEL_EXCLUSIONS)
+                    .filter(|pattern| {
+                        !self.filters.iter().any(|user_filter| user_filter == pattern)
+                    }),
+            )
             .collect();
         config["dns"]["fake-ip-filter"] = json!(filters);
         config["profile"]["store-fake-ip"] = json!(self.store_fake_ip);
@@ -207,6 +215,13 @@ impl DnsSettings {
         3
     }
 }
+pub fn is_builtin_exclusion(host: &str) -> bool {
+    LOCAL_EXCLUSIONS
+        .into_iter()
+        .chain(TUNNEL_EXCLUSIONS)
+        .any(|pattern| filter_matches(pattern, host))
+}
+
 /// Match the same label wildcards as Mihomo's DNS domain trie, without regex
 /// compilation or a backtracking matcher on the query path.
 pub fn filter_matches(pattern: &str, host: &str) -> bool {

@@ -43,6 +43,7 @@ services:
       LEMONVPN_TUN: "1"
       LEMONVPN_TUN_STRICT: ${LEMONVPN_TUN_STRICT:-1}
       LEMONVPN_TUN_EXCLUDE_LAN: "1"
+      LEMONVPN_TUN_EXCLUDE_CIDRS: ${LEMONVPN_TUN_EXCLUDE_CIDRS:-}
       # Allows routed clients through Docker's FORWARD policy; host forwarding
       # must already be enabled. Only LemonVPN interface rules are added.
       LEMONVPN_TUN_GATEWAY: ${LEMONVPN_TUN_GATEWAY:-0}

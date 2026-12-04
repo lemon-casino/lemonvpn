@@ -115,6 +115,7 @@ DNS 页面可配置局域网 DNS 的监听地址、端口与允许网段，支�
 | `LEMONVPN_TUN` | `0` | 设为 `1` 启用 TUN（需 compose.tun/sidecar 的权限） |
 | `LEMONVPN_TUN_STRICT` | `1` | 要求 TUN 保持启用。通过 Compose 修改运行模式并重建容器 |
 | `LEMONVPN_TUN_EXCLUDE_LAN` | `1` | host 网络下把局域网网段保留在物理路由 |
+| `LEMONVPN_TUN_EXCLUDE_CIDRS` | 空 | 逗号分隔的额外 IPv4/IPv6 CIDR，绕过 TUN 直接走物理路由（Cloudflare Tunnel 边缘网段已默认排除） |
 | `LEMONVPN_TUN_GATEWAY` | `0` | 为经 TUN 转发的设备添加专用防火墙放行；需宿主已启用 IPv4 转发 |
 | `LEMONVPN_DATA_DIR` | `/data` | 数据目录 |
 | `LEMONVPN_ENGINE_PORT` | `18080` | 引擎回环端口，1024～65535，须与 UI 端口不同 |

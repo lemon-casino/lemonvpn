@@ -932,11 +932,31 @@ pub(crate) fn maintain_protocol_backend() {
     }
 }
 
+fn try_lock_briefly<T>(
+    mutex: &Mutex<T>,
+    budget: Duration,
+) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = Instant::now() + budget;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
 pub(crate) fn protocol_health() -> io::Result<()> {
     PROTOCOL_HEALTH_REQUESTED.store(true, Ordering::Release);
     let mut running = false;
     for slot in [&BACKEND, &BACKEND_V6] {
-        let guard = slot.try_lock().map_err(|_| io::Error::other("协议内核正在更新"))?;
+        let guard = try_lock_briefly(slot, Duration::from_millis(500))
+            .ok_or_else(|| io::Error::other("协议内核正在更新"))?;
         if let Some(backend) = guard.as_ref() {
             if backend.process.is_none() || backend.failures != 0 {
                 return Err(io::Error::other("协议内核正在恢复"));
@@ -1289,4 +1309,27 @@ pub(crate) fn flush_fake_ip()->io::Result<()>{let tun=TUN.lock().unwrap();let br
 pub(crate) fn apply_process_names(names:Vec<String>)->io::Result<()>{
     {let mut previous=PROCESS_NAMES.lock().unwrap();if previous.len()+names.len()>1024{previous.clear()}for name in &names{if !previous.contains(name){previous.push(name.clone());}}}
     if let Some(bridge)=TUN.lock().unwrap().as_mut(){bridge.update_processes(names)?;}Ok(())
+}
+
+#[cfg(test)]
+mod health_lock_tests {
+    use super::*;
+
+    #[test]
+    fn try_lock_briefly_waits_for_short_contention_and_times_out_when_wedged() {
+        let mutex = Arc::new(Mutex::new(42u32));
+        let hold = Arc::clone(&mutex);
+        let guard = hold.lock().unwrap();
+        let waiter = std::thread::spawn(move || {
+            let acquired = try_lock_briefly(&mutex, Duration::from_millis(400));
+            acquired.map(|g| *g)
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        drop(guard);
+        assert_eq!(waiter.join().unwrap(), Some(42));
+
+        let stuck = Mutex::new(1u32);
+        let _held = stuck.lock().unwrap();
+        assert!(try_lock_briefly(&stuck, Duration::from_millis(50)).is_none());
+    }
 }
