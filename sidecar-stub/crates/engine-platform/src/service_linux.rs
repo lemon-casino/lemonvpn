@@ -32,7 +32,6 @@ struct Session {
     recovering: Option<String>,
     next_health: Instant,
     health_failures: u8,
-    checking_health: bool,
 }
 impl Session {
     fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
@@ -377,7 +376,6 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                     recovering: None,
                     next_health: Instant::now() + Duration::from_secs(2),
                     health_failures: 0,
-                    checking_health: false,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
             }
@@ -426,7 +424,7 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                 }
                 let enabled = session.is_some();
                 let recovering = session.as_mut().and_then(|s| {
-                    if !s.checking_health && !s.process.as_mut().is_some_and(|p| p.alive()) {
+                    if !s.process.as_mut().is_some_and(|p| p.alive()) {
                         Some(s.recovering.clone().unwrap_or_else(|| "协议内核恢复中".to_owned()))
                     } else {
                         s.recovering.clone()
@@ -519,35 +517,34 @@ fn run(owner: u32) -> io::Result<()> {
                 let alive = s.process.as_mut().is_some_and(|p| p.alive());
                 let health_work = if alive && s.next_health <= Instant::now() {
                     s.next_health = Instant::now() + Duration::from_secs(2);
-                    s.process.take().map(|process| {
-                        s.checking_health = true;
-                        (process, s.config.clone())
-                    })
+                    s.process
+                        .as_ref()
+                        .map(|process| process.health_probe(s.config.clone()))
                 } else {
                     None
                 };
                 (changed, health_work)
             };
-            if let Some((process, config)) = health_work {
-                let health = process.verify_tun(&config);
+            if let Some(probe) = health_work {
+                let health = probe.verify();
                 let mut session = SESSION.lock().unwrap();
                 let Some(s) = session
                     .as_mut()
                     .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
                 else {
-                    drop(session);
-                    drop(process);
                     continue;
                 };
-                s.checking_health = false;
-                s.process = Some(process);
-                match health {
-                    Ok(()) => s.health_failures = 0,
-                    Err(error) => {
-                        s.health_failures = s.health_failures.saturating_add(1);
-                        if s.health_failures < 3 {
-                            s.recovering = Some(error.to_string());
-                            continue;
+                if s.process.as_ref().is_some_and(|p| p.matches_probe(&probe))
+                    && s.config["dns"]["listen"].as_str() == probe.dns_listen()
+                {
+                    match health {
+                        Ok(()) => s.health_failures = 0,
+                        Err(error) => {
+                            s.health_failures = s.health_failures.saturating_add(1);
+                            if s.health_failures < 3 {
+                                s.recovering = Some(error.to_string());
+                                continue;
+                            }
                         }
                     }
                 }

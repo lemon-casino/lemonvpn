@@ -525,6 +525,7 @@ dependencies = [
  "aes",
  "flate2",
  "lemonvpn-engine-platform",
+ "libc",
  "md-5",
  "quinn",
  "rcgen",

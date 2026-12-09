@@ -322,35 +322,22 @@ impl CoreProcess {
     }
 
     pub(crate) fn verify_tun(&self, config: &Value) -> io::Result<()> {
-        if config["tun"]["enable"].as_bool() != Some(true) {
-            return Ok(());
+        verify_tun_endpoint(self.api_port, &self.secret, config)
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub(crate) fn health_probe(&self, config: Value) -> TunHealthProbe {
+        TunHealthProbe {
+            child_id: self.child.id(),
+            api_port: self.api_port,
+            secret: self.secret.clone(),
+            config,
         }
-        let state = api_with_timeout(
-            self.api_port,
-            &self.secret,
-            "GET",
-            "/configs",
-            None,
-            PROBE_TIMEOUT,
-        )?;
-        let state: Value = serde_json::from_str(&state)?;
-        if state["tun"]["enable"].as_bool() != Some(true) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Mihomo 未启动 TUN 适配器",
-            ));
-        }
-        let dns = config["dns"]["listen"]
-            .as_str()
-            .and_then(|address| address.parse().ok())
-            .filter(|address: &SocketAddr| address.ip().is_loopback())
-            .ok_or_else(|| io::Error::other("TUN 本地 DNS 地址无效"))?;
-        probe_dns(dns).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("TUN 本地 DNS 未就绪：{error}"),
-            )
-        })
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    pub(crate) fn matches_probe(&self, probe: &TunHealthProbe) -> bool {
+        self.child.id() == probe.child_id && self.api_port == probe.api_port
     }
 
     /// Reloads must retain the private controller and its authentication.
@@ -483,16 +470,23 @@ impl CoreProcess {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     pub(crate) fn terminate_failed_tun(&mut self) {
         if self.alive() {
-            unsafe { libc::killpg(self.child.id() as i32, libc::SIGTERM) };
-            let limit = Instant::now() + Duration::from_millis(600);
-            while self.alive() && Instant::now() < limit {
-                thread::sleep(Duration::from_millis(20));
+            #[cfg(unix)]
+            {
+                unsafe { libc::killpg(self.child.id() as i32, libc::SIGTERM) };
+                let limit = Instant::now() + Duration::from_millis(600);
+                while self.alive() && Instant::now() < limit {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                if self.alive() {
+                    unsafe { libc::killpg(self.child.id() as i32, libc::SIGKILL) };
+                }
             }
-            if self.alive() {
-                unsafe { libc::killpg(self.child.id() as i32, libc::SIGKILL) };
+            #[cfg(windows)]
+            {
+                let _ = self.child.kill();
             }
             let _ = self.child.wait();
         }
@@ -570,6 +564,50 @@ impl Drop for CoreProcess {
 }
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+pub(crate) struct TunHealthProbe {
+    child_id: u32,
+    api_port: u16,
+    secret: String,
+    config: Value,
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+impl TunHealthProbe {
+    pub(crate) fn verify(&self) -> io::Result<()> {
+        verify_tun_endpoint(self.api_port, &self.secret, &self.config)
+    }
+
+    pub(crate) fn dns_listen(&self) -> Option<&str> {
+        self.config["dns"]["listen"].as_str()
+    }
+}
+
+fn verify_tun_endpoint(api_port: u16, secret: &str, config: &Value) -> io::Result<()> {
+    if config["tun"]["enable"].as_bool() != Some(true) {
+        return Ok(());
+    }
+    let state = api_with_timeout(api_port, secret, "GET", "/configs", None, PROBE_TIMEOUT)?;
+    let state: Value = serde_json::from_str(&state)?;
+    if state["tun"]["enable"].as_bool() != Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "Mihomo 未启动 TUN 适配器",
+        ));
+    }
+    let dns = config["dns"]["listen"]
+        .as_str()
+        .and_then(|address| address.parse().ok())
+        .filter(|address: &SocketAddr| address.ip().is_loopback())
+        .ok_or_else(|| io::Error::other("TUN 本地 DNS 地址无效"))?;
+    probe_dns(dns).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::AddrInUse,
+            format!("TUN 本地 DNS 未就绪：{error}"),
+        )
+    })
+}
 
 pub const SOCKS_USER: &str = "lemonvpn-core";
 
@@ -898,6 +936,131 @@ mod tests {
             read_response(&b"HTTP/1.1 204 No Content\r\n\r\n"[..]).unwrap(),
             ""
         );
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn tun_health_probe_verifies_controller_state_and_dns_liveness() {
+        let controller = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let api_port = controller.local_addr().unwrap().port();
+
+        let udp_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let dns_addr = udp_dns.local_addr().unwrap();
+        let tcp_dns = TcpListener::bind(dns_addr).unwrap();
+
+        let tun_enabled = std::sync::Arc::new(AtomicBool::new(false));
+        let dns_enabled = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+
+        let tun_flag = std::sync::Arc::clone(&tun_enabled);
+        let stop_http = std::sync::Arc::clone(&stop);
+        controller.set_nonblocking(true).unwrap();
+        let http_worker = thread::spawn(move || {
+            while !stop_http.load(Ordering::Relaxed) {
+                match controller.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut req = [0u8; 512];
+                        let _ = stream.read(&mut req);
+                        let body = if tun_flag.load(Ordering::Acquire) {
+                            r#"{"tun":{"enable":true}}"#
+                        } else {
+                            r#"{"tun":{"enable":false}}"#
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let dns_flag_udp = std::sync::Arc::clone(&dns_enabled);
+        let stop_udp = std::sync::Arc::clone(&stop);
+        let _ = udp_dns.set_read_timeout(Some(Duration::from_millis(50)));
+        let udp_worker = thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            while !stop_udp.load(Ordering::Relaxed) {
+                if let Ok((n, peer)) = udp_dns.recv_from(&mut buf) {
+                    if dns_flag_udp.load(Ordering::Acquire) && n >= 12 {
+                        let mut resp = Vec::with_capacity(n + 16);
+                        resp.extend_from_slice(&buf[..2]);
+                        resp.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                        resp.extend_from_slice(&buf[12..n]);
+                        resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0, 1]);
+                        let _ = udp_dns.send_to(&resp, peer);
+                    }
+                }
+            }
+        });
+
+        let dns_flag_tcp = std::sync::Arc::clone(&dns_enabled);
+        let stop_tcp = std::sync::Arc::clone(&stop);
+        tcp_dns.set_nonblocking(true).unwrap();
+        let tcp_worker = thread::spawn(move || {
+            while !stop_tcp.load(Ordering::Relaxed) {
+                match tcp_dns.accept() {
+                    Ok((mut stream, _)) => {
+                        if !dns_flag_tcp.load(Ordering::Acquire) {
+                            drop(stream);
+                            continue;
+                        }
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut len_buf = [0u8; 2];
+                        if stream.read_exact(&mut len_buf).is_ok() {
+                            let qlen = u16::from_be_bytes(len_buf) as usize;
+                            let mut q = vec![0u8; qlen];
+                            if stream.read_exact(&mut q).is_ok() && qlen >= 12 {
+                                let mut resp = Vec::with_capacity(qlen + 16);
+                                resp.extend_from_slice(&q[..2]);
+                                resp.extend_from_slice(&[0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                                resp.extend_from_slice(&q[12..]);
+                                resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 127, 0, 0, 1]);
+                                let rlen = (resp.len() as u16).to_be_bytes();
+                                let _ = stream.write_all(&rlen);
+                                let _ = stream.write_all(&resp);
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let probe = TunHealthProbe {
+            child_id: 42,
+            api_port,
+            secret: "test-secret".to_owned(),
+            config: serde_json::json!({
+                "tun": { "enable": true },
+                "dns": { "listen": dns_addr.to_string() }
+            }),
+        };
+
+        assert_eq!(probe.verify().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        tun_enabled.store(true, Ordering::Release);
+        assert_eq!(probe.verify().unwrap_err().kind(), io::ErrorKind::AddrInUse);
+
+        dns_enabled.store(true, Ordering::Release);
+        probe.verify().unwrap();
+
+        stop.store(true, Ordering::Release);
+        let _ = http_worker.join();
+        let _ = udp_worker.join();
+        let _ = tcp_worker.join();
     }
 
     #[cfg(target_os = "linux")]

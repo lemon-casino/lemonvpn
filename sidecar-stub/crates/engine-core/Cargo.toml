@@ -27,5 +27,8 @@ smoltcp = { version = "0.12", default-features = false, features = ["std", "medi
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 rcgen = "0.13"

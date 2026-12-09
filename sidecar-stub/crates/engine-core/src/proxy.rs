@@ -195,18 +195,20 @@ fn is_local_kernel_transient(error: &io::Error) -> bool {
 }
 
 fn configure_tunnel_socket(stream: &TcpStream) -> io::Result<()> {
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     {
-        // Never use SO_RCVTIMEO / SO_SNDTIMEO on blocking Windows TCP sockets:
-        // WinSock2 cancels in-flight overlapped IRPs on timeout without rolling
-        // back partial bytes committed to afd.sys, leaving the TCP stream
-        // corrupted during large uploads over high-RTT proxies. Non-blocking IO
-        // paired with WSAPoll readiness checks preserves exact byte counts.
+        // Use non-blocking sockets paired with explicit poll / WSAPoll readiness
+        // waits across Windows, macOS, and Linux:
+        // - On Windows, blocking SO_RCVTIMEO / SO_SNDTIMEO cancels in-flight
+        //   overlapped IRPs in afd.sys without rolling back partial writes.
+        // - Across all platforms, non-blocking IO + 250ms poll slices give
+        //   identical WriteStallMonitor backpressure accounting and responsive
+        //   shutdown wakeups on duplicated descriptors.
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(None)?;
         stream.set_nonblocking(true)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
         // Periodic reads let an embedded host stop idle tunnels even when an
         // OS does not interrupt a pending recv on a duplicated socket.
@@ -216,7 +218,7 @@ fn configure_tunnel_socket(stream: &TcpStream) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn wait_socket_windows(stream: &TcpStream, write: bool, timeout: Duration) -> io::Result<()> {
+fn wait_tunnel_socket(stream: &TcpStream, write: bool, timeout: Duration) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
         WSAGetLastError, WSAPoll, POLLRDNORM, POLLWRNORM, SOCKET_ERROR, WSAPOLLFD,
@@ -230,6 +232,26 @@ fn wait_socket_windows(stream: &TcpStream, write: bool, timeout: Duration) -> io
     let rc = unsafe { WSAPoll(&mut pfd, 1, ms) };
     if rc == SOCKET_ERROR {
         return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_tunnel_socket(stream: &TcpStream, write: bool, timeout: Duration) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let mut pfd = libc::pollfd {
+        fd: stream.as_raw_fd(),
+        events: if write { libc::POLLOUT } else { libc::POLLIN },
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return Ok(());
+        }
+        return Err(err);
     }
     Ok(())
 }
@@ -696,10 +718,10 @@ impl Write for RelayWriter {
             }
             let attempt = self.stall.as_ref().map(|_| Instant::now());
             match self.inner.write(bytes) {
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     let wait_started = Instant::now();
-                    wait_socket_windows(&self.inner, true, Duration::from_millis(250))?;
+                    wait_tunnel_socket(&self.inner, true, Duration::from_millis(250))?;
                     if let Some(monitor) = self.stall.as_mut() {
                         monitor.on_blocked(wait_started.elapsed());
                     }
@@ -778,9 +800,9 @@ impl Read for Counted {
                 return Ok(0);
             }
             match self.inner.read(buf) {
-                #[cfg(windows)]
+                #[cfg(any(windows, unix))]
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
-                    wait_socket_windows(&self.inner, false, Duration::from_millis(250))?;
+                    wait_tunnel_socket(&self.inner, false, Duration::from_millis(250))?;
                     continue;
                 }
                 Err(err)

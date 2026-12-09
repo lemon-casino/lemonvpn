@@ -36,6 +36,8 @@ struct Session {
     egress: Option<crate::egress::Egress>,
     retry_at: Instant,
     recovering: Option<String>,
+    next_health: Instant,
+    health_failures: u8,
 }
 impl Session {
     fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
@@ -327,6 +329,8 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                     egress: Some(egress),
                     retry_at: Instant::now(),
                     recovering: None,
+                    next_health: Instant::now() + Duration::from_secs(2),
+                    health_failures: 0,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
             }
@@ -410,6 +414,7 @@ fn run(owner: u32) -> io::Result<()> {
         enum CoreAction {
             Restart {
                 pid: u32,
+                previous: Option<crate::managed::CoreProcess>,
                 config: Value,
             },
             Reconfigure {
@@ -437,7 +442,7 @@ fn run(owner: u32) -> io::Result<()> {
             };
             let refresh_result = egress.refresh();
             let has_routes = egress.routes.any();
-            let action = {
+            let (changed, health_work) = {
                 let mut session = SESSION.lock().unwrap();
                 let Some(s) = session
                     .as_mut()
@@ -462,19 +467,66 @@ fn run(owner: u32) -> io::Result<()> {
                     continue;
                 }
                 let alive = s.process.as_mut().is_some_and(|p| p.alive());
-                if !alive {
-                    if s.retry_at > Instant::now() {
+                let health_work = if alive && s.next_health <= Instant::now() {
+                    s.next_health = Instant::now() + Duration::from_secs(2);
+                    s.process
+                        .as_ref()
+                        .map(|process| process.health_probe(s.config.clone()))
+                } else {
+                    None
+                };
+                (changed, health_work)
+            };
+            if let Some(probe) = health_work {
+                let health = probe.verify();
+                let mut session = SESSION.lock().unwrap();
+                let Some(s) = session
+                    .as_mut()
+                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
+                else {
+                    continue;
+                };
+                if s.process.as_ref().is_some_and(|p| p.matches_probe(&probe))
+                    && s.config["dns"]["listen"].as_str() == probe.dns_listen()
+                {
+                    match health {
+                        Ok(()) => s.health_failures = 0,
+                        Err(error) => {
+                            s.health_failures = s.health_failures.saturating_add(1);
+                            if s.health_failures < 3 {
+                                s.recovering = Some(error.to_string());
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            let action = {
+                let mut session = SESSION.lock().unwrap();
+                let Some(s) = session
+                    .as_mut()
+                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
+                else {
+                    continue;
+                };
+                let alive = s.process.as_mut().is_some_and(|p| p.alive());
+                if !alive || s.health_failures >= 3 {
+                    if !alive && s.retry_at > Instant::now() {
                         s.recovering
                             .get_or_insert_with(|| "协议内核恢复中".to_owned());
                         None
                     } else {
-                        s.process.take();
                         s.retry_at = Instant::now() + Duration::from_secs(3);
+                        s.next_health = Instant::now() + Duration::from_secs(3);
                         Some(CoreAction::Restart {
                             pid,
+                            previous: s.process.take(),
                             config: s.config.clone(),
                         })
                     }
+                } else if s.health_failures != 0 {
+                    s.recovering = Some("TUN 内核健康检查失败，正在确认".to_owned());
+                    None
                 } else if changed || s.recovering.is_some() {
                     s.process.take().map(|process| CoreAction::Reconfigure {
                         pid,
@@ -487,7 +539,15 @@ fn run(owner: u32) -> io::Result<()> {
                 }
             };
             match action {
-                Some(CoreAction::Restart { pid, mut config }) => {
+                Some(CoreAction::Restart {
+                    pid,
+                    previous,
+                    mut config,
+                }) => {
+                    if let Some(mut previous) = previous {
+                        previous.terminate_failed_tun();
+                        drop(previous);
+                    }
                     let result = (|| {
                         let executable = std::env::current_exe()?;
                         let directory = executable
@@ -512,7 +572,9 @@ fn run(owner: u32) -> io::Result<()> {
                                 Ok(process) => {
                                     s.process = Some(process);
                                     s.config = config;
+                                    s.health_failures = 0;
                                     s.recovering = None;
+                                    s.next_health = Instant::now() + Duration::from_secs(2);
                                 }
                                 Err(error) => s.recovering = Some(error.to_string()),
                             }

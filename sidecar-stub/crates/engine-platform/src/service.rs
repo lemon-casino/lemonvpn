@@ -58,6 +58,8 @@ struct Session {
     config: Value,
     retry_at: Instant,
     recovery: Option<String>,
+    next_health: Instant,
+    health_failures: u8,
 }
 impl Session {
     fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
@@ -376,6 +378,8 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                     config,
                     retry_at: Instant::now(),
                     recovery: None,
+                    next_health: Instant::now() + Duration::from_secs(2),
+                    health_failures: 0,
                 });
                 Ok(json!({"ok":true,"enabled":true}))
             }
@@ -425,6 +429,8 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                     enabled = session.process.as_mut().is_some_and(|process| process.alive());
                     if !enabled {
                         recovery = Some(session.recovery.as_deref().unwrap_or("TUN 内核恢复中"));
+                    } else {
+                        recovery = session.recovery.as_deref();
                     }
                 }
                 Ok(json!({"ok":true,"enabled":enabled,"recovering":recovery,"dns_settings_version":3}))
@@ -471,6 +477,58 @@ fn run() -> io::Result<()> {
     let watcher = thread::spawn(|| {
         while !STOP.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(250));
+            let health_work = {
+                let mut session = SESSION.lock().unwrap();
+                if session.as_ref().is_some_and(
+                    |s| unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } != WAIT_TIMEOUT,
+                ) {
+                    session.take();
+                    None
+                } else if let Some(s) = session.as_mut() {
+                    let alive = s.process.as_mut().is_some_and(|process| process.alive());
+                    if alive && s.next_health <= Instant::now() && !STOP.load(Ordering::Relaxed) {
+                        s.next_health = Instant::now() + Duration::from_secs(2);
+                        s.process
+                            .as_ref()
+                            .map(|process| (s.pid, process.health_probe(s.config.clone())))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            if let Some((pid, probe)) = health_work {
+                let health = probe.verify();
+                let mut session = SESSION.lock().unwrap();
+                if let Some(s) = session.as_mut().filter(|s| {
+                    s.pid == pid
+                        && unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } == WAIT_TIMEOUT
+                        && !STOP.load(Ordering::Relaxed)
+                }) {
+                    if s.process.as_ref().is_some_and(|p| p.matches_probe(&probe))
+                        && s.config["dns"]["listen"].as_str() == probe.dns_listen()
+                    {
+                        match health {
+                            Ok(()) => {
+                                if s.health_failures != 0 {
+                                    s.health_failures = 0;
+                                    s.recovery = None;
+                                }
+                            }
+                            Err(error) => {
+                                s.health_failures = s.health_failures.saturating_add(1);
+                                if s.health_failures < 3 {
+                                    s.recovery = Some(error.to_string());
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    continue;
+                }
+            }
             let restart = {
                 let mut session = SESSION.lock().unwrap();
                 if session.as_ref().is_some_and(
@@ -479,26 +537,38 @@ fn run() -> io::Result<()> {
                     session.take();
                     None
                 } else if let Some(s) = session.as_mut() {
-                    if s.process.as_mut().is_some_and(|process| process.alive())
-                        || s.retry_at > Instant::now()
-                        || STOP.load(Ordering::Relaxed)
-                    {
+                    if STOP.load(Ordering::Relaxed) {
                         None
                     } else {
-                        s.process.take();
-                        s.retry_at = Instant::now() + Duration::from_secs(3);
-                        Some((
-                            s.pid,
-                            s.binary.clone(),
-                            s.directory.clone(),
-                            s.config.clone(),
-                        ))
+                        let alive = s.process.as_mut().is_some_and(|process| process.alive());
+                        if (!alive && s.retry_at <= Instant::now()) || s.health_failures >= 3 {
+                            let previous = s.process.take();
+                            s.retry_at = Instant::now() + Duration::from_secs(3);
+                            s.next_health = Instant::now() + Duration::from_secs(3);
+                            s.recovery = Some("TUN 内核恢复中".to_owned());
+                            Some((
+                                s.pid,
+                                previous,
+                                s.binary.clone(),
+                                s.directory.clone(),
+                                s.config.clone(),
+                            ))
+                        } else if s.health_failures != 0 {
+                            s.recovery = Some("TUN 内核健康检查失败，正在确认".to_owned());
+                            None
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
                 }
             };
-            if let Some((pid, binary, directory, mut config)) = restart {
+            if let Some((pid, previous, binary, directory, mut config)) = restart {
+                if let Some(mut previous) = previous {
+                    previous.terminate_failed_tun();
+                    drop(previous);
+                }
                 crate::windows::cleanup_stale();
                 let result = crate::tun_bridge::start_tun_core(&binary, directory, &mut config);
                 let mut cleanup_orphaned = false;
@@ -513,7 +583,9 @@ fn run() -> io::Result<()> {
                             Ok(process) => {
                                 s.process = Some(process);
                                 s.config = config;
+                                s.health_failures = 0;
                                 s.recovery = None;
+                                s.next_health = Instant::now() + Duration::from_secs(2);
                             }
                             Err(error) => s.recovery = Some(error.to_string()),
                         }
