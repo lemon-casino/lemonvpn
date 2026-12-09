@@ -47,7 +47,10 @@ impl FileTransaction {
             Self::Memberships => crate::config::source_name_valid(name),
             Self::Geodata => matches!(name, "geoip.dat" | "geosite.dat"),
             Self::NodeDeletion => {
-                name == crate::providers::STORE_FILE || crate::config::source_name_valid(name)
+                name == crate::providers::STORE_FILE
+                    || name == crate::config::routing_handoff::STORE_FILE
+                    || name == crate::geodata_updates::SETTINGS_FILE
+                    || crate::config::source_name_valid(name)
             }
         }
     }

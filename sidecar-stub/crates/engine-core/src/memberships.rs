@@ -448,7 +448,7 @@ fn names_call(names: &[String], negative: bool) -> String {
         if negative { "!" } else { "" },
         names
             .iter()
-            .map(|name| json::quoted(name))
+            .map(|name| routing_handoff::quote_dae_name(name))
             .collect::<Vec<_>>()
             .join(", ")
     )

@@ -14,15 +14,21 @@ use crate::state;
 
 #[cfg(test)]
 pub fn handle(client: TcpStream) -> io::Result<()> {
-    handle_inner(client, false, None, None, None)
+    handle_inner(client, false, None, None, None, false)
 }
-pub(crate) fn handle_local(client:TcpStream,headers:crate::admission::Permit)->io::Result<()>{handle_inner(client,false,None,None,Some(headers))}
+pub(crate) fn handle_local_with_mode(
+    client: TcpStream,
+    headers: crate::admission::Permit,
+    health_only: bool,
+) -> io::Result<()> {
+    handle_inner(client, false, None, None, Some(headers), health_only)
+}
 pub(crate) fn handle_lan(
     client: TcpStream,
     auth: Option<&crate::lan::Credentials>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
-    handle_inner(client, true, auth, Some(stop), None)
+    handle_inner(client, true, auth, Some(stop), None, false)
 }
 fn handle_inner(
     mut client: TcpStream,
@@ -30,6 +36,7 @@ fn handle_inner(
     auth: Option<&crate::lan::Credentials>,
     stop: Option<&std::sync::atomic::AtomicBool>,
     headers_permit: Option<crate::admission::Permit>,
+    health_only: bool,
 ) -> io::Result<()> {
     let headers = proxy::read_headers(&mut client)?;
     drop(headers_permit);
@@ -75,6 +82,9 @@ fn handle_inner(
             Ok(()) => respond(&mut client, 200, r#"{"ready":true}"#),
             Err(_) => respond(&mut client, 503, r#"{"ready":false}"#),
         };
+    }
+    if health_only {
+        return respond(&mut client, 503, r#"{"error":"connection_limit"}"#);
     }
     let management = !lan && target.starts_with('/');
     let streaming = management && method == "GET" && matches!(path, "/api/v1/logs" | "/api/v1/events");
@@ -494,5 +504,38 @@ mod tests {
         let foreign = "GET /api/v1/runtime HTTP/1.1\r\nOrigin: https://example.com\r\n\r\n";
         assert_eq!(cors_headers(foreign), "");
         assert_eq!(cors_headers("GET /api/v1/runtime HTTP/1.1\r\n\r\n"), "");
+    }
+
+    #[test]
+    fn health_only_fallback_serves_health_and_rejects_other_requests() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let run_one = |raw_req: &'static [u8]| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let worker = std::thread::spawn(move || {
+                let (server_stream, _) = listener.accept().unwrap();
+                let permit = crate::admission::health_fallback().unwrap();
+                super::handle_local_with_mode(server_stream, permit, true).unwrap();
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(raw_req).unwrap();
+            let mut out = String::new();
+            client.read_to_string(&mut out).unwrap();
+            worker.join().unwrap();
+            out
+        };
+
+        let ok = run_one(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "unexpected response: {ok}");
+        assert!(ok.contains("\"instance\":\"lemonvpn-"));
+
+        let limited = run_one(b"GET /api/v1/runtime HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(
+            limited.starts_with("HTTP/1.1 503"),
+            "expected 503 connection_limit, got: {limited}"
+        );
+        assert!(limited.contains("\"connection_limit\""));
     }
 }

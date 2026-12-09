@@ -79,6 +79,67 @@ pub fn handle(
         ("POST", "/api/v1/rules/runtime/remove") => {
             return match crate::rules_runtime::removal::remove(&body){Ok(value)=>http::respond_with(&mut client,200,&value.to_string(),&format!("{CACHE_HEADERS}{cors}")),Err(e)=>error(&mut client,409,"resource_remove_failed",&e,cors)};
         }
+        ("GET", "/api/v1/rules/runtime/removal-plan") => {
+            let kind = param(query, "kind").unwrap_or("provider");
+            let id = url::form_urlencoded::parse(query.as_bytes())
+                .find(|(k, _)| k == "id")
+                .map(|(_, v)| v.into_owned())
+                .unwrap_or_default();
+            let result = if kind == "node" {
+                config::node_removal_plan(&id)
+            } else {
+                config::provider_removal_plan(&id)
+            };
+            return match result {
+                Ok(body) => http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}")),
+                Err((status, code, message)) => error(&mut client, status, code, &message, cors),
+            };
+        }
+        ("POST", "/api/v1/rules/runtime/remove-source") => {
+            let parsed: serde_json::Value = match serde_json::from_str(&body) {
+                Ok(v) => v,
+                Err(_) => return error(&mut client, 400, "invalid_request", "请求不是 JSON", cors),
+            };
+            let is_node = parsed.get("target_kind").and_then(|v| v.as_str()) == Some("node");
+            let Some(id) = parsed.get("target_id").and_then(|v| v.as_str()).map(str::to_owned) else {
+                return error(&mut client, 400, "invalid_request", "缺少 target_id", cors);
+            };
+            let mut forwarded = parsed;
+            if let Some(obj) = forwarded.as_object_mut() {
+                obj.remove("target_kind");
+                obj.remove("target_id");
+            }
+            let forwarded_body = forwarded.to_string();
+            let result = if is_node {
+                config::remove_managed_node_with_plan(&id, &forwarded_body)
+            } else {
+                config::remove_managed_provider_with_plan(&id, &forwarded_body)
+            };
+            return match result {
+                Ok(body) => http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}")),
+                Err((status, code, message)) => error(&mut client, status, code, &message, cors),
+            };
+        }
+        ("GET", "/api/v1/routing/handoff") | ("GET", "/api/v1/rules/runtime/handoff") => {
+            return http::respond_with(
+                &mut client,
+                200,
+                &config::routing_handoff::status_json(),
+                &format!("{CACHE_HEADERS}{cors}"),
+            );
+        }
+        ("POST", "/api/v1/routing/handoff/apply") | ("POST", "/api/v1/rules/runtime/handoff/apply") => {
+            return match config::routing_handoff::apply_handoff(&body) {
+                Ok(body) => http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}")),
+                Err(failure) => error(&mut client, failure.status, failure.code, &failure.message, cors),
+            };
+        }
+        ("DELETE", "/api/v1/routing/handoff") | ("DELETE", "/api/v1/rules/runtime/handoff") => {
+            return match config::routing_handoff::dismiss(&body) {
+                Ok(body) => http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}")),
+                Err(failure) => error(&mut client, failure.status, failure.code, &failure.message, cors),
+            };
+        }
         ("GET", "/api/v1/geodata/categories") => {
             let search=url::form_urlencoded::parse(query.as_bytes()).find(|(k,_)|k=="q").map(|(_,v)|v.into_owned()).unwrap_or_default();
             return match crate::geodata::categories(param(query,"kind").unwrap_or("geosite"),&search,number(query,"offset").ok().flatten().unwrap_or(0).min(10000) as usize){Ok(value)=>http::respond_with(&mut client,200,&value.to_string(),&format!("{CACHE_HEADERS}{cors}")),Err(e)=>error(&mut client,422,"geodata_unavailable",&e,cors)};
@@ -386,6 +447,16 @@ pub fn handle(
                 Err((status, code, message)) => error(&mut client, status, code, &message, cors),
             };
         }
+        ("POST", path) if path.starts_with("/api/v1/providers/") && path.ends_with("/remove") => {
+            let id = &path["/api/v1/providers/".len()..path.len() - "/remove".len()];
+            let id = share::percent_decode(id);
+            return match config::remove_managed_provider_with_plan(&id, &body) {
+                Ok(body) => {
+                    http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}"))
+                }
+                Err((status, code, message)) => error(&mut client, status, code, &message, cors),
+            };
+        }
         ("DELETE", path) if path.starts_with("/api/v1/providers/") => {
             let id = share::percent_decode(&path["/api/v1/providers/".len()..]);
             return match config::delete_managed_provider(&id) {
@@ -448,6 +519,15 @@ pub fn handle(
                     &failure.message,
                     cors,
                 ),
+            };
+        }
+        ("POST", path) if path.starts_with("/api/v1/nodes/") && path.ends_with("/remove") => {
+            let id = share::percent_decode(&path["/api/v1/nodes/".len()..path.len() - "/remove".len()]);
+            return match config::remove_managed_node_with_plan(&id, &body) {
+                Ok(body) => {
+                    http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}"))
+                }
+                Err((status, code, message)) => error(&mut client, status, code, &message, cors),
             };
         }
         ("DELETE", path) if path.starts_with("/api/v1/nodes/") => {
@@ -616,6 +696,17 @@ pub fn handle(
                 }
             }
         }
+        path if path.starts_with("/api/v1/providers/") && path.ends_with("/removal-plan") => {
+            let id = share::percent_decode(
+                &path["/api/v1/providers/".len()..path.len() - "/removal-plan".len()],
+            );
+            match config::provider_removal_plan(&id) {
+                Ok(body) => body,
+                Err((status, code, message)) => {
+                    return error(&mut client, status, code, &message, cors)
+                }
+            }
+        }
         path if path.starts_with("/api/v1/providers/") && path.ends_with("/settings") => {
             let id = share::percent_decode(
                 &path["/api/v1/providers/".len()..path.len() - "/settings".len()],
@@ -687,6 +778,17 @@ pub fn handle(
                         "this engine has no such source",
                         cors,
                     )
+                }
+            }
+        }
+        path if path.starts_with("/api/v1/nodes/") && path.ends_with("/removal-plan") => {
+            let id = share::percent_decode(
+                &path["/api/v1/nodes/".len()..path.len() - "/removal-plan".len()],
+            );
+            match config::node_removal_plan(&id) {
+                Ok(body) => body,
+                Err((status, code, message)) => {
+                    return error(&mut client, status, code, &message, cors)
                 }
             }
         }
@@ -781,7 +883,7 @@ fn version() -> String {
 
 fn capabilities() -> String {
     format!(
-        r#"{{"observed_at":"{observed}","profiles":["base"],"limits":{{"max_request_target_bytes":8192,"max_header_bytes":16384,"max_json_body_bytes":1048576}},"resources":{{"runtime":{{"available":true}},"traffic_history":{{"available":true,"max_window_seconds":{window},"max_points":{points}}},"desktop":{{"available":true}},"datapath":{{"available":true,"kinds":["userspace"],"details":[]}},"connections":{{"available":true,"can_close":true,"max_bulk_close":1000}},"config":{{"available":true,"writable":true,"create":true,"max_bytes":{max_bytes},"max_sources":4}},"config_validate":{{"available":true,"modes":["syntax","full"],"max_bytes":{max_bytes},"max_sources":4}},"runtime_memory":{{"available":true,"metrics":["process.rss_bytes"]}},"runtime_outbounds":{{"available":true}},"memory_history":{{"available":true,"max_window_seconds":{window},"max_points":{points}}},"rules":{{"available":true,"max_rules":{max_bytes}}},"flows":{{"available":true,"recording":"{flow_recording}","scopes":["userspace_tcp","userspace_udp"],"max_flows":{max_flows},"max_steps_per_flow":1,"retention_seconds":{retention},"snapshot_ttl_seconds":30,"max_page_size":1000}},"nodes":{{"available":true,"can_manage":true}},"x-rule-management":{{"available":true,"reset":true,"reorder":true}},"x-hot-apply":{hot_apply},"x-lan-sharing":{{"available":true,"hot_apply":true,"protocols":["http","socks5"],"tcp_only":false,"udp_associate":true,"private_ipv4_only":true}},"x-dns-settings":{{"available":true,"hot_apply":true,"version":3}},"x-dns-listener":{{"available":true,"hot_apply":true,"protocols":["udp","tcp"]}},"x-rules-runtime":{{"available":true,"version":1,"max_json_body_bytes":33554432,"formats":["yaml","text","mrs"],"dns_protocols":["udp","tcp","tls","https"],"atomic":true,"fakeip_projection":true}},"x-proxy-chain":{{"available":true,"max_hops":8,"front_groups":true,"exit_groups":true,"traffic_activity":true,"preview":true,"network_preview":false}},"x-node-management":{{"subscription_delete":true,"persistent_delete":true}},"x-group-management":{{"delete":true,"replace_references":true,"atomic":true}},"x-node-membership":{{"available":true,"atomic":true,"batch":true,"max_batch_nodes":256}},{tun},{providers},"groups":{{"available":true,"config_patch":true,"selection":true,"max_patch_operations":16}},{dns},{probes},"routing_trace":{{"available":true,"resolve_modes":["none","live"]}},"runtime_settings":{{"available":true,"fields":["record_flows","record_logs","record_dns_log","log.level","dns_log.max_records","flows.max_flows","flows.retention_seconds","geodata"]}},"geodata":{{"available":true,"assets":["geoip","geosite"],"can_update":true,"configurable_sources":true,"max_urls":4,"checksum":"sha256sum","interval_hours":{{"min":1,"max":168,"default":24}},"lifecycle":{{"file_values":"start","overrides_persist":true}}}},"dns_rules":{{"available":true,"max_rules":64}},"reload":{{"available":true}},"suspend":{{"available":true}},"resume":{{"available":true}},"events":{events},"logs":{logs}}}}}"#,
+        r#"{{"observed_at":"{observed}","profiles":["base"],"limits":{{"max_request_target_bytes":8192,"max_header_bytes":16384,"max_json_body_bytes":1048576}},"resources":{{"runtime":{{"available":true}},"traffic_history":{{"available":true,"max_window_seconds":{window},"max_points":{points}}},"desktop":{{"available":true}},"datapath":{{"available":true,"kinds":["userspace"],"details":[]}},"connections":{{"available":true,"can_close":true,"max_bulk_close":1000}},"config":{{"available":true,"writable":true,"create":true,"max_bytes":{max_bytes},"max_sources":4}},"config_validate":{{"available":true,"modes":["syntax","full"],"max_bytes":{max_bytes},"max_sources":4}},"runtime_memory":{{"available":true,"metrics":["process.rss_bytes"]}},"runtime_outbounds":{{"available":true}},"memory_history":{{"available":true,"max_window_seconds":{window},"max_points":{points}}},"rules":{{"available":true,"max_rules":{max_bytes}}},"flows":{{"available":true,"recording":"{flow_recording}","scopes":["userspace_tcp","userspace_udp"],"max_flows":{max_flows},"max_steps_per_flow":1,"retention_seconds":{retention},"snapshot_ttl_seconds":30,"max_page_size":1000}},"nodes":{{"available":true,"can_manage":true}},"x-rule-management":{{"available":true,"reset":true,"reorder":true}},"x-hot-apply":{hot_apply},"x-lan-sharing":{{"available":true,"hot_apply":true,"protocols":["http","socks5"],"tcp_only":false,"udp_associate":true,"private_ipv4_only":true}},"x-dns-settings":{{"available":true,"hot_apply":true,"version":3}},"x-dns-listener":{{"available":true,"hot_apply":true,"protocols":["udp","tcp"]}},"x-rules-runtime":{{"available":true,"version":1,"max_json_body_bytes":33554432,"formats":["yaml","text","mrs"],"dns_protocols":["udp","tcp","tls","https"],"atomic":true,"fakeip_projection":true}},"x-proxy-chain":{{"available":true,"max_hops":8,"front_groups":true,"exit_groups":true,"traffic_activity":true,"preview":true,"network_preview":false}},"x-node-management":{{"subscription_delete":true,"persistent_delete":true,"removal_plan":true,"routing_handoff":true}},"x-group-management":{{"delete":true,"replace_references":true,"atomic":true,"routing_handoff":true}},"x-node-membership":{{"available":true,"atomic":true,"batch":true,"max_batch_nodes":256}},{tun},{providers},"groups":{{"available":true,"config_patch":true,"selection":true,"max_patch_operations":16}},{dns},{probes},"routing_trace":{{"available":true,"resolve_modes":["none","live"]}},"runtime_settings":{{"available":true,"fields":["record_flows","record_logs","record_dns_log","log.level","dns_log.max_records","flows.max_flows","flows.retention_seconds","geodata"]}},"geodata":{{"available":true,"assets":["geoip","geosite"],"can_update":true,"configurable_sources":true,"max_urls":4,"checksum":"sha256sum","interval_hours":{{"min":1,"max":168,"default":24}},"lifecycle":{{"file_values":"start","overrides_persist":true}}}},"dns_rules":{{"available":true,"max_rules":64}},"reload":{{"available":true}},"suspend":{{"available":true}},"resume":{{"available":true}},"events":{events},"logs":{logs}}}}}"#,
         hot_apply = crate::compat::hot_apply_json(),
         observed = state::iso8601(SystemTime::now()),
         window = state::WINDOW_SECONDS,

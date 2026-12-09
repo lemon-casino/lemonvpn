@@ -5,6 +5,7 @@ static PROXIES: AtomicUsize = AtomicUsize::new(0);
 static HEADERS: AtomicUsize = AtomicUsize::new(0);
 static API: AtomicUsize = AtomicUsize::new(0);
 static LOG_STREAMS: AtomicUsize = AtomicUsize::new(0);
+static HEALTH_FALLBACK: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Permit(&'static AtomicUsize);
 impl Drop for Permit {
     fn drop(&mut self) {
@@ -39,4 +40,8 @@ pub(crate) fn api() -> Option<Permit> {
 
 pub(crate) fn log_stream() -> Option<Permit> {
     take(&LOG_STREAMS, 16)
+}
+
+pub(crate) fn health_fallback() -> Option<Permit> {
+    take(&HEALTH_FALLBACK, 16)
 }

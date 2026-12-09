@@ -363,7 +363,7 @@ fn once(
         .iter()
         .map(|(k, v)| format!("{k}: {v}\r\n"))
         .collect::<String>();
-    let request=format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n{extra}\r\n");
+    let request=format!("GET {target} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nAccept-Encoding: gzip, deflate, zstd, identity\r\nConnection: close\r\n{extra}\r\n");
     let mut response = if crate::io_budget::scoped() {
         exchange_http(
             crate::io_budget::Stream(socket),
@@ -518,10 +518,8 @@ fn read_response(stream: &mut dyn Read, max_bytes: usize) -> Result<Response, Fa
         if chunked && length.is_some() {
             return Err(Failure::invalid("下载响应长度与分块编码冲突"));
         }
-        if header("content-encoding").any(|v| !v.eq_ignore_ascii_case("identity")) {
-            return Err(Failure::invalid("服务器返回了未请求的压缩下载内容"));
-        }
-        let body = if matches!(status, 204 | 304) {
+        let content_encodings = header("content-encoding").collect::<Vec<_>>();
+        let raw_body = if matches!(status, 204 | 304) {
             Vec::new()
         } else if chunked {
             read_chunked(stream, max_bytes)?
@@ -549,6 +547,11 @@ fn read_response(stream: &mut dyn Read, max_bytes: usize) -> Result<Response, Fa
             }
             body
         };
+        let body = if raw_body.is_empty() || content_encodings.is_empty() {
+            raw_body
+        } else {
+            decode_content_encoding(raw_body, &content_encodings, max_bytes)?
+        };
         return Ok(Response {
             status,
             headers,
@@ -559,6 +562,66 @@ fn read_response(stream: &mut dyn Read, max_bytes: usize) -> Result<Response, Fa
     }
     Err(Failure::invalid("下载服务器返回过多临时响应"))
 }
+fn read_bounded_decoder(
+    decoder: impl Read,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, Failure> {
+    let mut out = Vec::new();
+    decoder
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| Failure::invalid(format!("解压 {label} 下载内容失败：{e}")))?;
+    if out.len() > max_bytes {
+        return Err(Failure::invalid(format!(
+            "下载内容超过 {max_bytes} 字节上限"
+        )));
+    }
+    Ok(out)
+}
+
+fn decode_content_encoding(
+    mut body: Vec<u8>,
+    encodings: &[&str],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Failure> {
+    let codings: Vec<&str> = encodings
+        .iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("identity"))
+        .collect();
+    for coding in codings.into_iter().rev() {
+        body = match coding.to_ascii_lowercase().as_str() {
+            "gzip" | "x-gzip" => {
+                read_bounded_decoder(flate2::read::MultiGzDecoder::new(&body[..]), max_bytes, "gzip")?
+            }
+            "deflate" => match read_bounded_decoder(
+                flate2::read::ZlibDecoder::new(&body[..]),
+                max_bytes,
+                "deflate",
+            ) {
+                Ok(decoded) => decoded,
+                Err(err) if err.message.contains("上限") => return Err(err),
+                Err(_) => read_bounded_decoder(
+                    flate2::read::DeflateDecoder::new(&body[..]),
+                    max_bytes,
+                    "deflate",
+                )?,
+            },
+            "zstd" => {
+                let decoder = zstd::stream::read::Decoder::new(&body[..])
+                    .map_err(|e| Failure::invalid(format!("解压 zstd 下载内容失败：{e}")))?;
+                read_bounded_decoder(decoder, max_bytes, "zstd")?
+            }
+            other => {
+                return Err(Failure::invalid(format!("不支持的下载压缩编码：{other}")));
+            }
+        };
+    }
+    Ok(body)
+}
+
 fn read_chunked(stream: &mut dyn Read, max_bytes: usize) -> Result<Vec<u8>, Failure> {
     let mut body = Vec::new();
     loop {
@@ -689,5 +752,42 @@ mod tests {
         server.join().unwrap();
         downloader.join().unwrap();
         assert_eq!(outcome.unwrap().as_deref(), Some("下载已取消"));
+    }
+
+    #[test]
+    fn decompresses_gzip_and_deflate_subscription_bodies() {
+        use flate2::{write::GzEncoder, Compression};
+        let payload = crate::base64::encode(
+            b"vless://11111111-2222-3333-4444-555555555555@example.com:443#GzipNode\n",
+        );
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload.as_bytes()).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/sub", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\n\r\n",
+                compressed.len()
+            );
+            socket.write_all(header.as_bytes()).unwrap();
+            socket.write_all(&compressed).unwrap();
+        });
+
+        let response = get(&url, "LemonVPN/0.1", 65536).unwrap();
+        server.join().unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, payload.as_bytes());
+        let shares = crate::share::parse_subscription(&String::from_utf8(response.body).unwrap()).unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].name.as_deref(), Some("GzipNode"));
     }
 }

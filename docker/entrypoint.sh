@@ -105,7 +105,7 @@ add_lan_exclusions() {
         lo|docker*|br-*|veth*|virbr*|tun*|LemonVPN) continue ;;
       esac
       [[ "$cidr" == */* ]] || continue
-      [[ "$cidr" == fe80::* ]] && continue
+      [[ "$cidr" == fe80::* || "$cidr" == 169.254.* ]] && continue
       add_physical_route_rule "$family" "$cidr" "$iface" || return 1
     done < <(ip -o "$family" route show table main scope link 2>/dev/null | \
       awk '{iface=""; for (i=2; i<NF; i++) if ($i=="dev") {iface=$(i+1); break} if (iface != "" && $1 != "default") print iface, $1}')
@@ -353,13 +353,32 @@ start_engine() {
 }
 
 enable_tun() {
-  local response
-  response="$(curl -sS --noproxy '*' --max-time 20 -X POST -H 'Content-Type: application/json' \
-    -d '{"enabled":true}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set")" || response=""
-  if [[ "$response" == *'"enabled":true'* ]]; then
-    log "TUN enabled."
-    return 0
-  fi
+  local response wait_seconds="${LEMONVPN_TUN_WAIT_SECONDS:-45}"
+  [[ "$wait_seconds" =~ ^[0-9]+$ ]] || wait_seconds=45
+  local deadline=$((SECONDS + wait_seconds)) waited=0
+  while true; do
+    response="$(curl -sS --noproxy '*' --max-time 20 -X POST -H 'Content-Type: application/json' \
+      -d '{"enabled":true}' "http://127.0.0.1:$ENGINE_PORT/api/v1/tun/set")" || response=""
+    if [[ "$response" == *'"enabled":true'* ]]; then
+      if (( waited )) && [[ "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]]; then
+        add_lan_exclusions || true
+      fi
+      log "TUN enabled."
+      return 0
+    fi
+    if [[ "$response" == *'出口暂不可用'* ]] && (( SECONDS < deadline )); then
+      if (( ! waited )); then
+        waited=1
+        log "Waiting up to ${wait_seconds}s for host default route before enabling TUN..."
+      fi
+      sleep 1
+      if [[ "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]]; then
+        add_lan_exclusions || true
+      fi
+      continue
+    fi
+    break
+  done
   log "TUN enable failed: ${response:-no response}"
   return 1
 }
@@ -428,9 +447,12 @@ watch_services() {
   # which runs normal owned-process cleanup before the restart policy applies.
   # This background subshell must not inherit the supervisor's EXIT trap.
   trap - EXIT TERM INT
-  local failures=0
+  local failures=0 max_failures=6
   while kill -0 "$ENGINE_PID" 2>/dev/null; do
     sleep 10
+    if [[ "${LEMONVPN_TUN:-0}" == 1 && "${LEMONVPN_TUN_EXCLUDE_LAN:-1}" == 1 ]]; then
+      add_lan_exclusions || true
+    fi
     if [[ -f "$RUN_DIR/gateway-required" ]] &&
       ! timeout 2 /usr/local/bin/lemonvpn-tun-forward check "$SERVICE_DIR/runtime"; then
       log "Gateway forwarding rules need reconciliation."
@@ -442,9 +464,9 @@ watch_services() {
       failures=0
     else
       failures=$((failures + 1))
-      log "Local service health check failed $failures/3."
+      log "Local service health check failed $failures/$max_failures."
       [[ -z "$check_output" ]] || printf '%s\n' "$check_output" >&2
-      if (( failures >= 3 )); then
+      if (( failures >= max_failures )); then
         log "A required service is unavailable; requesting container recovery."
         return 1
       fi

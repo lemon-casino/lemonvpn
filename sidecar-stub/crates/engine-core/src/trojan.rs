@@ -35,7 +35,7 @@ pub fn trojan(
     if share.protocol != "trojan" {
         return Err(invalid("节点分享链接不是 Trojan"));
     }
-    let params = share::query_params(query_of(link));
+    let params = share::query_params(query_of(&share.link));
     let transport = params.get("type").map(String::as_str).unwrap_or("tcp");
     if !matches!(transport, "" | "tcp" | "raw") {
         return Err(invalid(format!("Trojan 传输层 `{transport}` 尚未实现")));
@@ -72,7 +72,8 @@ pub fn trojan(
         .unwrap_or(node_hostname);
     let insecure = params
         .get("allowinsecure")
-        .is_some_and(|value| value == "1" || value == "true");
+        .or_else(|| params.get("insecure"))
+        .is_some_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true"));
     let mut stream = tls::connect(sock, sni, insecure)?;
     stream.write_all(&request)?;
     stream.flush()?;

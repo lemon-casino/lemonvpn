@@ -959,7 +959,7 @@ pub(crate) fn protocol_health() -> io::Result<()> {
     PROTOCOL_HEALTH_REQUESTED.store(true, Ordering::Release);
     let mut running = false;
     for slot in [&BACKEND, &BACKEND_V6] {
-        let guard = try_lock_briefly(slot, Duration::from_millis(500))
+        let guard = try_lock_briefly(slot, Duration::from_millis(1500))
             .ok_or_else(|| io::Error::other("协议内核正在更新"))?;
         if let Some(backend) = guard.as_ref() {
             if backend.process.is_none() || backend.failures != 0 {
@@ -968,7 +968,13 @@ pub(crate) fn protocol_health() -> io::Result<()> {
             running = true;
         }
     }
-    if running { Ok(()) } else { Err(io::Error::other("协议内核正在启动")) }
+    if running {
+        return Ok(());
+    }
+    if managed::egress_families() == Some([false, false]) {
+        return Ok(());
+    }
+    listener_rendered(None).map(|_| ())
 }
 
 pub(crate) fn enable_tun() -> io::Result<()> {
@@ -1044,7 +1050,7 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
     {
         let bytes = crate::base64::decode(data).ok_or_else(|| io::Error::other("节点编码无效"))?;
         serde_json::from_slice(&bytes).map_err(|_| io::Error::other("节点参数无效"))?
-    } else if node.protocol == "socks5" {
+    } else if node.protocol == "socks5" && (node.username.is_some() || node.password.is_some() || node.link.is_none()) {
         let mut value = json!({"type":"socks5","server":node.host,"port":node.port,"udp":true});
         if let Some(user) = &node.username {
             value["username"] = user.clone().into();
@@ -1077,9 +1083,15 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
     result.as_object_mut().unwrap().remove("_lemonvpn_addresses");
     result.as_object_mut().unwrap().remove("_lemonvpn_tls_addresses");
     if result.get("tls").and_then(Value::as_bool) == Some(true)
-        || matches!(node.protocol.as_str(), "trojan" | "hysteria" | "hysteria2" | "tuic")
+        || matches!(
+            node.protocol.as_str(),
+            "trojan" | "hysteria" | "hysteria2" | "tuic" | "anytls"
+        )
     {
-        let sni_key = if matches!(node.protocol.as_str(), "hysteria" | "hysteria2" | "tuic") {
+        let sni_key = if matches!(
+            node.protocol.as_str(),
+            "hysteria" | "hysteria2" | "tuic" | "anytls"
+        ) {
             "sni"
         } else {
             "servername"
@@ -1092,6 +1104,7 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
             result[sni_key] = node.host.clone().into();
         }
     }
+    preserve_http_host_before_ip_pin(&mut result, &node.host);
     if let Some(address) = address {
         // This Mihomo adapter derives its TLS server name from server itself.
         if !tls_socks(&result) || node.host.parse::<std::net::IpAddr>().is_ok() {
@@ -1103,64 +1116,255 @@ fn render_node(node: &config::Node, address: Option<&str>) -> io::Result<Value> 
     Ok(result)
 }
 
-fn render_share(link: &str) -> io::Result<Value> {
-    let share = crate::share::parse(link).map_err(io::Error::other)?;
+/// Before `server` is rewritten to a resolved IP or `endpoint-<sha256>.invalid`,
+/// preserve the original domain name as the HTTP/WebSocket `Host` header whenever
+/// the link omitted an explicit `Host`.
+fn preserve_http_host_before_ip_pin(result: &mut Value, node_host: &str) {
+    let fallback_host = result
+        .get("servername")
+        .or_else(|| result.get("sni"))
+        .and_then(Value::as_str)
+        .filter(|h| !h.is_empty() && h.parse::<std::net::IpAddr>().is_err())
+        .or_else(|| {
+            (!node_host.is_empty() && node_host.parse::<std::net::IpAddr>().is_err())
+                .then_some(node_host)
+        })
+        .map(str::to_owned);
+    let Some(http_host) = fallback_host else {
+        return;
+    };
+    match result.get("network").and_then(Value::as_str) {
+        Some("ws") => {
+            let has_host = result
+                .get("ws-opts")
+                .and_then(|opts| opts.get("headers"))
+                .and_then(Value::as_object)
+                .is_some_and(|headers| {
+                    headers
+                        .iter()
+                        .any(|(k, v)| k.eq_ignore_ascii_case("host") && v.as_str().is_some_and(|s| !s.is_empty()))
+                });
+            if !has_host {
+                if !result.get("ws-opts").is_some_and(Value::is_object) {
+                    result["ws-opts"] = json!({"path": "/"});
+                }
+                if !result["ws-opts"].get("headers").is_some_and(Value::is_object) {
+                    result["ws-opts"]["headers"] = json!({});
+                }
+                result["ws-opts"]["headers"]["Host"] = Value::String(http_host.clone());
+            }
+        }
+        Some("http") => {
+            let has_host = result
+                .get("http-opts")
+                .and_then(|opts| opts.get("headers"))
+                .and_then(Value::as_object)
+                .is_some_and(|headers| {
+                    headers.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("host")
+                            && v.as_array()
+                                .is_some_and(|arr| arr.iter().any(|item| item.as_str().is_some_and(|s| !s.is_empty())))
+                    })
+                });
+            if !has_host {
+                if !result.get("http-opts").is_some_and(Value::is_object) {
+                    result["http-opts"] = json!({"path": ["/"]});
+                }
+                if !result["http-opts"].get("headers").is_some_and(Value::is_object) {
+                    result["http-opts"]["headers"] = json!({});
+                }
+                result["http-opts"]["headers"]["Host"] = json!([http_host]);
+            }
+        }
+        Some("h2") => {
+            let has_host = result
+                .get("h2-opts")
+                .and_then(|opts| opts.get("host"))
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|item| item.as_str().is_some_and(|s| !s.is_empty())));
+            if !has_host {
+                if !result.get("h2-opts").is_some_and(Value::is_object) {
+                    result["h2-opts"] = json!({"path": "/"});
+                }
+                result["h2-opts"]["host"] = json!([http_host]);
+            }
+        }
+        Some("xhttp") => {
+            let has_host = result
+                .get("xhttp-opts")
+                .and_then(|opts| opts.get("host"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if !has_host {
+                if !result.get("xhttp-opts").is_some_and(Value::is_object) {
+                    result["xhttp-opts"] = json!({"path": "/"});
+                }
+                result["xhttp-opts"]["host"] = Value::String(http_host.clone());
+            }
+        }
+        _ => {}
+    }
+    if result.get("type").and_then(Value::as_str) == Some("ss")
+        && matches!(
+            result.get("plugin").and_then(Value::as_str),
+            Some("obfs" | "v2ray-plugin")
+        )
+    {
+        let has_host = result
+            .get("plugin-opts")
+            .and_then(|opts| opts.get("host"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        if !has_host {
+            if !result.get("plugin-opts").is_some_and(Value::is_object) {
+                result["plugin-opts"] = json!({});
+            }
+            result["plugin-opts"]["host"] = Value::String(http_host);
+        }
+    }
+}
+
+fn vmess_json_bool(value: &Value, key: &str) -> Option<bool> {
+    let field = value.get(key)?;
+    if let Some(b) = field.as_bool() {
+        return Some(b);
+    }
+    if let Some(n) = field.as_i64() {
+        return Some(n != 0);
+    }
+    let text = field.as_str()?.trim().to_ascii_lowercase();
+    match text.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn render_share(raw_link: &str) -> io::Result<Value> {
+    let share = crate::share::parse(raw_link).map_err(io::Error::other)?;
+    if let Some(data) = share.link.strip_prefix("mihomo://") {
+        let bytes = crate::base64::decode(data).ok_or_else(|| io::Error::other("节点编码无效"))?;
+        return serde_json::from_slice(&bytes).map_err(|_| io::Error::other("节点参数无效"));
+    }
+    let link = share.link.as_str();
     let query = link
         .split_once('?')
         .map(|(_, v)| v.split('#').next().unwrap_or(""))
         .unwrap_or("");
     let params = crate::share::query_params(query);
-    let get = |key: &str| params.get(key).map(String::as_str).unwrap_or("");
+    let get = |key: &str| {
+        params
+            .get(&key.to_ascii_lowercase())
+            .map(String::as_str)
+            .unwrap_or("")
+    };
     let mut n = json!({"type":share.protocol,"server":share.host,"port":share.port,"udp":true});
+    let mut vmess_skip_verify = false;
     match share.protocol.as_str() {
         "vless" => {
             n["uuid"] = share.secret.into();
-            if !get("flow").is_empty() {
-                n["flow"] = get("flow").into();
+            let flow = get("flow");
+            if !flow.is_empty() && !flow.eq_ignore_ascii_case("none") {
+                n["flow"] = flow.into();
             }
             if !get("encryption").is_empty() {
                 n["encryption"] = get("encryption").into();
             }
-            n["packet-encoding"] = get("packetEncoding").into();
+            if !get("packetEncoding").is_empty() {
+                n["packet-encoding"] = get("packetEncoding").into();
+            }
         }
         "vmess" => {
-            let data = link
-                .strip_prefix("vmess://")
-                .unwrap()
-                .split('#')
-                .next()
-                .unwrap();
-            let bytes =
-                crate::base64::decode(data).ok_or_else(|| io::Error::other("VMess 编码无效"))?;
-            let value: Value =
-                serde_json::from_slice(&bytes).map_err(|_| io::Error::other("VMess 参数无效"))?;
-            let text = |key: &str| value.get(key).and_then(Value::as_str).unwrap_or("");
+            let (_, rest) = link
+                .split_once("://")
+                .ok_or_else(|| io::Error::other("VMess 编码无效"))?;
+            let (data, _, _) = crate::share::split_opaque_link(rest);
+            let mut bytes = crate::base64::decode_flexible(data)
+                .or_else(|| crate::base64::decode_flexible(data.trim_end_matches('/')))
+                .ok_or_else(|| io::Error::other("VMess 编码无效"))?;
+            while bytes.last() == Some(&0) {
+                bytes.pop();
+            }
+            let text_body = String::from_utf8_lossy(&bytes);
+            let value: Value = serde_json::from_str(text_body.trim())
+                .map_err(|_| io::Error::other("VMess 参数无效"))?;
+            let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::trim).unwrap_or("");
             n["uuid"] = share.secret.clone().into();
             n["alterId"] = value
                 .get("aid")
-                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
+                .or_else(|| value.get("alterId"))
+                .and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()))
                 .unwrap_or(0)
                 .into();
-            n["cipher"] = if text("scy").is_empty() {
-                "auto"
-            } else {
+            let cipher = if !text("scy").is_empty() {
                 text("scy")
-            }
-            .into();
-            transport(
+            } else if !text("security").is_empty() {
+                text("security")
+            } else {
+                "auto"
+            };
+            n["cipher"] = cipher.into();
+            let net = text("net");
+            let typ = text("type");
+            let effective_net = if (net.is_empty()
+                || net.eq_ignore_ascii_case("tcp")
+                || net.eq_ignore_ascii_case("raw"))
+                && typ.eq_ignore_ascii_case("http")
+            {
+                "http"
+            } else {
+                net
+            };
+            let service = if !text("serviceName").is_empty() {
+                text("serviceName")
+            } else {
+                text("path")
+            };
+            let mode = if !text("mode").is_empty() {
+                text("mode")
+            } else {
+                typ
+            };
+            transport_with_mode(
                 &mut n,
-                if text("net") == "tcp" && text("type") == "http" {
-                    "http"
-                } else {
-                    text("net")
-                },
+                effective_net,
                 text("path"),
                 text("host"),
-                text("path"),
+                service,
+                mode,
             )?;
             if !text("fp").is_empty() {
                 n["client-fingerprint"] = text("fp").into();
             }
+            if let Some(alpn_val) = value.get("alpn") {
+                if let Some(arr) = alpn_val.as_array() {
+                    let list: Vec<Value> = arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(Value::from)
+                        .collect();
+                    if !list.is_empty() {
+                        n["alpn"] = Value::Array(list);
+                    }
+                } else if let Some(s) = alpn_val.as_str() {
+                    let list: Vec<Value> = s
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(Value::from)
+                        .collect();
+                    if !list.is_empty() {
+                        n["alpn"] = Value::Array(list);
+                    }
+                }
+            }
+            vmess_skip_verify = vmess_json_bool(&value, "allowInsecure") == Some(true)
+                || vmess_json_bool(&value, "insecure") == Some(true)
+                || vmess_json_bool(&value, "scv") == Some(true)
+                || vmess_json_bool(&value, "skip-cert-verify") == Some(true)
+                || vmess_json_bool(&value, "verify_cert") == Some(false);
         }
         "trojan" | "hysteria2" => {
             n["password"] = share.secret.clone().into();
@@ -1174,9 +1378,9 @@ fn render_share(link: &str) -> io::Result<Value> {
             n["password"] = password.into();
             if !get("plugin").is_empty() {
                 let mut fields = get("plugin").split(';');
-                let plugin = fields.next().unwrap_or("");
+                let plugin = fields.next().unwrap_or("").trim();
                 let plugin = match plugin {
-                    "obfs-local" | "simple-obfs" => "obfs",
+                    "obfs" | "obfs-local" | "simple-obfs" => "obfs",
                     "v2ray-plugin" => "v2ray-plugin",
                     _ => {
                         return Err(io::Error::new(
@@ -1188,16 +1392,20 @@ fn render_share(link: &str) -> io::Result<Value> {
                 n["plugin"] = plugin.into();
                 let mut opts = json!({});
                 for field in fields {
+                    if field.trim().is_empty() {
+                        continue;
+                    }
                     let (key, value) = field.split_once('=').unwrap_or((field, "true"));
+                    let key = key.trim();
                     let key = if key == "obfs" {
                         "mode"
                     } else {
                         key.strip_prefix("obfs-").unwrap_or(key)
                     };
-                    opts[key] = match value {
+                    opts[key] = match value.trim() {
                         "true" => true.into(),
                         "false" => false.into(),
-                        _ => value.into(),
+                        other => other.into(),
                     };
                 }
                 if plugin == "v2ray-plugin" && opts.get("mode").is_none() {
@@ -1214,12 +1422,39 @@ fn render_share(link: &str) -> io::Result<Value> {
         }
     }
     if share.protocol != "vmess" && share.protocol != "ss" && share.protocol != "hysteria2" {
-        transport(
+        let raw_type = get("type");
+        let obfs = get("obfs");
+        let header_type = get("headerType");
+        let effective_type = if (raw_type.is_empty()
+            || raw_type.eq_ignore_ascii_case("tcp")
+            || raw_type.eq_ignore_ascii_case("raw"))
+            && (header_type.eq_ignore_ascii_case("http") || obfs.eq_ignore_ascii_case("http"))
+        {
+            "http"
+        } else if raw_type.is_empty()
+            && (obfs.eq_ignore_ascii_case("websocket") || obfs.eq_ignore_ascii_case("ws"))
+        {
+            "ws"
+        } else {
+            raw_type
+        };
+        let host_param = if !get("host").is_empty() {
+            get("host")
+        } else {
+            get("obfsParam")
+        };
+        let service_param = if !get("serviceName").is_empty() {
+            get("serviceName")
+        } else {
+            get("path")
+        };
+        transport_with_mode(
             &mut n,
-            get("type"),
+            effective_type,
             get("path"),
-            get("host"),
-            get("serviceName"),
+            host_param,
+            service_param,
+            get("mode"),
         )?;
     }
     if share.tls && share.protocol != "ss" {
@@ -1235,12 +1470,21 @@ fn render_share(link: &str) -> io::Result<Value> {
     if !get("alpn").is_empty() {
         n["alpn"] = get("alpn")
             .split(',')
-            .map(|v| Value::from(v.trim()))
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(Value::from)
             .collect();
     }
-    n["skip-cert-verify"] = (matches!(get("allowInsecure"), "1" | "true")
-        || matches!(get("insecure"), "1" | "true"))
-    .into();
+    let query_skip_verify = [
+        get("allowInsecure"),
+        get("insecure"),
+        get("allow_insecure"),
+        get("skip-cert-verify"),
+        get("scv"),
+    ]
+    .iter()
+    .any(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"));
+    n["skip-cert-verify"] = (vmess_skip_verify || query_skip_verify).into();
     if !get("fp").is_empty() {
         n["client-fingerprint"] = get("fp").into();
     }
@@ -1258,10 +1502,13 @@ fn render_share(link: &str) -> io::Result<Value> {
             ("obfs", "obfs"),
             ("obfs-password", "obfs-password"),
             ("mport", "ports"),
+            ("ports", "ports"),
             ("upmbps", "up"),
+            ("up", "up"),
             ("downmbps", "down"),
+            ("down", "down"),
         ] {
-            if !get(key).is_empty() {
+            if !get(key).is_empty() && n.get(target).is_none() {
                 n[target] = get(key).into();
             }
         }
@@ -1269,40 +1516,87 @@ fn render_share(link: &str) -> io::Result<Value> {
     Ok(n)
 }
 
-fn transport(
+fn transport_with_mode(
     node: &mut Value,
     network: &str,
     path: &str,
     host: &str,
     service: &str,
+    mode: &str,
 ) -> io::Result<()> {
-    let network = if network.is_empty() { "tcp" } else { network };
-    if !matches!(
-        network,
-        "tcp" | "ws" | "grpc" | "h2" | "http" | "httpupgrade" | "mkcp" | "mekya"
-    ) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("不支持的传输方式：{network}"),
-        ));
-    }
-    node["network"] = network.into();
-    match network {
+    let lower = network.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "" | "tcp" | "raw" | "none" => "tcp",
+        "ws" | "websocket" => "ws",
+        "httpupgrade" => "httpupgrade",
+        "grpc" | "gun" => "grpc",
+        "h2" | "http2" => "h2",
+        "http" => "http",
+        "xhttp" | "splithttp" => "xhttp",
+        "kcp" | "mkcp" => "mkcp",
+        "mekya" => "mekya",
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("不支持的传输方式：{other}"),
+            ));
+        }
+    };
+    node["network"] = canonical.into();
+    let host = host.trim();
+    match canonical {
         "ws" | "httpupgrade" => {
             node["ws-opts"] = json!({"path":if path.is_empty(){"/"}else{path}});
             if !host.is_empty() {
-                node["ws-opts"]["headers"] = json!({"Host":host});
+                let first_host = host.split(',').next().unwrap_or(host).trim();
+                if !first_host.is_empty() {
+                    node["ws-opts"]["headers"] = json!({"Host":first_host});
+                }
             }
-            if network == "httpupgrade" {
+            if canonical == "httpupgrade" {
                 node["network"] = "ws".into();
                 node["ws-opts"]["v2ray-http-upgrade"] = true.into();
             }
         }
         "grpc" => node["grpc-opts"] = json!({"grpc-service-name":service}),
         "h2" => {
-            node["h2-opts"] = json!({"path":path,"host":host.split(',').filter(|s|!s.is_empty()).collect::<Vec<_>>()})
+            let mut opts = json!({"path": if path.is_empty() { "/" } else { path }});
+            let hosts: Vec<_> = host
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !hosts.is_empty() {
+                opts["host"] = json!(hosts);
+            }
+            node["h2-opts"] = opts;
         }
-        "http" => node["http-opts"] = json!({"path":[path],"headers":{"Host":[host]}}),
+        "http" => {
+            let mut opts = json!({"path":[if path.is_empty() { "/" } else { path }]});
+            let hosts: Vec<_> = host
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !hosts.is_empty() {
+                opts["headers"] = json!({"Host":hosts});
+            }
+            node["http-opts"] = opts;
+        }
+        "xhttp" => {
+            let mut opts = json!({"path": if path.is_empty() { "/" } else { path }});
+            if !host.is_empty() {
+                let first_host = host.split(',').next().unwrap_or(host).trim();
+                if !first_host.is_empty() {
+                    opts["host"] = first_host.into();
+                }
+            }
+            let mode = mode.trim();
+            if !mode.is_empty() && !mode.eq_ignore_ascii_case("none") {
+                opts["mode"] = mode.into();
+            }
+            node["xhttp-opts"] = opts;
+        }
         _ => {}
     }
     Ok(())
@@ -1335,5 +1629,89 @@ mod health_lock_tests {
         let stuck = Mutex::new(1u32);
         let _held = stuck.lock().unwrap();
         assert!(try_lock_briefly(&stuck, Duration::from_millis(50)).is_none());
+    }
+
+    #[test]
+    fn renders_v2rayn_shares_with_exact_transport_tls_and_host_headers() {
+        // 1. VLESS gRPC + allowInsecure + packetEncoding (verifies case-insensitive query lookup)
+        let vless_grpc = config::Node {
+            name: "vless-grpc".into(),
+            protocol: "vless".into(),
+            host: "198.51.100.1".into(),
+            port: 443,
+            username: None,
+            password: None,
+            link: Some("vless://11111111-2222-3333-4444-555555555555@198.51.100.1:443?encryption=none&security=tls&sni=grpc.example.com&type=grpc&serviceName=GunService&allowInsecure=1&packetEncoding=xudp&flow=none#gRPC".into()),
+            provider: Some("sub".into()),
+            subscription_tag: Some("sub".into()),
+        };
+        let rendered = render_node(&vless_grpc, Some("198.51.100.1")).unwrap();
+        assert_eq!(rendered["network"], "grpc");
+        assert_eq!(rendered["grpc-opts"]["grpc-service-name"], "GunService");
+        assert_eq!(rendered["skip-cert-verify"], true);
+        assert_eq!(rendered["packet-encoding"], "xudp");
+        assert!(rendered.get("flow").is_none());
+        assert_eq!(rendered["servername"], "grpc.example.com");
+
+        // 2. VLESS XHTTP + REALITY + `type=xhttp`
+        let vless_xhttp = config::Node {
+            name: "vless-xhttp".into(),
+            protocol: "vless".into(),
+            host: "xhttp.example.com".into(),
+            port: 443,
+            username: None,
+            password: None,
+            link: Some("vless://11111111-2222-3333-4444-555555555555@xhttp.example.com:443?security=reality&pbk=testpubkey&sid=01ab&sni=www.microsoft.com&type=xhttp&path=%2Fsplit&mode=auto#XHTTP".into()),
+            provider: Some("sub".into()),
+            subscription_tag: Some("sub".into()),
+        };
+        let rendered_xhttp = render_node(&vless_xhttp, Some("203.0.113.10")).unwrap();
+        assert_eq!(rendered_xhttp["network"], "xhttp");
+        assert_eq!(rendered_xhttp["xhttp-opts"]["path"], "/split");
+        assert_eq!(rendered_xhttp["xhttp-opts"]["mode"], "auto");
+        // Preserves domain host before `server` is rewritten to resolved IP!
+        assert_eq!(rendered_xhttp["xhttp-opts"]["host"], "www.microsoft.com");
+        assert_eq!(rendered_xhttp["server"], "203.0.113.10");
+
+        // 3. VMess WS (port 80 plain WS with empty `host` in JSON, domain in `add`) + VMess TLS with `alpn` & `allowInsecure`
+        let vmess_plain_ws_json = r#"{"v":"2","ps":"CF-80","add":"cdn80.example.com","port":"80","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"ws","type":"none","host":"","path":"/ws","tls":""}"#;
+        let vmess_plain_ws = config::Node {
+            name: "cf-80".into(),
+            protocol: "vmess".into(),
+            host: "cdn80.example.com".into(),
+            port: 80,
+            username: None,
+            password: None,
+            link: Some(format!("vmess://{}", crate::base64::encode(vmess_plain_ws_json.as_bytes()))),
+            provider: Some("sub".into()),
+            subscription_tag: Some("sub".into()),
+        };
+        let rendered_ws80 = render_node(&vmess_plain_ws, Some("104.21.1.2")).unwrap();
+        assert_eq!(rendered_ws80["server"], "104.21.1.2");
+        assert_eq!(rendered_ws80["ws-opts"]["headers"]["Host"], "cdn80.example.com");
+
+        let vmess_tls_json = r#"{"v":"2","ps":"CF-TLS","add":"104.16.1.1","port":"443","id":"11111111-2222-3333-4444-555555555555","aid":"0","net":"raw","type":"none","host":"sni.example.com","path":"","tls":"tls","sni":"","alpn":"h2,http/1.1","allowInsecure":true}"#;
+        let vmess_tls_share = crate::share::parse(&format!(
+            "vmess://{}",
+            crate::base64::encode(vmess_tls_json.as_bytes())
+        ))
+        .unwrap();
+        let vmess_tls = config::Node {
+            name: "cf-tls".into(),
+            protocol: "vmess".into(),
+            host: vmess_tls_share.host,
+            port: vmess_tls_share.port,
+            username: None,
+            password: None,
+            link: Some(vmess_tls_share.link),
+            provider: Some("sub".into()),
+            subscription_tag: Some("sub".into()),
+        };
+        let rendered_vmess_tls = render_node(&vmess_tls, Some("104.16.1.1")).unwrap();
+        assert_eq!(rendered_vmess_tls["network"], "tcp");
+        assert_eq!(rendered_vmess_tls["tls"], true);
+        assert_eq!(rendered_vmess_tls["servername"], "sni.example.com");
+        assert_eq!(rendered_vmess_tls["alpn"], json!(["h2", "http/1.1"]));
+        assert_eq!(rendered_vmess_tls["skip-cert-verify"], true);
     }
 }

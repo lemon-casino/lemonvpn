@@ -454,7 +454,49 @@ pub(crate) fn relay_result(node: &Node, good: bool) {
     relay_result_for_target(node, None, good);
 }
 
+fn is_ipv6_only_target(target_host: &str) -> bool {
+    let trimmed = target_host.trim().trim_matches(['[', ']']);
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    trimmed.to_ascii_lowercase().starts_with("ipv6.")
+}
+
+fn is_subscription_banner_node(node: &Node) -> bool {
+    if node.provider.is_none() {
+        return false;
+    }
+    let host_trimmed = node.host.trim().trim_matches(['[', ']']);
+    if matches!(host_trimmed, "0.0.0.0" | "::")
+        || (node.port <= 1 && matches!(host_trimmed, "127.0.0.1" | "::1" | "localhost"))
+    {
+        return true;
+    }
+    let name = node.name.trim();
+    const BANNER_KEYWORDS: &[&str] = &[
+        "剩余流量",
+        "套餐到期",
+        "距离下次重置",
+        "流量重置",
+        "到期时间",
+        "过期时间",
+        "官网：",
+        "官网:",
+        "最新官网",
+        "订阅地址",
+        "网址：",
+        "网址:",
+    ];
+    BANNER_KEYWORDS.iter().any(|kw| name.contains(kw))
+}
+
 pub(crate) fn relay_result_for_target(node: &Node, target_host: Option<&str>, good: bool) {
+    if !good && target_host.is_some_and(is_ipv6_only_target) {
+        // An IPv4-only proxy node failing on an explicit IPv6-only probe target
+        // (such as Windows NCSI `ipv6.msftconnecttest.com` or `ipv6.ping0.cc`)
+        // must not degrade or penalize the node's general TCP health score.
+        return;
+    }
     let mut state = state();
     let now = Instant::now();
     let health = state.health.entry(key(node, "tcp")).or_default();
@@ -576,6 +618,12 @@ pub(crate) fn select(
     // group empty. Actual dial failures still observe exponential cooldown.
     if candidates.iter().any(|(_, quality)| quality.available) {
         candidates.retain(|(_, quality)| quality.available);
+    }
+    if candidates
+        .iter()
+        .any(|(node, _)| !is_subscription_banner_node(node))
+    {
+        candidates.retain(|(node, _)| !is_subscription_banner_node(node));
     }
     if candidates.is_empty() {
         return None;
@@ -1176,6 +1224,48 @@ mod tests {
         assert!(
             !degraded.iter().any(|e| e["member_id"] == "node-gp-single-sibling"),
             "minor 150ms shared-host penalty must not flag healthy sibling as degraded"
+        );
+    }
+
+    #[test]
+    fn ipv6_only_targets_and_banner_pseudo_nodes_do_not_corrupt_auto_policy_selection() {
+        let mut banner_quota = test_node("剩余流量：4766.08 GB", "198.51.100.10", 30854);
+        banner_quota.provider = Some("kc.abc8848.com".into());
+        let mut banner_exp = test_node("套餐到期：长期有效", "198.51.100.10", 30854);
+        banner_exp.provider = Some("kc.abc8848.com".into());
+        let mut real_us = test_node("🇺🇸USA-美国1", "198.51.100.11", 48003);
+        real_us.provider = Some("kc.abc8848.com".into());
+
+        let nodes = vec![banner_quota.clone(), banner_exp.clone(), real_us.clone()];
+        let group = test_group(
+            "gp-kc-us",
+            Policy::MovingAverage,
+            &["剩余流量：4766.08 GB", "套餐到期：长期有效", "🇺🇸USA-美国1"],
+        );
+
+        probe_result(&banner_quota, "tcp", true, Some(120));
+        probe_result(&banner_exp, "tcp", true, Some(140));
+        probe_result(&real_us, "tcp", true, Some(650));
+
+        // Banner nodes must yield automatic selection to real proxy nodes even when lower latency.
+        assert_eq!(
+            select(&group, &nodes, "tcp", true).as_deref(),
+            Some("🇺🇸USA-美国1")
+        );
+
+        // Multiple distinct IPv6-only targets failing on an IPv4-only proxy server must not degrade it.
+        for target in [
+            "ipv6.msftconnecttest.com",
+            "ipv6.msftncsi.com",
+            "ipv6.ping0.cc",
+            "2001:4860:4860::8888",
+        ] {
+            relay_result_for_target(&real_us, Some(target), false);
+        }
+        let diag = group_runtime_diagnostics(&group, &nodes, "tcp");
+        assert!(
+            diag["degraded_members"].as_array().unwrap().is_empty(),
+            "IPv6-only target failures must not mark IPv4 proxy node degraded: {diag}"
         );
     }
 }

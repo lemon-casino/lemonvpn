@@ -213,6 +213,32 @@ impl DownloadRetarget {
     }
 }
 
+pub(crate) fn uses_download_group(name: &str) -> bool {
+    let state = stored();
+    let download = &state.stored.settings.download;
+    download.route == "group"
+        && download
+            .group_id
+            .as_deref()
+            .and_then(|id| id.strip_prefix("group-"))
+            == Some(name)
+}
+
+/// Restores a parked geodata download group only if it is still on `direct`.
+pub(crate) fn restore_parked_download_group(
+    target_group: &str,
+) -> Result<Option<DownloadRetarget>, String> {
+    let mut next = stored().stored.clone();
+    let download = &mut next.settings.download;
+    if download.route != "direct" || download.group_id.is_some() {
+        return Ok(None);
+    }
+    download.route = "group".into();
+    download.group_id = Some(format!("group-{target_group}"));
+    let contents = serde_json::to_string(&next).map_err(|error| error.to_string())?;
+    Ok(Some(DownloadRetarget { contents, next }))
+}
+
 /// The caller holds WRITE and has checked that a group replacement exists.
 pub(crate) fn retarget_download_group(
     name: &str,

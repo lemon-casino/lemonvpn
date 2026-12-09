@@ -41,6 +41,19 @@ pub fn connect_via(
         let value = crate::share::decode_native(encoded).map_err(io::Error::other)?;
         crate::share::validate_native_dialer(&value).map_err(io::Error::other)?;
         if !crate::compat::available() {
+            if value.get("type").and_then(serde_json::Value::as_str) == Some("socks5")
+                && value.get("tls").and_then(serde_json::Value::as_bool) != Some(true)
+            {
+                return socks5(
+                    &node.name,
+                    address,
+                    node.port,
+                    value.get("username").and_then(serde_json::Value::as_str),
+                    value.get("password").and_then(serde_json::Value::as_str),
+                    host,
+                    port,
+                );
+            }
             return Err(io::Error::new(io::ErrorKind::Unsupported, "此节点需要 Mihomo 协议内核"));
         }
     }

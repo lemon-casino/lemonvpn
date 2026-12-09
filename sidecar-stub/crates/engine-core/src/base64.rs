@@ -32,6 +32,7 @@ pub fn encode(data: &[u8]) -> String {
 /// Decodes standard or URL-safe input, ignoring whitespace and missing padding.
 /// Returns None when a character is not part of either alphabet.
 pub fn decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.trim_start_matches('\u{feff}');
     let mut buffer = 0u32;
     let mut bits = 0u32;
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
@@ -42,7 +43,13 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
             b'0'..=b'9' => byte - b'0' + 52,
             b'+' | b'-' => 62,
             b'/' | b'_' => 63,
-            b'=' => continue,
+            b'=' => {
+                // Reset quantum state so concatenated padded Base64 blocks
+                // (e.g. multi-chunk v2rayN outputs) do not shift subsequent bits.
+                bits = 0;
+                buffer = 0;
+                continue;
+            }
             b' ' | b'\t' | b'\r' | b'\n' => continue,
             _ => return None,
         } as u32;
@@ -55,6 +62,27 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
         }
     }
     Some(out)
+}
+
+/// Decodes Base64 that may also contain percent-escaped characters (`%3D`, `%2B`, `%2F`, etc.)
+/// or surrounding quotes from panel outputs.
+pub(crate) fn decode_flexible(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_start_matches('\u{feff}').trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(trimmed);
+    if let Some(decoded) = decode(unquoted) {
+        return Some(decoded);
+    }
+    if unquoted.contains('%') {
+        let unescaped = crate::share::percent_decode(unquoted);
+        if let Some(decoded) = decode(&unescaped) {
+            return Some(decoded);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

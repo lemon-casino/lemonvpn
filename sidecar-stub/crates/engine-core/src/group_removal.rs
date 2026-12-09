@@ -16,10 +16,19 @@ pub(crate) fn remove_group(body: &str) -> Result<String, SourceWriteError> {
         .ok_or_else(|| write_error(400, "invalid_request", "请求必须是对象"))?;
     if object
         .keys()
-        .any(|key| !["generation_id", "group_id", "replacement", "sources"].contains(&key.as_str()))
+        .any(|key| {
+            !["generation_id", "group_id", "replacement", "sources", "preserve_handoff"]
+                .contains(&key.as_str())
+        })
     {
         return Err(write_error(400, "invalid_request", "删除请求包含未知字段"));
     }
+    let preserve_handoff = match object.get("preserve_handoff") {
+        None | Some(serde_json::Value::Null) => false,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| write_error(400, "invalid_request", "preserve_handoff 须为布尔值"))?,
+    };
     let generation = object
         .get("generation_id")
         .and_then(|v| v.as_str())
@@ -230,6 +239,26 @@ pub(crate) fn remove_group(body: &str) -> Result<String, SourceWriteError> {
         }
     }
     // Commit every affected source before publishing a single runtime snapshot.
+    let handoff_update = if preserve_handoff && replacement == Some("direct") {
+        let mut handoff_sources = originals.clone();
+        let mut handoff_doc = crate::rules_runtime::current().document.clone();
+        let mut parked_geo = Vec::new();
+        let maybe_slot = routing_handoff::capture_and_park_outbounds(
+            name,
+            "group",
+            None,
+            &[name.to_owned()],
+            false,
+            &mut handoff_sources,
+            &mut handoff_doc,
+            &mut parked_geo,
+        )
+        .map_err(|e| write_error(422, "handoff_capture_failed", e))?;
+        maybe_slot.map(|slot| routing_handoff::merge_slots(&routing_handoff::current_doc(), vec![slot]))
+    } else {
+        None
+    };
+    let handoff_saved = handoff_update.is_some();
     let changed = sources
         .iter()
         .zip(&originals)
@@ -250,11 +279,16 @@ pub(crate) fn remove_group(body: &str) -> Result<String, SourceWriteError> {
         Some(&expected),
         geodata.as_ref().map(|change| change.contents.as_str()),
         false,
-        || Ok(()),
+        || {
+            if let Some(doc) = &handoff_update {
+                routing_handoff::persist_doc(doc)?;
+            }
+            Ok(())
+        },
     )
     .map_err(|error| write_error(422, "resource_apply_failed", error))?;
     if let Some(geodata) = geodata {
         geodata.publish();
     }
-    Ok(serde_json::json!({"generation_id":generation,"deleted":1,"replacement":replacement,"changed_sources":count}).to_string())
+    Ok(serde_json::json!({"generation_id":generation,"deleted":1,"replacement":replacement,"changed_sources":count,"handoff_saved":handoff_saved}).to_string())
 }

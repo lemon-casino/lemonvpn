@@ -25,6 +25,11 @@ pub(crate) const STORE_FILE: &str = "providers.conf";
 const STORE_HEADER: &str = "lemonvpn-providers 1";
 const INLINE: &str = "inline";
 const DEFAULT_USER_AGENT: &str = "LemonVPN/0.1";
+const FALLBACK_USER_AGENTS: &[&str] = &["v2rayN/7.10", "Clash.Meta/v1.19.33"];
+
+fn normalize_subscription_url(raw: &str) -> &str {
+    raw.trim().split('#').next().unwrap_or("").trim()
+}
 const DEFAULT_INTERVAL: u64 = 3600;
 const MAX_URL: usize = 4096;
 const MAX_LINK: usize = 8192;
@@ -223,13 +228,17 @@ fn load() -> Vec<Provider> {
             _ => {}
         }
     }
+    let saved_nodes = config::saved_node_names();
     if providers
         .iter()
         .any(|provider| !provider.nodes.is_empty() && provider.aliases.is_empty())
     {
-        allocate_aliases(&mut providers, &config::saved_node_names());
+        allocate_aliases(&mut providers, &saved_nodes);
     }
-    if compact_aliases(&mut providers) {
+    let protected = config::saved_alias_references();
+    let reclaimed = reclaim_stale_aliases(&mut providers, &saved_nodes, &protected);
+    let compacted = compact_aliases(&mut providers);
+    if reclaimed || compacted {
         if let Err(error) = save(&providers) {
             crate::logs::warn(
                 "engine::providers",
@@ -435,6 +444,124 @@ fn allocate_aliases(providers: &mut [Provider], existing: &[String]) {
     }
 }
 
+fn is_auto_disambiguated_from(current: &str, clean_base: &str) -> bool {
+    current
+        .strip_prefix(clean_base)
+        .and_then(|rest| rest.strip_prefix(" #"))
+        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Reclaims clean base names for nodes that only received a ` #<N>` suffix
+/// because of an earlier provider that has since been removed. Preserves
+/// aliases within the same provider (even while temporarily absent) and any
+/// alias actively referenced by configuration rules or group selections.
+fn reclaim_stale_aliases(
+    providers: &mut [Provider],
+    existing: &[String],
+    protected: &HashSet<String>,
+) -> bool {
+    let mut taken: HashSet<String> = existing.iter().cloned().collect();
+    taken.extend(protected.iter().cloned());
+    taken.extend(
+        providers
+            .iter()
+            .flat_map(|provider| provider.aliases.values().map(|alias| alias.name.clone())),
+    );
+    let mut changed = false;
+    for provider in providers.iter_mut() {
+        let mut occurrences = HashMap::new();
+        for (index, node) in provider.nodes.iter().enumerate() {
+            let key = alias_key(&mut occurrences, identity(provider.kind, node));
+            if provider.excluded.contains(&key) || provider.excluded_aliases.contains(&key) {
+                continue;
+            }
+            let raw_base = node
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("{}-{}", provider.name, index + 1));
+            let sanitized = sanitize_alias_base(&raw_base);
+            let clean_base = if sanitized.is_empty() {
+                "node"
+            } else {
+                sanitized.as_str()
+            };
+            let Some(alias) = provider.aliases.get_mut(&key) else {
+                continue;
+            };
+            if alias.name != clean_base
+                && !protected.contains(&alias.name)
+                && is_auto_disambiguated_from(&alias.name, clean_base)
+                && !taken.contains(clean_base)
+            {
+                taken.remove(&alias.name);
+                taken.insert(clean_base.to_owned());
+                alias.name = clean_base.to_owned();
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn infer_banner_expiry_epoch(nodes: &[Share]) -> Option<u64> {
+    for node in nodes.iter().take(6) {
+        let Some(name) = node.name.as_deref() else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        if !(name.contains("到期") || name.contains("过期") || lower.contains("expire")) {
+            continue;
+        }
+        let bytes = name.as_bytes();
+        for i in 0..bytes.len().saturating_sub(9) {
+            if !bytes[i..i + 4].iter().all(u8::is_ascii_digit) {
+                continue;
+            }
+            let sep = bytes[i + 4];
+            if !matches!(sep, b'-' | b'/' | b'.') {
+                continue;
+            }
+            let tail = &name[i + 5..];
+            let mut parts = tail.split(|c: char| !c.is_ascii_digit());
+            let Some(m_str) = parts.next().filter(|s| (1..=2).contains(&s.len())) else {
+                continue;
+            };
+            let after_m = i + 5 + m_str.len();
+            if bytes.get(after_m) != Some(&sep) {
+                continue;
+            }
+            let d_tail = &name[after_m + 1..];
+            let d_str: String = d_tail.chars().take_while(char::is_ascii_digit).collect();
+            if !(1..=2).contains(&d_str.len()) {
+                continue;
+            }
+            let Ok(year) = name[i..i + 4].parse::<i64>() else {
+                continue;
+            };
+            let Ok(month) = m_str.parse::<u32>() else {
+                continue;
+            };
+            let Ok(day) = d_str.parse::<u32>() else {
+                continue;
+            };
+            if !(1970..=2100).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+                continue;
+            }
+            let y = year - i64::from(month <= 2);
+            let era = if y >= 0 { y } else { y - 399 } / 400;
+            let yoe = (y - era * 400) as u32;
+            let mp = if month > 2 { month - 3 } else { month + 9 };
+            let doy = (153 * mp + 2) / 5 + day - 1;
+            let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+            let days = era * 146097 + i64::from(doe) - 719468;
+            if days > 0 {
+                return Some((days as u64) * 86_400);
+            }
+        }
+    }
+    None
+}
+
 fn compact_aliases(providers: &mut [Provider]) -> bool {
     if !providers
         .iter()
@@ -526,9 +653,25 @@ fn collect_nodes(store: &[Provider], existing: &[String]) -> Vec<config::Node> {
     nodes
 }
 
+fn sanitize_alias_base(base: &str) -> String {
+    let mut out = String::with_capacity(base.len());
+    for ch in base.chars() {
+        match ch {
+            '\'' => out.push('’'),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.trim().trim_end_matches('\\').trim().to_owned()
+}
+
 fn unique(base: &str, taken: &mut HashSet<String>) -> String {
-    let base = base.trim();
-    let base = if base.is_empty() { "node" } else { base };
+    let sanitized = sanitize_alias_base(base);
+    let base = if sanitized.is_empty() {
+        "node"
+    } else {
+        sanitized.as_str()
+    };
     let mut name = base.to_owned();
     let mut index = 2;
     while !taken.insert(name.clone()) {
@@ -568,13 +711,14 @@ pub fn start(shutdown: crate::runtime::Shutdown) -> thread::JoinHandle<()> {
                 });
                 let Some(request) = request else { break };
                 let name = request.name.clone();
-                if let Err((code, _)) = fetch_provider(request) {
+                if let Err((code, detail)) = fetch_provider(request) {
                     crate::logs::warn(
                         "engine::providers",
                         "Scheduled subscription refresh failed.",
                         Some(crate::logs::fields(&[
                             ("provider", name.as_str()),
                             ("code", code.as_str()),
+                            ("detail", detail.as_str()),
                         ])),
                     );
                 }
@@ -753,8 +897,11 @@ pub fn create(body: &str) -> Result<(String, String), (u16, &'static str, String
     if url.len() > MAX_URL {
         return Err((400, "invalid_request", "url 超过 4096 字符".to_owned()));
     }
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err((422, "unsupported_value", "url 必须是 http(s)://".to_owned()));
+    let url = normalize_subscription_url(&url).to_owned();
+    if !(url.starts_with("http://") || url.starts_with("https://"))
+        || fetch::valid_url(&url).is_err()
+    {
+        return Err((422, "unsupported_value", "url 必须是有效的 http(s):// 地址".to_owned()));
     }
     let update_interval = match json::field(body, "update_interval") {
         Some(value) => match value.parse::<u64>() {
@@ -823,6 +970,13 @@ pub fn create(body: &str) -> Result<(String, String), (u16, &'static str, String
 }
 
 /// Authenticated editor payload. Unlike the list, it includes the original URL.
+pub(crate) fn provider_summaries() -> Vec<(String, &'static str, usize)> {
+    store()
+        .iter()
+        .map(|p| (p.name.clone(), p.kind, active_nodes(p).count()))
+        .collect()
+}
+
 pub fn settings(id: &str) -> Option<String> {
     store().iter().find(|provider|provider.name==id).map(|provider|serde_json::json!({
         "name":provider.name,"url":provider.url.as_deref().unwrap_or(""),"update_interval":provider.update_interval,"user_agent":provider.user_agent,"cache":provider.cache
@@ -872,10 +1026,11 @@ pub fn update(id: &str, body: &str) -> Result<String, (u16, &'static str, String
     if let Some(url) = object.get("url") {
         let url = url
             .as_str()
+            .filter(|raw| raw.len() <= MAX_URL && !raw.chars().any(char::is_control))
+            .map(normalize_subscription_url)
             .filter(|url| {
-                url.len() <= MAX_URL
-                    && (url.starts_with("https://") || url.starts_with("http://"))
-                    && !url.chars().any(char::is_control)
+                (url.starts_with("https://") || url.starts_with("http://"))
+                    && fetch::valid_url(url).is_ok()
             })
             .ok_or_else(|| {
                 (
@@ -1044,6 +1199,73 @@ pub fn refresh(id: &str) -> Result<(String, String), (u16, &'static str, String)
     Ok((accepted.body, accepted.location))
 }
 
+fn subscription_routes(fetch_url: &str) -> Vec<fetch::DownloadRoute> {
+    if let Ok(url) = fetch::valid_url(fetch_url) {
+        if let Some(host) = url.host_str() {
+            let clean_host = host.trim_matches(['[', ']']);
+            let port = url.port_or_known_default().unwrap_or(443);
+            let target = config::decide_connection(clean_host, port, None, "tcp").target;
+            if matches!(
+                target,
+                config::Target::Node(_) | config::Target::Chain { .. }
+            ) {
+                return vec![fetch::DownloadRoute::Routing, fetch::DownloadRoute::Direct];
+            }
+        }
+    }
+    vec![fetch::DownloadRoute::Direct]
+}
+
+fn download_subscription_once(
+    fetch_url: &str,
+    user_agent: &str,
+    route: &fetch::DownloadRoute,
+) -> Result<(Vec<Share>, Option<fetch::UserInfo>), (u8, String)> {
+    let response = fetch::get_routed(fetch_url, user_agent, MAX_SUBSCRIPTION_BYTES, route)
+        .map_err(|e| (0, e))?;
+    if response.status != 200 {
+        return Err((
+            1,
+            format!("订阅服务器返回 HTTP {}", response.status),
+        ));
+    }
+    let text = String::from_utf8_lossy(&response.body);
+    let nodes = share::parse_subscription(&text).map_err(|e| (2, e))?;
+    Ok((nodes, fetch::user_info(&response)))
+}
+
+fn download_subscription(
+    fetch_url: &str,
+    user_agent: &str,
+) -> Result<(Vec<Share>, Option<fetch::UserInfo>), String> {
+    let routes = subscription_routes(fetch_url);
+    let mut best_error: Option<(u8, String)> = None;
+    let record_error = |best: &mut Option<(u8, String)>, err: (u8, String)| {
+        if best.as_ref().is_none_or(|(rank, _)| err.0 > *rank) {
+            *best = Some(err);
+        }
+    };
+    for route in &routes {
+        let primary = match download_subscription_once(fetch_url, user_agent, route) {
+            Ok(ok) => return Ok(ok),
+            Err(err) => err,
+        };
+        let ua_relevant = primary.0 >= 1 || primary.1.contains("读取下载响应");
+        record_error(&mut best_error, primary);
+        if ua_relevant && user_agent == DEFAULT_USER_AGENT {
+            for fallback_ua in FALLBACK_USER_AGENTS {
+                match download_subscription_once(fetch_url, fallback_ua, route) {
+                    Ok(ok) => return Ok(ok),
+                    Err(err) => record_error(&mut best_error, err),
+                }
+            }
+        }
+    }
+    Err(best_error
+        .map(|(_, msg)| msg)
+        .unwrap_or_else(|| "下载订阅失败".to_owned()))
+}
+
 /// Fetches and stores one provider. Returns its JSON on success and the
 /// `SafeError` code and message on failure, with the failure recorded either
 /// way. Never called while the store lock is held.
@@ -1053,16 +1275,11 @@ fn fetch_provider(request: RefreshRequest) -> Result<String, (String, String)> {
         url,
         user_agent,
     } = request;
-    let outcome = fetch::get(&url, &user_agent, MAX_SUBSCRIPTION_BYTES).and_then(|response| {
-        if response.status != 200 {
-            return Err(format!("订阅服务器返回 HTTP {}", response.status));
-        }
-        let text = String::from_utf8_lossy(&response.body);
-        let nodes = share::parse_subscription(&text)?;
-        Ok((nodes, fetch::user_info(&response)))
-    });
+    let fetch_url = normalize_subscription_url(&url);
+    let outcome = download_subscription(fetch_url, &user_agent);
 
     let existing = config::configured_node_names();
+    let protected = config::saved_alias_references();
     let mut store = store();
     let previous = store.clone();
     let Some(index) = store.iter().position(|provider| provider.name == name) else {
@@ -1075,6 +1292,7 @@ fn fetch_provider(request: RefreshRequest) -> Result<String, (String, String)> {
     }
     match outcome {
         Ok((nodes, info)) => {
+            let fallback_expire = infer_banner_expiry_epoch(&nodes);
             provider.nodes = nodes;
             provider.updated_at = Some(SystemTime::now());
             provider.status = "ok";
@@ -1087,8 +1305,10 @@ fn fetch_provider(request: RefreshRequest) -> Result<String, (String, String)> {
             provider.expires_at = info
                 .as_ref()
                 .and_then(|info| info.expire)
+                .or(fallback_expire)
                 .and_then(|seconds| UNIX_EPOCH.checked_add(Duration::from_secs(seconds)));
             allocate_aliases(&mut store, &existing);
+            reclaim_stale_aliases(&mut store, &existing, &protected);
             compact_aliases(&mut store);
             let body = provider_json(&store[index]);
             if let Err(message) = save(&store) {
@@ -1258,8 +1478,9 @@ pub(crate) fn remove_node_checked(
 #[cfg(test)]
 mod tests {
     use super::{
-        active_nodes, allocate_aliases, collect_nodes, render, trim_aliases, NodeAlias, Provider,
-        Traffic, MAX_INACTIVE_ALIASES,
+        active_nodes, allocate_aliases, collect_nodes, infer_banner_expiry_epoch,
+        reclaim_stale_aliases, render, trim_aliases, NodeAlias, Provider, Traffic,
+        MAX_INACTIVE_ALIASES,
     };
     use crate::share::parse;
     use std::collections::HashSet;
@@ -1363,5 +1584,45 @@ mod tests {
         assert!(!provider.aliases.contains_key(&key(3)));
         assert!(provider.aliases.contains_key(&key(MAX_INACTIVE_ALIASES + 6)));
         assert_eq!(active_nodes(provider).next().unwrap().2.name, "HK 01");
+    }
+
+    #[test]
+    fn reclaims_stale_disambiguated_aliases_after_conflicting_provider_removed_and_parses_banner_expiry() {
+        let mut inline = provider();
+        inline.name = "inline".to_owned();
+        inline.kind = "inline";
+        inline.url = None;
+        inline.nodes = vec![
+            parse("hysteria2://pass@198.51.100.10:30854?sni=kc-us.example.org#🇺🇸USA-美国-HY2").unwrap(),
+            parse("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwYXNz@198.51.100.11:48003#🇺🇸USA-美国1").unwrap(),
+        ];
+        let mut kc = provider();
+        kc.name = "kc.abc8848.com".to_owned();
+        kc.nodes = vec![
+            parse("hysteria2://pass@198.51.100.10:30854?sni=kc-us.example.org#套餐到期：2028-05-20").unwrap(),
+            parse("hysteria2://pass@198.51.100.10:30854?sni=kc-us.example.org#🇺🇸USA-美国-HY2").unwrap(),
+            parse("ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTpwYXNz@198.51.100.11:48003#🇺🇸USA-美国1").unwrap(),
+        ];
+
+        let mut store = vec![inline, kc];
+        allocate_aliases(&mut store, &[]);
+        let before = collect_nodes(&store, &[]);
+        assert!(before.iter().any(|n| n.name == "🇺🇸USA-美国-HY2 #2"));
+        assert!(before.iter().any(|n| n.name == "🇺🇸USA-美国1 #2"));
+
+        // Remove inline provider; protected references keep `#2`, unprotected heal back to clean names.
+        store.remove(0);
+        let protected = HashSet::from(["🇺🇸USA-美国1 #2".to_owned()]);
+        assert!(reclaim_stale_aliases(&mut store, &[], &protected));
+        let after = collect_nodes(&store, &[]);
+        assert!(after.iter().any(|n| n.name == "🇺🇸USA-美国-HY2"));
+        assert!(after.iter().any(|n| n.name == "🇺🇸USA-美国1 #2"));
+
+        // Once no longer protected, the remaining `#2` heals too.
+        assert!(reclaim_stale_aliases(&mut store, &[], &HashSet::new()));
+        let clean = collect_nodes(&store, &[]);
+        assert!(clean.iter().any(|n| n.name == "🇺🇸USA-美国1"));
+
+        assert_eq!(infer_banner_expiry_epoch(&store[0].nodes), Some(1_842_393_600));
     }
 }

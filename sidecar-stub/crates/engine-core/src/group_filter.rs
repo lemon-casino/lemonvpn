@@ -148,7 +148,7 @@ fn evaluate_term(term: &str, groups: &[Group], nodes: &[Node]) -> Result<HashSet
                 let value = if call == "name" {
                     Some(node.name.as_str())
                 } else {
-                    node.subscription_tag.as_deref()
+                    node.subscription_tag.as_deref().or(node.provider.as_deref())
                 };
                 if value.is_some_and(|value| matchers.iter().any(|matcher| matcher.matches(value)))
                 {

@@ -34,9 +34,16 @@ if [[ -f /run/lemonvpn/gateway-required ]]; then
     fail gateway "forwarding rules are unavailable"
 fi
 if [[ "${LEMONVPN_TUN:-0}" == 1 && "${LEMONVPN_TUN_STRICT:-1}" == 1 ]]; then
-  tun="$(curl -fsS --noproxy '*' --connect-timeout 1 --max-time 1 \
+  tun="$(curl -fsS --noproxy '*' --connect-timeout 1 --max-time 2 \
     "$engine/api/v1/tun")" || fail tun "status endpoint unavailable"
-  [[ "$tun" == *'"enabled":true'* && "$tun" != *'"recovering":"'* ]] ||
-    fail tun "capture stopped or recovering"
-  [[ -n "$(ip -o link show up dev LemonVPN)" ]] || fail tun "interface is not up"
+  [[ "$tun" == *'"enabled":true'* ]] || fail tun "capture stopped"
+  has_default_route="$(ip -4 route show table main default 2>/dev/null || true)$(ip -6 route show table main default 2>/dev/null || true)"
+  if [[ "$tun" == *'"recovering":"'* ]]; then
+    if [[ -n "$has_default_route" && "$tun" != *'等待网络恢复'* && "$tun" != *'出口暂不可用'* ]]; then
+      fail tun "capture stopped or recovering"
+    fi
+  fi
+  if [[ -n "$has_default_route" ]]; then
+    [[ -n "$(ip -o link show up dev LemonVPN)" ]] || fail tun "interface is not up"
+  fi
 fi

@@ -141,12 +141,21 @@ impl Settings {
 struct Metrics {
     queries: AtomicU64,
     errors: AtomicU64,
+    has_last_error: AtomicBool,
     last_error: Mutex<Option<String>>,
 }
 impl Metrics {
     fn error(&self, error: impl ToString) {
         self.errors.fetch_add(1, Ordering::Relaxed);
         *self.last_error.lock().unwrap() = Some(error.to_string());
+        self.has_last_error.store(true, Ordering::Release);
+    }
+    fn clear_last_error(&self) {
+        if self.has_last_error.load(Ordering::Acquire)
+            && self.has_last_error.swap(false, Ordering::AcqRel)
+        {
+            *self.last_error.lock().unwrap() = None;
+        }
     }
 }
 /// Retain each query's destination IP, including wildcard listeners on hosts
@@ -350,7 +359,10 @@ fn answer(query: &[u8], metrics: &Metrics) -> Option<Vec<u8>> {
         Ok(reply)
     })();
     match result {
-        Ok(reply) => Some(reply),
+        Ok(reply) => {
+            metrics.clear_last_error();
+            Some(reply)
+        }
         Err(e) => {
             metrics.error(e);
             crate::dns::empty_reply(query, 2).ok()
@@ -395,12 +407,65 @@ pub(crate) fn status_json() -> io::Result<String> {
     status(&mut STATE.lock().unwrap())
 }
 
+fn bind_address_unavailable(ip: IpAddr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    match std::net::UdpSocket::bind(SocketAddr::new(ip, 0)) {
+        Ok(_) => false,
+        Err(error) => error.kind() == io::ErrorKind::AddrNotAvailable,
+    }
+}
+
+pub(crate) fn maintain() {
+    let Ok(mut state) = STATE.try_lock() else { return };
+    let Ok(settings) = read(&mut state) else { return };
+    if !settings.enabled || state.listener.is_some() {
+        return;
+    }
+    if bind_address_unavailable(settings.bind_address) {
+        return;
+    }
+    match Listener::prepare(settings, None) {
+        Ok(listener) => {
+            listener.activate();
+            state.listener = Some(listener);
+            state.error = None;
+            crate::logs::info(
+                "engine::dns_listener",
+                "LAN DNS listener rebound after interface recovery.",
+                None,
+            );
+        }
+        Err(error) => {
+            state.error = Some(error.to_string());
+        }
+    }
+}
+
 pub(crate) fn healthy() -> bool {
     let endpoint = {
         let Ok(mut state) = STATE.try_lock() else { return false };
         let Ok(settings) = read(&mut state) else { return false };
         if !settings.enabled { return true; }
-        if state.listener.is_none() || state.error.is_some() { return false; }
+        if bind_address_unavailable(settings.bind_address) {
+            return true;
+        }
+        if state.listener.is_none() {
+            match Listener::prepare(settings.clone(), None) {
+                Ok(listener) => {
+                    listener.activate();
+                    state.listener = Some(listener);
+                    state.error = None;
+                }
+                Err(error) => {
+                    state.error = Some(error.to_string());
+                    return false;
+                }
+            }
+        } else if state.error.is_some() {
+            return false;
+        }
         let ip = match settings.bind_address {
             IpAddr::V4(ip) if ip.is_unspecified() => std::net::Ipv4Addr::LOCALHOST.into(),
             IpAddr::V6(ip) if ip.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
@@ -408,7 +473,10 @@ pub(crate) fn healthy() -> bool {
         };
         SocketAddr::new(ip, settings.port)
     };
-    probe_listener(endpoint).is_ok()
+    if probe_listener(endpoint).is_ok() {
+        return true;
+    }
+    bind_address_unavailable(endpoint.ip())
 }
 
 fn probe_listener(endpoint: SocketAddr) -> io::Result<()> {
@@ -516,4 +584,32 @@ pub(crate) fn update(body: &str) -> Result<String, (u16, &'static str, String)> 
         );
     }
     status(&mut state).map_err(|e| (500, "dns_listener_read_failed", e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_clears_stale_last_error_while_preserving_failure_counter() {
+        let m = Metrics::default();
+        m.error("TUN 内核恢复中");
+        assert_eq!(m.errors.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            m.last_error.lock().unwrap().as_deref(),
+            Some("TUN 内核恢复中")
+        );
+
+        m.clear_last_error();
+        assert_eq!(m.errors.load(Ordering::Relaxed), 1);
+        assert!(m.last_error.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn bind_address_unavailable_distinguishes_loopback_and_unassigned_address() {
+        assert!(!bind_address_unavailable("0.0.0.0".parse().unwrap()));
+        assert!(!bind_address_unavailable("127.0.0.1".parse().unwrap()));
+        // TEST-NET-3 (203.0.113.254) is never assigned to a normal host interface.
+        assert!(bind_address_unavailable("203.0.113.254".parse().unwrap()));
+    }
 }

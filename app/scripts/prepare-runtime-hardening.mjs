@@ -2,9 +2,10 @@
 import {spawnSync} from 'node:child_process';
 import {resolve,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
+import {routingHandoffApplied} from './prepare-routing-handoff.mjs';
 const patch=resolve(dirname(fileURLToPath(import.meta.url)),'../../patches/doona-lemonvpn-runtime-hardening.patch');
 const git=(directory,args)=>spawnSync('git',['apply',...args,patch],{cwd:directory,encoding:'utf8'});
-export const runtimeHardeningApplied=directory=>git(directory,['--reverse','--check']).status===0;
+export const runtimeHardeningApplied=directory=>routingHandoffApplied(directory)||git(directory,['--reverse','--check']).status===0;
 export function prepareRuntimeHardening(directory){
   if(runtimeHardeningApplied(directory))return;
   const check=git(directory,['--check']);

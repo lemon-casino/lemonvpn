@@ -184,9 +184,67 @@ fn status(state: &mut State) -> io::Result<String> {
     };
     Ok(json!({"settings": settings, "revision": revision(&settings), "active": state.listener.is_some(), "error": state.error, "addresses": addresses, "address_error": address_error, "protocols": ["http", "socks5"], "ipv4_only": true}).to_string())
 }
+fn bind_address_unavailable(ip: std::net::Ipv4Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return false;
+    }
+    match std::net::UdpSocket::bind((ip, 0)) {
+        Ok(_) => false,
+        Err(error) => error.kind() == io::ErrorKind::AddrNotAvailable,
+    }
+}
+pub(crate) fn maintain() {
+    let Ok(mut state) = STATE.try_lock() else { return };
+    let Ok(settings) = read(&mut state) else { return };
+    if !settings.enabled || state.listener.is_some() {
+        return;
+    }
+    if bind_address_unavailable(settings.bind_address) {
+        return;
+    }
+    match Listener::open(&settings, None).and_then(|socket| Listener::start(socket, settings, None)) {
+        Ok(listener) => {
+            listener.activate();
+            state.listener = Some(listener);
+            state.error = None;
+            logs::info(
+                "engine::lan",
+                "LAN proxy listener rebound after interface recovery.",
+                None,
+            );
+        }
+        Err(error) => {
+            state.error = Some(error.to_string());
+        }
+    }
+}
 pub(crate) fn healthy() -> bool {
     let mut state = STATE.lock().unwrap_or_else(|error| error.into_inner());
-    read(&mut state).is_ok_and(|settings| !settings.enabled || state.listener.is_some() && state.error.is_none())
+    let Ok(settings) = read(&mut state) else {
+        return false;
+    };
+    if !settings.enabled {
+        return true;
+    }
+    if bind_address_unavailable(settings.bind_address) {
+        return true;
+    }
+    if state.listener.is_none() {
+        match Listener::open(&settings, None)
+            .and_then(|socket| Listener::start(socket, settings, None))
+        {
+            Ok(listener) => {
+                listener.activate();
+                state.listener = Some(listener);
+                state.error = None;
+            }
+            Err(error) => {
+                state.error = Some(error.to_string());
+                return false;
+            }
+        }
+    }
+    state.listener.is_some() && state.error.is_none()
 }
 
 pub(crate) fn status_json() -> io::Result<String> {

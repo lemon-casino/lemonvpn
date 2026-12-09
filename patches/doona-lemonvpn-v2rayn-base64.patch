@@ -1,0 +1,1167 @@
+diff --git a/src/dae/groupFilters.ts b/src/dae/groupFilters.ts
+index aa38b2cc..e2e826f4 100644
+--- a/src/dae/groupFilters.ts
++++ b/src/dae/groupFilters.ts
+@@ -35,24 +35,28 @@ function parseLine(filter: string): Term[] | null {
+   const terms = splitTop(filter, '&&').map(parseTerm);
+   return terms.every((term): term is Term => term !== null) && terms.length ? terms : null;
+ }
+-type FilterNode = {name: string; subscription_tag: string | null};
++type FilterNode = {name: string; subscription_tag: string | null; provider_id?: string | null};
++const effectiveSubtag = (node: FilterNode): string | null =>
++  node.subscription_tag ?? (node.provider_id === 'inline' ? 'inline' : null);
+ // A group's filter lines parsed and compiled once, as a test honk would apply to each node.
+ export function compileFilters(filters: string[]): (node: FilterNode) => boolean {
+   const lines = filters.map(parseLine).filter((line): line is Term[] => line !== null);
+   if (!lines.length) {
+     return node => filters.length === 0 && !isBuiltinOutbound(node.name);
+   }
+-  return node =>
+-    lines.some(
++  return node => {
++    const subtag = effectiveSubtag(node);
++    return lines.some(
+       line =>
+         (!isBuiltinOutbound(node.name) || line.some(term => term.call === 'name' && !term.negated && term.exact.includes(node.name))) &&
+         line.every(
+           term =>
+-            (term.call === 'subtag' && node.subscription_tag === null
++            (term.call === 'subtag' && subtag === null
+               ? false
+-              : term.tests.some(test => test(term.call === 'name' ? node.name : node.subscription_tag!))) !== term.negated
++              : term.tests.some(test => test(term.call === 'name' ? node.name : subtag!))) !== term.negated
+         )
+     );
++  };
+ }
+ // The mock's activation passes each parsed entry's filter array for every candidate node, so compile it once.
+ const compiled = new WeakMap<string[], (node: FilterNode) => boolean>();
+diff --git a/src/features/nodes/NodeGroupsDialog.tsx b/src/features/nodes/NodeGroupsDialog.tsx
+index 302e60b1..11e4d273 100644
+--- a/src/features/nodes/NodeGroupsDialog.tsx
++++ b/src/features/nodes/NodeGroupsDialog.tsx
+@@ -1,4 +1,4 @@
+-import {useId, useState} from 'react';
++import {useEffect, useId, useState} from 'react';
+ import type {Node} from '../../api/model';
+ import {getApi} from '../../api';
+ import {ApiError, errorText} from '../../api/error';
+@@ -19,8 +19,11 @@ export function NodeGroupsDialog({nodes, choices, batch = false, onClose, onSave
+   const formId = useId();
+   const config = useConfig();
+   const groups = useGroups();
+-  // This opening retains the selected nodes, original memberships and generation.
+-  const [generation] = useState(config.data?.generation_id);
++  const generation = config.data?.generation_id;
++  const refetchConfig = config.refetch;
++  useEffect(() => {
++    void refetchConfig();
++  }, [refetchConfig]);
+   const [mode, setMode] = useState<GroupMode>(batch ? 'add' : 'replace');
+   const [selected, setSelected] = useState(() => (batch ? [] : [...nodes[0].group_ids]));
+   const [search, setSearch] = useState('');
+@@ -61,15 +64,27 @@ export function NodeGroupsDialog({nodes, choices, batch = false, onClose, onSave
+     if (!canSave || (batch ? !api.updateNodesGroups : !api.updateNodeGroups)) return;
+     setProblem(null);
+     try {
+-      const result = await action.run('node-groups', async signal =>
++      const submitWithGeneration = async (gen: string, signal: AbortSignal) =>
+         batch
+-          ? await api.updateNodesGroups!({generation_id: generation!, edits}, signal)
++          ? await api.updateNodesGroups!({generation_id: gen, edits}, signal)
+           : await api.updateNodeGroups!(
+               nodes[0].id,
+-              {generation_id: generation!, group_ids: edits[0].group_ids, expected_group_ids: nodes[0].group_ids},
++              {generation_id: gen, group_ids: edits[0].group_ids, expected_group_ids: nodes[0].group_ids},
+               signal
+-            )
+-      );
++            );
++      const result = await action.run('node-groups', async signal => {
++        try {
++          return await submitWithGeneration(generation!, signal);
++        } catch (err) {
++          if (err instanceof ApiError && err.status === 409) {
++            const latest = await api.config(signal);
++            if (latest.generation_id && latest.generation_id !== generation) {
++              return await submitWithGeneration(latest.generation_id, signal);
++            }
++          }
++          throw err;
++        }
++      });
+       if (!result) return;
+       guard.clear();
+       refresh();
+diff --git a/src/features/nodes/batch.test.ts b/src/features/nodes/batch.test.ts
+index c20dd527..68eb5298 100644
+--- a/src/features/nodes/batch.test.ts
++++ b/src/features/nodes/batch.test.ts
+@@ -1,6 +1,7 @@
+ import {expect, it} from 'vitest';
+ import {translate, type Translator} from '../../i18n';
+ import {parseNodeLinks} from './batch';
++import {detectImportLinks, subscriptionLinkName} from './importLinks';
+ const t: Translator = (key, params) => translate('en', key, params);
+ 
+ it('trims lines, decodes fragments and makes derived names unique', () => {
+@@ -41,3 +42,31 @@ it.each(['en', 'zh-TW', 'zh-CN'] as const)('keeps full errors with short preview
+     [null, null]
+   ]);
+ });
++
++it('unpacks pasted v2rayN Base64 subscription payloads and derives clean names', () => {
++  const vmessJson = JSON.stringify({
++    v: '2',
++    ps: "Tokyo's WS",
++    add: '1.2.3.4',
++    port: '443',
++    id: '11111111-2222-3333-4444-555555555555',
++    aid: '0',
++    net: 'ws',
++    tls: 'tls'
++  });
++  const vmessLink = `vmess://${btoa(vmessJson).replace(/=+$/, '')}`;
++  const ssrRemarks = btoa('SSR-HK').replace(/=+$/, '');
++  const ssrInner = `ssr.example.com:8388:origin:aes-256-cfb:plain:${btoa('pw')}/?remarks=${ssrRemarks}`;
++  const ssrLink = `ssr://${btoa(ssrInner)}`;
++  const rawList = `# https://panel.example.com\nSTATUS=100GB\n${vmessLink}\n${ssrLink}\n`;
++  const encoded = btoa(rawList);
++
++  expect(detectImportLinks(encoded)).toEqual({kind: 'node', count: 2});
++  const parsed = parseNodeLinks(encoded, [], t);
++  expect(parsed.multiple).toBe(true);
++  expect(parsed.rows.map(r => [r.name, r.scheme, r.error])).toEqual([
++    ['Tokyo’s WS', 'vmess', null],
++    ['SSR-HK', 'ssr', null]
++  ]);
++  expect(subscriptionLinkName('https://sub.example.com/api/v1/client/subscribe?token=1#MyV2raySub', [])).toBe('MyV2raySub');
++});
+diff --git a/src/features/nodes/batch.ts b/src/features/nodes/batch.ts
+index 69e477d2..18de46f6 100644
+--- a/src/features/nodes/batch.ts
++++ b/src/features/nodes/batch.ts
+@@ -1,12 +1,9 @@
+ import type {Translator} from '../../i18n';
+ import {nodeFormReason, nodeLinkError} from './view';
+-import {detectImportLinks, nodeLinkName, uniqueNodeName} from './importLinks';
++import {detectImportLinks, expandImportLinks, nodeLinkName, uniqueNodeName} from './importLinks';
+ 
+ export function parseNodeLinks(value: string, existing: string[], t: Translator, schemes?: readonly string[] | null) {
+-  const links = value
+-    .split(/\r?\n/)
+-    .map(line => line.trim())
+-    .filter(Boolean);
++  const links = expandImportLinks(value, schemes);
+   const used = new Set(existing);
+   const rows = links.slice(0, 200).map((link, id) => {
+     const name = uniqueNodeName(nodeLinkName(link), used);
+diff --git a/src/features/nodes/importLinks.ts b/src/features/nodes/importLinks.ts
+index d92c4981..d275942c 100644
+--- a/src/features/nodes/importLinks.ts
++++ b/src/features/nodes/importLinks.ts
+@@ -1,4 +1,5 @@
+ import {completeSubscriptionUrl} from '../../dae/subscriptions';
++import {isQuotable} from '../../dae/text';
+ 
+ export type ImportLinks = {kind: 'empty' | 'subscription' | 'node' | 'invalid' | 'mixed' | 'subscriptions'; count: number};
+ const nodeSchemes = new Set([
+@@ -10,7 +11,9 @@ const nodeSchemes = new Set([
+   'trojan-go',
+   'socks',
+   'socks5',
++  'socks5h',
+   'hysteria',
++  'hy',
+   'hysteria2',
+   'hy2',
+   'tuic',
+@@ -24,12 +27,125 @@ const nodeSchemes = new Set([
+   'mihomo'
+ ]);
+ 
+-// Classify locally: an HTTP URL is never probed to guess its contents.
+-export function detectImportLinks(value: string, schemes?: readonly string[] | null): ImportLinks {
+-  const links = value
++function decodeBase64Bytes(raw: string): Uint8Array | null {
++  let text = raw.replace(/^\ufeff/, '').trim();
++  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith("'") && text.endsWith("'"))) {
++    text = text.slice(1, -1).trim();
++  }
++  if (!text) return null;
++  if (text.includes('%')) {
++    try {
++      text = decodeURIComponent(text);
++    } catch {}
++  }
++  let buffer = 0;
++  let bits = 0;
++  const out: number[] = [];
++  for (let i = 0; i < text.length; i++) {
++    const code = text.charCodeAt(i);
++    let value = -1;
++    if (code >= 65 && code <= 90) value = code - 65;
++    else if (code >= 97 && code <= 122) value = code - 97 + 26;
++    else if (code >= 48 && code <= 57) value = code - 48 + 52;
++    else if (code === 43 || code === 45) value = 62;
++    else if (code === 47 || code === 95) value = 63;
++    else if (code === 61) {
++      bits = 0;
++      buffer = 0;
++      continue;
++    } else if (code === 32 || code === 9 || code === 13 || code === 10) {
++      continue;
++    } else {
++      return null;
++    }
++    buffer = (buffer << 6) | value;
++    bits += 6;
++    if (bits >= 8) {
++      bits -= 8;
++      out.push((buffer >> bits) & 0xff);
++      buffer &= (1 << bits) - 1;
++    }
++  }
++  return out.length ? new Uint8Array(out) : null;
++}
++
++function decodeBase64Text(raw: string): string | null {
++  const bytes = decodeBase64Bytes(raw);
++  if (!bytes) return null;
++  return new TextDecoder('utf-8', {fatal: false}).decode(bytes).replace(/\0+$/, '');
++}
++
++function isKnownNodeLine(line: string, schemes?: readonly string[] | null): boolean {
++  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(line)?.[1].toLowerCase();
++  if (!scheme || scheme === 'http' || scheme === 'https') return false;
++  return nodeSchemes.has(scheme) || Boolean(schemes?.includes(scheme));
++}
++
++function sanitizeDecodedLink(line: string): string {
++  const hashIndex = line.indexOf('#');
++  if (hashIndex === -1) return line.replace(/'/g, '%27');
++  return line.slice(0, hashIndex).replace(/'/g, '%27') + '#' + line.slice(hashIndex + 1).replace(/'/g, '%27');
++}
++
++function extractShareLines(text: string, schemes?: readonly string[] | null): string[] | null {
++  const rows: string[] = [];
++  for (const rawLine of text.split(/\r?\n/)) {
++    const line = rawLine.trim();
++    if (!line || line.startsWith('#') || line.startsWith('//') || /^(?:status|remarks)=/i.test(line)) continue;
++    if (!line.includes('#') && /\s/.test(line) && line.split(/\s+/).every(tok => isKnownNodeLine(tok, schemes))) {
++      for (const tok of line.split(/\s+/)) rows.push(sanitizeDecodedLink(tok));
++    } else {
++      rows.push(sanitizeDecodedLink(line));
++    }
++  }
++  return rows.length > 0 && rows.some(row => isKnownNodeLine(row, schemes)) ? rows : null;
++}
++
++// Unpacks a pasted v2rayN Base64 subscription payload into individual share links; leaves URLs and plain lines intact.
++export function expandImportLinks(value: string, schemes?: readonly string[] | null): string[] {
++  const lines = value
+     .split(/\r?\n/)
+     .map(line => line.trim())
+     .filter(Boolean);
++  if (!lines.length) return [];
++  const hasExplicitSchemeOrUrl = lines.some(line => {
++    if (line.startsWith('#') || line.startsWith('//')) return false;
++    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(line)) return true;
++    const completed = completeSubscriptionUrl(line);
++    if (/^https?:\/\/\S+$/i.test(completed)) {
++      try {
++        return ['http:', 'https:'].includes(new URL(completed).protocol);
++      } catch {}
++    }
++    return false;
++  });
++  if (hasExplicitSchemeOrUrl) return lines;
++
++  const filtered = lines.filter(line => !line.startsWith('#') && !line.startsWith('//') && !/^(?:status|remarks)=/i.test(line));
++  if (!filtered.length) return lines;
++
++  let candidate = filtered.join('');
++  for (let depth = 0; depth < 2; depth++) {
++    const decoded = decodeBase64Text(candidate);
++    if (!decoded) break;
++    const extracted = extractShareLines(decoded, schemes);
++    if (extracted) return extracted;
++    candidate = decoded.trim();
++  }
++
++  const perLine: string[] = [];
++  for (const line of filtered) {
++    const decoded = decodeBase64Text(line);
++    const extracted = decoded ? extractShareLines(decoded, schemes) : null;
++    if (extracted) perLine.push(...extracted);
++  }
++  if (perLine.length) return perLine;
++  return lines;
++}
++
++// Classify locally: an HTTP URL is never probed to guess its contents.
++export function detectImportLinks(value: string, schemes?: readonly string[] | null): ImportLinks {
++  const links = expandImportLinks(value, schemes);
+   if (!links.length) return {kind: 'empty', count: 0};
+   const kinds = links.map(link => {
+     const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(link)?.[1].toLowerCase();
+@@ -50,25 +166,47 @@ export function detectImportLinks(value: string, schemes?: readonly string[] | n
+ }
+ 
+ export function nodeLinkName(link: string): string {
++  const cleanName = (raw: string) => (isQuotable(link) ? raw.replace(/'/g, '’') : raw);
+   try {
+-    const name = decodeURIComponent(link.split('#').slice(1).join('#')).trim();
+-    if (name) return name;
++    const fragment = link.split('#').slice(1).join('#');
++    const name = decodeURIComponent(fragment).trim();
++    if (name) return cleanName(name);
+   } catch {}
+-  if (/^vmess:\/\//i.test(link)) {
++  const queryPart = link.split('#', 1)[0].split('?')[1];
++  if (queryPart) {
+     try {
+-      const encoded = link
+-        .slice(link.indexOf('://') + 3)
+-        .split(/[?#]/, 1)[0]
+-        .replace(/-/g, '+')
+-        .replace(/_/g, '/');
+-      const bytes = Uint8Array.from(atob(encoded.padEnd(Math.ceil(encoded.length / 4) * 4, '=')), character => character.charCodeAt(0));
+-      const data: unknown = JSON.parse(new TextDecoder().decode(bytes));
+-      if (data && typeof data === 'object' && 'ps' in data && typeof data.ps === 'string' && data.ps.trim()) return data.ps.trim();
++      const params = new URLSearchParams(queryPart);
++      const remark = (params.get('remarks') ?? params.get('remark') ?? params.get('ps') ?? '').trim();
++      if (remark) return cleanName(remark);
+     } catch {}
+   }
++  if (/^vmess:\/\//i.test(link)) {
++    const encoded = link.slice(link.indexOf('://') + 3).split(/[?#]/, 1)[0];
++    const decoded = decodeBase64Text(encoded) ?? decodeBase64Text(encoded.replace(/\/+$/, ''));
++    if (decoded) {
++      try {
++        const data: unknown = JSON.parse(decoded.trim());
++        if (data && typeof data === 'object' && 'ps' in data && typeof data.ps === 'string' && data.ps.trim()) return cleanName(data.ps.trim());
++      } catch {}
++    }
++  }
++  if (/^ssr:\/\//i.test(link)) {
++    const encoded = link.slice(link.indexOf('://') + 3).split(/[?#]/, 1)[0];
++    const decoded = decodeBase64Text(encoded) ?? decodeBase64Text(encoded.replace(/\/+$/, ''));
++    if (decoded) {
++      const innerQuery = decoded.split('?')[1];
++      if (innerQuery) {
++        try {
++          const remarksParam = new URLSearchParams(innerQuery).get('remarks');
++          const remarks = remarksParam ? decodeBase64Text(remarksParam)?.trim() : null;
++          if (remarks) return cleanName(remarks);
++        } catch {}
++      }
++    }
++  }
+   try {
+     const host = new URL(link).hostname;
+-    if (host && !/^vmess:/i.test(link)) return host;
++    if (host && !/^(?:vmess|ssr):/i.test(link)) return host;
+   } catch {}
+   return link.split(':', 1)[0] || 'node';
+ }
+@@ -99,7 +237,14 @@ export function uniqueNodeName(base: string, used: Set<string>): string {
+ export function subscriptionLinkName(link: string, existing: string[]): string {
+   let base = 'subscription';
+   try {
+-    base = new URL(completeSubscriptionUrl(link)).hostname.replace(/[^\p{L}\p{M}\p{N}_.-]/gu, '-').slice(0, 64) || base;
++    const parsed = new URL(completeSubscriptionUrl(link));
++    const hashName = parsed.hash
++      ? decodeURIComponent(parsed.hash.slice(1))
++          .replace(/[^\p{L}\p{M}\p{N}_.-]/gu, '-')
++          .replace(/^-+|-+$/g, '')
++          .slice(0, 64)
++      : '';
++    base = hashName || parsed.hostname.replace(/[^\p{L}\p{M}\p{N}_.-]/gu, '-').slice(0, 64) || base;
+   } catch {}
+   const used = new Set(existing);
+   let name = base;
+diff --git a/src/features/nodes/useNodesPage.ts b/src/features/nodes/useNodesPage.ts
+index c245d10a..a4a147ea 100644
+--- a/src/features/nodes/useNodesPage.ts
++++ b/src/features/nodes/useNodesPage.ts
+@@ -50,7 +50,7 @@ import {diagnosticMessage, oneLine} from '../../i18n/backend';
+ import {nodesTabs} from './nav';
+ import type {SubscriptionDraft, SubscriptionFieldSet} from './SubscriptionFields';
+ import {parseNodeLinks} from './batch';
+-import {detectImportLinks, subscriptionLinkName} from './importLinks';
++import {detectImportLinks, expandImportLinks, subscriptionLinkName} from './importLinks';
+ 
+ const blank: ProviderForm = {name: '', value: '', interval: '', agent: '', cache: null, route: ''};
+ 
+@@ -368,18 +368,30 @@ export function useNodesPage({go, query}: PageProps) {
+         // The new row is selected once it exists, whatever its first refresh does, unless the person has since
+         // chosen another row or page.
+         if (at !== null && shown.current === at) go('nodes', within(at, {provider: created.id}), {replace: true});
+-        // The contract creates the provider unfetched; a refresh is what turns it into nodes.
++        // When the backend already fetched the subscription during creation (LemonVPN), avoid an immediate
++        // duplicate HTTP hit against rate-limited panels; only trigger a follow-up refresh when created unfetched.
++        const fetchAdded = () =>
++          void refreshing.refresh(created.id).then(
++            result => {
++              if (!result) return;
++              if ('degraded' in result) toast('warning', t('nodes.refreshedDegraded', {name}), {action: viewNodes(created.id)});
++              else toast('positive', t('nodes.addedRefreshed', {name, n: result.node_count}), {action: viewNodes(created.id)});
++            },
++            error => toastFailure(error, t, t('nodes.addedRefreshFailed', {name}), {label: t('ui.retry'), onAction: fetchAdded, closeOnAction: true})
++          );
++        if (created.status === 'ok' && created.updated_at !== null) {
++          reload();
++          toast('positive', t('nodes.addedRefreshed', {name, n: created.node_count}), {action: viewNodes(created.id)});
++          return;
++        }
++        if (created.status === 'error' && created.last_error) {
++          reload();
++          toast('negative', `${t('nodes.addedRefreshFailed', {name})}：${created.last_error.message}`, {
++            ...(resources?.providers.can_refresh ? {action: {label: t('ui.retry'), onAction: fetchAdded, closeOnAction: true}} : {})
++          });
++          return;
++        }
+         if (resources?.providers.can_refresh) {
+-          // The person never pressed this refresh, so a failure offers it again from the toast.
+-          const fetchAdded = () =>
+-            void refreshing.refresh(created.id).then(
+-              result => {
+-                if (!result) return;
+-                if ('degraded' in result) toast('warning', t('nodes.refreshedDegraded', {name}), {action: viewNodes(created.id)});
+-                else toast('positive', t('nodes.addedRefreshed', {name, n: result.node_count}), {action: viewNodes(created.id)});
+-              },
+-              error => toastFailure(error, t, t('nodes.addedRefreshFailed', {name}), {label: t('ui.retry'), onAction: fetchAdded, closeOnAction: true})
+-            );
+           fetchAdded();
+           return;
+         }
+@@ -427,7 +439,8 @@ export function useNodesPage({go, query}: PageProps) {
+         }
+         return;
+       } else if (dialog.kind === 'node') {
+-        const created = await manage.addNode({name: form.name.trim(), link: form.value.trim()});
++        const singleLink = expandImportLinks(form.value, engineOf(version).nodeLinkSchemes)[0] ?? form.value.trim();
++        const created = await manage.addNode({name: form.name.trim(), link: singleLink});
+         if (!created) return;
+         toast('positive', t('nodes.added', {name: created.name}));
+       } else if (dialog.kind === 'editNode') {
+@@ -580,12 +593,14 @@ export function useNodesPage({go, query}: PageProps) {
+     (dialog?.kind === 'node' && form.name.trim() && (refusedName === form.name.trim() || nodeList?.some(node => node.name === form.name.trim()))
+       ? t('nodes.nameTaken')
+       : null);
++  const singleDecodedLink =
++    dialog?.kind === 'node' && !batch ? (expandImportLinks(form.value, engineOf(version).nodeLinkSchemes)[0] ?? form.value) : form.value;
+   const linkError = batch
+     ? batch.error
+     : dialog?.kind === 'node'
+-      ? refusedLink === form.value.trim()
++      ? refusedLink === form.value.trim() || refusedLink === singleDecodedLink.trim()
+         ? t('nodes.linkInvalid')
+-        : nodeLinkError(form.value, t, engineOf(version).nodeLinkSchemes)
++        : nodeLinkError(singleDecodedLink, t, engineOf(version).nodeLinkSchemes)
+       : (nodeState?.linkError ?? null);
+   const formValid =
+     adding && (importError || detected.kind === 'empty')
+@@ -602,8 +617,8 @@ export function useNodesPage({go, query}: PageProps) {
+                 ? isBareName(form.name.trim()) && !!form.value.trim() && subscriptionUrlError(form.value, t) === null && !agentError && intervalSeconds !== null
+                 : dialog?.kind === 'node'
+                   ? form.name.trim() !== '' &&
+-                    !!form.value.trim() &&
+-                    nodeFormReason('node', form.name, form.value, t) === null &&
++                    !!singleDecodedLink.trim() &&
++                    nodeFormReason('node', form.name, singleDecodedLink, t) === null &&
+                     !nodeNameError &&
+                     !linkError &&
+                     !headerError
+@@ -705,24 +720,27 @@ export function useNodesPage({go, query}: PageProps) {
+     importError,
+     setAddLink: (value: string) => {
+       if (!adding || submitting.current || !dialog) return;
+-      const next = detectImportLinks(value, engineOf(version).nodeLinkSchemes);
++      const schemes = engineOf(version).nodeLinkSchemes;
++      const next = detectImportLinks(value, schemes);
++      const effectiveValue =
++        next.kind === 'node' && !/^[a-z][a-z0-9+.-]*:\/\//im.test(value) ? expandImportLinks(value, schemes).join('\n') : value;
+       const kind = next.kind === 'subscription' ? 'provider' : next.kind === 'node' ? 'node' : dialog.kind;
+       let suggested = '';
+       if (next.kind === 'subscription')
+         suggested = subscriptionLinkName(
+-          value,
++          effectiveValue,
+           (providers.data?.providers ?? []).map(item => item.name)
+         );
+       if (next.kind === 'node' && next.count === 1)
+         suggested =
+           parseNodeLinks(
+-            value,
++            effectiveValue,
+             (nodeList ?? []).map(node => node.name),
+             t,
+-            engineOf(version).nodeLinkSchemes
++            schemes
+           ).rows[0]?.name ?? '';
+       const fillName = !form.name.trim() || form.name === autoName.current;
+-      setForm({...form, value, ...(fillName ? {name: suggested} : {})});
++      setForm({...form, value: effectiveValue, ...(fillName ? {name: suggested} : {})});
+       if (fillName) autoName.current = suggested;
+       if (kind !== dialog.kind) setDialog({kind: kind as 'provider' | 'node'});
+       session.next();
+@@ -787,7 +805,12 @@ export function useNodesPage({go, query}: PageProps) {
+                 subscriptionEdit.reason
+               : (nodeNameError ??
+                 linkError ??
+-                nodeFormReason(dialog?.kind === 'editManagedProvider' ? 'provider' : dialog?.kind, form.name, form.value, t) ??
++                nodeFormReason(
++                  dialog?.kind === 'editManagedProvider' ? 'provider' : dialog?.kind,
++                  form.name,
++                  dialog?.kind === 'node' ? singleDecodedLink : form.value,
++                  t
++                ) ??
+                 headerError ??
+                 agentError ??
+                 intervalError)),
+diff --git a/src/features/nodes/view.ts b/src/features/nodes/view.ts
+index 06671ab8..bea01b72 100644
+--- a/src/features/nodes/view.ts
++++ b/src/features/nodes/view.ts
+@@ -32,7 +32,11 @@ const streamTransportLabels = new Map([
+   ['tcp', 'TCP'],
+   ['ws', 'WS'],
+   ['grpc', 'gRPC'],
+-  ['xhttp', 'XHTTP']
++  ['xhttp', 'XHTTP'],
++  ['h2', 'H2'],
++  ['http', 'HTTP'],
++  ['httpupgrade', 'HTTPUpgrade'],
++  ['mkcp', 'mKCP']
+ ]);
+ 
+ export function nodeRowView(node: Node, names: OutboundNames, lang: Lang, t: Translator) {
+@@ -60,6 +64,8 @@ export function nodeRowView(node: Node, names: OutboundNames, lang: Lang, t: Tra
+       : '—',
+     probeKinds: kinds,
+     showProbeKinds: kinds.length > 1,
++    tls: node.tls_fingerprint ? (node.tls_fingerprint_label ?? node.tls_fingerprint) : null,
++    tlsAlpn: node.tls_alpn?.length ? node.tls_alpn.join(', ') : null,
+     probeLabel: t('nodes.probe', {name: node.name}),
+     removeLabel: t('nodes.remove', {name: node.name})
+   };
+diff --git a/src/features/policies/Policies.tsx b/src/features/policies/Policies.tsx
+index ddf4437b..abd9de4e 100644
+--- a/src/features/policies/Policies.tsx
++++ b/src/features/policies/Policies.tsx
+@@ -237,7 +237,6 @@ function PolicyDetail(props: PolicyGroupInput) {
+               <Button quiet icon small label={t('policy.edit')} isDisabled={!m.edit.editable || m.edit.disabled} onPress={() => m.edit.show()}>
+                 <Edit />
+               </Button>
+-              <GroupDialog model={m.edit} details={m.details} />
+               <GroupRemoveDialog name={props.name} open={removing} close={() => setRemoving(false)} source={props.source} declaration={props.declaration} />
+               {m.chain && <ChainInspector groupId={id} name={g.name} chain={m.chain} refresh={m.retry} />}
+               <CheckEdit model={m.check} />
+@@ -309,6 +308,7 @@ function PolicyDetail(props: PolicyGroupInput) {
+           )}
+         </>
+       )}
++      <GroupDialog model={m.edit} details={m.details} />
+     </>
+   );
+ }
+diff --git a/src/features/policies/group/IncludesEditor.tsx b/src/features/policies/group/IncludesEditor.tsx
+index 5ec375c8..984c1cca 100644
+--- a/src/features/policies/group/IncludesEditor.tsx
++++ b/src/features/policies/group/IncludesEditor.tsx
+@@ -53,6 +53,16 @@ export function IncludesEditor({model: m}: {model: GroupDialogView}) {
+           isDisabled={m.busy}
+         />
+       )}
++      {m.includes.showScopeRegionToSub && (
++        <Switch
++          isSelected={m.includes.scopeRegionToSub}
++          onChange={m.includes.changeScopeRegionToSub}
++          isDisabled={m.busy}
++          description={t('group.scopeRegionToSubHelp')}
++        >
++          {t('group.scopeRegionToSub')}
++        </Switch>
++      )}
+       <SearchMultiSelect
+         label={t('group.nestedGroups')}
+         searchLabel={t('group.searchGroups')}
+diff --git a/src/features/policies/group/groupIncludes.test.ts b/src/features/policies/group/groupIncludes.test.ts
+index 32289168..32fc9080 100644
+--- a/src/features/policies/group/groupIncludes.test.ts
++++ b/src/features/policies/group/groupIncludes.test.ts
+@@ -16,9 +16,12 @@ import {
+   selectedIncludeLabels,
+   retainedIncludes,
+   recogniseInclude,
++  recogniseScopedRegionFilter,
+   regionFilters,
+   selectedIncludes,
+   setIncludes,
++  setScopedIncludes,
++  setRegionSubscriptionScope,
+   includesEveryNode,
+   setEveryNode,
+   noNodes
+@@ -295,3 +298,73 @@ it.each([
+   if (sources.includes(noNodes)) expect(result.find(item => item.source === noNodes)).toBe(filters.find(item => item.source === noNodes));
+   expect(filters).toEqual(original);
+ });
++
++it('exposes managed inline snapshot and unfetched managed subscriptions for policy group selection', () => {
++  const {nodes: base} = nodeFixtures(0, true);
++  const subNode = {...base[0], name: 'sub-us-01', provider_id: 'sub-a', subscription_tag: 'sub-a'};
++  const pasted1 = {...base[1], name: 'pasted-us-01', provider_id: 'inline', subscription_tag: null};
++  const pasted2 = {...base[2], name: 'pasted-hk-01', provider_id: 'inline', subscription_tag: null};
++  const nodes = [subNode, pasted1, pasted2];
++  const providers = [
++    {id: 'sub-a', name: 'sub-a', kind: 'subscription', node_count: 1, 'x-managed': true},
++    {id: 'kc.example.com', name: 'kc.example.com', kind: 'subscription', node_count: 0, 'x-managed': true},
++    {id: 'inline', name: 'inline', kind: 'inline', node_count: 2, 'x-managed': true}
++  ] as unknown as Provider[];
++
++  const choices = includeChoices([], nodes, providers, 'zh-CN', [], '节点快照');
++  expect(choices.subscription).toEqual([
++    {id: 'sub-a', label: 'sub-a', count: 1, disabled: false},
++    {id: 'kc.example.com', label: 'kc.example.com', count: 0, disabled: false},
++    {id: 'inline', label: '节点快照', count: 2, disabled: false}
++  ]);
++
++  const inlineFilters = setIncludes([], 'subscription', ['inline']);
++  expect(inlineFilters).toEqual(['subtag(inline)']);
++  expect(nodes.filter(compileFilters(inlineFilters)).map(node => node.name)).toEqual(['pasted-us-01', 'pasted-hk-01']);
++
++  const named = selectedIncludeLabels(inlineFilters, nodes, providers, 'zh-CN', '节点快照');
++  expect([...named.subscriptions]).toEqual([['inline', '节点快照']]);
++});
++
++it('scopes region filters to selected subscriptions by default and toggles between intersection and union', () => {
++  const us = regionFilters.find(region => region.id === 'US')!.filter;
++  const nodes = [
++    {id: '1', name: 'lemon-美国-01', protocol: 'vless', provider_id: 'teamnode.lemon.vin-2', subscription_tag: 'teamnode.lemon.vin-2', group_ids: [], health: []},
++    {id: '2', name: '剩余流量：4766.08 GB', protocol: 'hysteria2', provider_id: 'kc.abc8848.com', subscription_tag: 'kc.abc8848.com', group_ids: [], health: []},
++    {id: '3', name: '🇺🇸USA-美国-HY2', protocol: 'hysteria2', provider_id: 'kc.abc8848.com', subscription_tag: 'kc.abc8848.com', group_ids: [], health: []},
++    {id: '4', name: '🇰🇷Korea-韩国-HY2', protocol: 'hysteria2', provider_id: 'kc.abc8848.com', subscription_tag: 'kc.abc8848.com', group_ids: [], health: []},
++    {id: '5', name: '🇺🇸USA-美国1', protocol: 'ss', provider_id: 'kc.abc8848.com', subscription_tag: 'kc.abc8848.com', group_ids: [], health: []}
++  ];
++  const providers = [
++    {id: 'teamnode.lemon.vin-2', name: 'teamnode.lemon.vin-2', kind: 'subscription', node_count: 1, 'x-managed': true},
++    {id: 'kc.abc8848.com', name: 'kc.abc8848.com', kind: 'subscription', node_count: 4, 'x-managed': true}
++  ] as unknown as Provider[];
++
++  // User opens US group (`[us]`) and checks `kc.abc8848.com` with `scopeRegionToSub = true`
++  const scoped = setScopedIncludes([us], 'subscription', ['kc.abc8848.com'], true);
++  expect(scoped).toEqual([`subtag(kc.abc8848.com) && ${us}`]);
++  expect(recogniseScopedRegionFilter(scoped[0])).toEqual({
++    regions: ['US'],
++    subscriptions: ['kc.abc8848.com'],
++    regionText: us
++  });
++  expect(selectedIncludes(scoped, 'region')).toEqual(['US']);
++  expect(selectedIncludes(scoped, 'subscription')).toEqual(['kc.abc8848.com']);
++  expect(advancedFilter(groupFilterDraft(scoped[0]))).toBe(false);
++
++  const choices = includeChoices(scoped, nodes, providers, 'zh-CN', [], '节点快照', true);
++  expect(choices.matchedNodes.map(n => n.name)).toEqual(['🇺🇸USA-美国-HY2', '🇺🇸USA-美国1']);
++  expect(choices.region.find(r => r.id === 'US')?.count).toBe(2);
++  expect(choices.region.find(r => r.id === 'KR')?.count).toBe(1);
++
++  // Toggling scope OFF switches cleanly to union (`[us, 'subtag(kc.abc8848.com)']`)
++  const union = setRegionSubscriptionScope(scoped, false);
++  expect(union).toEqual([us, 'subtag(kc.abc8848.com)']);
++  expect(nodes.filter(compileFilters(union)).map(n => n.name)).toEqual([
++    'lemon-美国-01',
++    '剩余流量：4766.08 GB',
++    '🇺🇸USA-美国-HY2',
++    '🇰🇷Korea-韩国-HY2',
++    '🇺🇸USA-美国1'
++  ]);
++});
+diff --git a/src/features/policies/group/groupIncludes.ts b/src/features/policies/group/groupIncludes.ts
+index bc924f57..ef2203d5 100644
+--- a/src/features/policies/group/groupIncludes.ts
++++ b/src/features/policies/group/groupIncludes.ts
+@@ -1,6 +1,6 @@
+ import {groupFilterText, groupFilterTexts, reconcileGroupFilters, type GroupFilterDraft} from '../../../dae/groupConditions';
+ import type {Node, Provider} from '../../../api/model';
+-import {describeFilters, exactTokens, isWritableName, quoteName} from '../../../dae/groups';
++import {describeFilters, exactTokens, isWritableName, quoteName, splitTop} from '../../../dae/groups';
+ import {compileFilters} from '../../../dae/groupFilters';
+ import {regions} from '../../../dae/regions';
+ import {flagChoices} from '../../../dae/flags';
+@@ -18,6 +18,34 @@ export const regionFilters = regions.map(([iso, keys]) => {
+     legacy: template?.lines[0].slice('filter: '.length)
+   };
+ });
++export function recogniseScopedRegionFilter(filter: string): {regions: string[]; subscriptions: string[]; regionText: string} | null {
++  const parts = splitTop(filter.trim(), '&&');
++  if (parts.length !== 2) return null;
++  let regionId: string | null = null;
++  let regionText = '';
++  let subtags: string[] | null = null;
++  for (const part of parts) {
++    const trimmed = part.trim();
++    const reg = regionFilters.find(region => region.filter === trimmed || region.legacy === trimmed);
++    if (reg && regionId === null) {
++      regionId = reg.id;
++      regionText = trimmed;
++      continue;
++    }
++    const subs = exactTokens(trimmed, 'subtag')
++      ?.map(unquote)
++      .filter(Boolean);
++    if (subs?.length && subtags === null) {
++      subtags = subs;
++      continue;
++    }
++    return null;
++  }
++  return regionId && subtags ? {regions: [regionId], subscriptions: subtags, regionText} : null;
++}
++export function hasSeparateRegionAndSubscription(filters: string[]): boolean {
++  return filters.some(f => recogniseInclude(f)?.kind === 'region') && filters.some(f => recogniseInclude(f)?.kind === 'subscription');
++}
+ export function recogniseInclude(filter: string): {kind: IncludeKind; values: string[]} | null {
+   const region = regionFilters.find(region => region.filter === filter.trim() || region.legacy === filter.trim());
+   if (region) return {kind: 'region', values: [region.id]};
+@@ -46,7 +74,12 @@ export function selectedIncludes(filters: string[], kind: IncludeKind): string[]
+     ...new Set(
+       filters.flatMap(filter => {
+         const recognised = recogniseInclude(filter);
+-        return recognised?.kind === kind ? recognised.values : [];
++        if (recognised?.kind === kind) return recognised.values;
++        if (kind === 'region' || kind === 'subscription') {
++          const scoped = recogniseScopedRegionFilter(filter);
++          if (scoped) return kind === 'region' ? scoped.regions : scoped.subscriptions;
++        }
++        return [];
+       })
+     )
+   ];
+@@ -98,6 +131,70 @@ export function setIncludes(filters: string[], kind: IncludeKind, selected: stri
+   if (active.length) return active;
+   return filters.some(filter => filter.trim()) ? [noNodes] : next;
+ }
++
++function rewriteRegionAndSubscription(filters: string[], wantedRegions: string[], wantedSubs: string[], intersect: boolean): string[] {
++  const existingRegionText = new Map<string, string>();
++  for (const filter of filters) {
++    const trimmed = filter.trim();
++    const reg = regionFilters.find(region => region.filter === trimmed || region.legacy === trimmed);
++    if (reg && !existingRegionText.has(reg.id)) existingRegionText.set(reg.id, trimmed);
++    const scoped = recogniseScopedRegionFilter(trimmed);
++    if (scoped && !existingRegionText.has(scoped.regions[0])) existingRegionText.set(scoped.regions[0], scoped.regionText);
++  }
++  const uniqueRegions = [...new Set(wantedRegions)];
++  const writableSubs = [...new Set(wantedSubs)].filter(isWritableName);
++  const isRegOrSubLine = (filter: string) => {
++    const rec = recogniseInclude(filter);
++    if (rec?.kind === 'region' || rec?.kind === 'subscription') return true;
++    return recogniseScopedRegionFilter(filter) !== null;
++  };
++  let replacementLines: string[];
++  if (intersect && uniqueRegions.length > 0 && writableSubs.length > 0) {
++    const subCall = `subtag(${writableSubs.map(quoteName).join(', ')})`;
++    replacementLines = uniqueRegions.flatMap(iso => {
++      const rText = existingRegionText.get(iso) ?? regionFilters.find(region => region.id === iso)?.filter;
++      return rText ? [`${subCall} && ${rText}`] : [];
++    });
++  } else {
++    const regLines = uniqueRegions.flatMap(iso => {
++      const rText = existingRegionText.get(iso) ?? regionFilters.find(region => region.id === iso)?.filter;
++      return rText ? [rText] : [];
++    });
++    const subLines = writableSubs.map(tag => `subtag(${quoteName(tag)})`);
++    replacementLines = [...regLines, ...subLines];
++  }
++  let inserted = false;
++  const next = filters.flatMap(filter => {
++    if (!isRegOrSubLine(filter)) return [filter];
++    if (!inserted) {
++      inserted = true;
++      return replacementLines;
++    }
++    return [];
++  });
++  if (!inserted && replacementLines.length) next.push(...replacementLines);
++  if (next.length === filters.length && next.every((filter, i) => filter === filters[i])) return filters;
++  const active = next.filter(filter => filter.trim() && filter !== noNodes);
++  if (active.length) return active;
++  return filters.some(filter => filter.trim()) ? [noNodes] : next;
++}
++
++export function setScopedIncludes(filters: string[], kind: IncludeKind, selected: string[], scopeRegionToSub: boolean): string[] {
++  if (kind !== 'region' && kind !== 'subscription') return setIncludes(filters, kind, selected);
++  const hasScoped = filters.some(filter => recogniseScopedRegionFilter(filter) !== null);
++  if (!scopeRegionToSub && !hasScoped) return setIncludes(filters, kind, selected);
++  const nextRegions = kind === 'region' ? selected : selectedIncludes(filters, 'region');
++  const nextSubs = kind === 'subscription' ? selected : selectedIncludes(filters, 'subscription');
++  return rewriteRegionAndSubscription(filters, nextRegions, nextSubs, scopeRegionToSub);
++}
++
++export function setRegionSubscriptionScope(filters: string[], scopeRegionToSub: boolean): string[] {
++  const regions = selectedIncludes(filters, 'region');
++  const subs = selectedIncludes(filters, 'subscription');
++  if (!regions.length || !subs.length) return filters;
++  return rewriteRegionAndSubscription(filters, regions, subs, scopeRegionToSub);
++}
++
+ // Nodes matching a set of filter lines, each distinct line compiled once, and none while there are no nodes to match:
+ // a closed group dialog still lists every region.
+ function matcher(nodes: Node[]) {
+@@ -115,27 +212,49 @@ function matcher(nodes: Node[]) {
+   };
+ }
+ const includeLines = (filters: string[]) => filters.map(filter => filter.trim()).filter(Boolean);
+-// A region counts the lines that select it, or its own filter when none does.
+-function regionLines(lines: string[], region: (typeof regionFilters)[number]) {
++// A region counts the lines that select it, or its own filter (scoped to selected subscriptions when active) when none does.
++function regionLines(lines: string[], region: (typeof regionFilters)[number], scopeSubs?: string[]) {
+   const kept = lines.filter(filter => {
+     const include = recogniseInclude(filter);
+-    return include?.kind === 'region' && include.values.includes(region.id);
++    if (include?.kind === 'region' && include.values.includes(region.id)) return true;
++    const scoped = recogniseScopedRegionFilter(filter);
++    return !!scoped && scoped.regions.includes(region.id);
+   });
+-  return kept.length ? kept : [region.filter];
++  if (kept.length) return kept;
++  if (scopeSubs?.length) {
++    const writable = scopeSubs.filter(isWritableName);
++    if (writable.length) return [`subtag(${writable.map(quoteName).join(', ')}) && ${region.filter}`];
++  }
++  return [region.filter];
+ }
+ // Counts and previews share the matches of the exact filter strings kept in the draft.
+-export function includeMatches(filters: string[], nodes: Node[]) {
++export function includeMatches(filters: string[], nodes: Node[], scopeRegionToSub = false) {
+   const lines = includeLines(filters);
+   const matching = matcher(nodes);
+-  return {selected: matching(lines), regions: new Map(regionFilters.map(region => [region.id, matching(regionLines(lines, region))]))};
++  const scopeSubs = scopeRegionToSub ? selectedIncludes(lines, 'subscription') : undefined;
++  return {selected: matching(lines), regions: new Map(regionFilters.map(region => [region.id, matching(regionLines(lines, region, scopeSubs))]))};
+ }
+-const subscriptionLabel = (tag: string, nodes: Node[], providers: Provider[]) => {
++type ManagedProvider = Provider & {'x-managed'?: boolean};
++const isManagedProvider = (provider: Provider): boolean => (provider as ManagedProvider)['x-managed'] === true;
++const isManagedInline = (provider: Provider): boolean => provider.kind === 'inline' && isManagedProvider(provider);
++const nodeSubtag = (node: Pick<Node, 'subscription_tag' | 'provider_id'>): string | null =>
++  node.subscription_tag ?? (node.provider_id === 'inline' ? 'inline' : null);
++const subscriptionLabel = (tag: string, nodes: Node[], providers: Provider[], inlineLabel?: string) => {
++  if (tag === 'inline' && providers.some(isManagedInline)) return inlineLabel ?? tag;
++  const managed = providers.find(provider => provider.kind === 'subscription' && isManagedProvider(provider) && provider.id === tag);
++  if (managed) return managed.name;
+   const owned = nodes.filter(node => node.subscription_tag === tag);
+   return providers.find(provider => provider.kind === 'subscription' && owned.some(node => node.provider_id === provider.id))?.name ?? tag;
+ };
+ // What a card names for the regions and subscriptions a group selects. Unlike includeChoices, it matches only the
+ // selected regions, since a card never lists the others.
+-export function selectedIncludeLabels(filters: string[], nodes: Node[], providers: Provider[], locale: string) {
++export function selectedIncludeLabels(
++  filters: string[],
++  nodes: Node[],
++  providers: Provider[],
++  locale: string,
++  inlineLabel?: string
++) {
+   const lines = includeLines(filters);
+   const matching = matcher(nodes);
+   const names = new Map(flagChoices(locale).map(region => [region.id, region.label]));
+@@ -146,11 +265,19 @@ export function selectedIncludeLabels(filters: string[], nodes: Node[], provider
+         return region ? [[id, {label: names.get(id) ?? id, count: matching(regionLines(lines, region)).length}] as const] : [];
+       })
+     ),
+-    subscriptions: new Map(selectedIncludes(filters, 'subscription').map(tag => [tag, subscriptionLabel(tag, nodes, providers)]))
++    subscriptions: new Map(selectedIncludes(filters, 'subscription').map(tag => [tag, subscriptionLabel(tag, nodes, providers, inlineLabel)]))
+   };
+ }
+-export function includeChoices(filters: string[], nodes: Node[], providers: Provider[], locale: string, declaredTags: string[] = []) {
+-  const matches = includeMatches(filters, nodes);
++export function includeChoices(
++  filters: string[],
++  nodes: Node[],
++  providers: Provider[],
++  locale: string,
++  declaredTags: string[] = [],
++  inlineLabel?: string,
++  scopeRegionToSub = false
++) {
++  const matches = includeMatches(filters, nodes, scopeRegionToSub);
+   const names = new Map(flagChoices(locale).map(region => [region.id, region.label]));
+   const regions = regionFilters.map(region => ({
+     id: region.id,
+@@ -158,15 +285,21 @@ export function includeChoices(filters: string[], nodes: Node[], providers: Prov
+     count: matches.regions.get(region.id)!.length
+   }));
+   const subscriptionIds = new Set(providers.filter(provider => provider.kind === 'subscription').map(provider => provider.id));
++  const managedSubscriptions = providers.filter(provider => provider.kind === 'subscription' && isManagedProvider(provider)).map(provider => provider.id);
++  const managedInlines = providers
++    .filter(provider => isManagedInline(provider) && (provider.node_count > 0 || nodes.some(node => node.provider_id === provider.id)))
++    .map(provider => provider.id);
+   const tags = new Set([
+     ...declaredTags,
++    ...managedSubscriptions,
+     ...nodes.flatMap(node => (node.subscription_tag && subscriptionIds.has(node.provider_id ?? '') ? [node.subscription_tag] : [])),
++    ...managedInlines,
+     ...selectedIncludes(filters, 'subscription')
+   ]);
+   const subscriptions = [...tags].map(tag => ({
+     id: tag,
+-    label: subscriptionLabel(tag, nodes, providers),
+-    count: nodes.filter(node => node.subscription_tag === tag).length,
++    label: subscriptionLabel(tag, nodes, providers, inlineLabel),
++    count: nodes.filter(node => nodeSubtag(node) === tag).length,
+     disabled: !isWritableName(tag)
+   }));
+   const nodeCounts = new Map<string, number>();
+@@ -193,7 +326,9 @@ export function retainedIncludes(before: string[], after: string[], nodes: Node[
+             kind === 'region'
+               ? before.filter(filter => {
+                   const include = recogniseInclude(filter);
+-                  return include?.kind === kind && include.values.includes(value);
++                  if (include?.kind === kind && include.values.includes(value)) return true;
++                  const scoped = recogniseScopedRegionFilter(filter);
++                  return !!scoped && scoped.regions.includes(value);
+                 })
+               : setIncludes([], kind, [value])
+           )
+@@ -203,9 +338,12 @@ export function retainedIncludes(before: string[], after: string[], nodes: Node[
+   return [...new Set(removed.filter(compileFilters(after)).map(node => node.name))];
+ }
+ 
+-export const advancedFilter = (filter: GroupFilterDraft) =>
+-  recogniseInclude(groupFilterText(filter) ?? filter.source)?.kind !== 'group' &&
+-  (filter.advanced || (filter.source !== noNodes && !recogniseInclude(filter.source) && !describeFilters([filter.source]).everyNode));
++export const advancedFilter = (filter: GroupFilterDraft) => {
++  const text = groupFilterText(filter) ?? filter.source;
++  if (recogniseInclude(text)?.kind === 'group') return false;
++  if (!filter.advanced && recogniseScopedRegionFilter(text) !== null) return false;
++  return filter.advanced || (filter.source !== noNodes && !recogniseInclude(filter.source) && !describeFilters([filter.source]).everyNode);
++};
+ export function editMembership(filters: GroupFilterDraft[], change: (values: string[]) => string[]): GroupFilterDraft[] {
+   const quick = filters.filter(filter => !advancedFilter(filter));
+   const hasAdvanced = filters.some(filter => advancedFilter(filter) && groupFilterText(filter)?.trim());
+diff --git a/src/features/policies/group/useGroupDialog.ts b/src/features/policies/group/useGroupDialog.ts
+index 4e872cbf..e3e35757 100644
+--- a/src/features/policies/group/useGroupDialog.ts
++++ b/src/features/policies/group/useGroupDialog.ts
+@@ -17,6 +17,7 @@ import {
+ } from '../../../dae/groupConditions';
+ import {describeFilters, isWritableName} from '../../../dae/groups';
+ import {
++  hasSeparateRegionAndSubscription,
+   includeChoices,
+   includesEveryNode,
+   setEveryNode,
+@@ -24,7 +25,8 @@ import {
+   advancedFilter,
+   editMembership,
+   selectedIncludes,
+-  setIncludes,
++  setScopedIncludes,
++  setRegionSubscriptionScope,
+   type IncludeKind
+ } from './groupIncludes';
+ import {nameText, readGroupEntries, writeGroupEntry, type GroupEntry, type GroupEntryUpdate} from '../../../dae/groups';
+@@ -144,6 +146,9 @@ export type GroupDialogView = {
+     matched: Array<{name: string; latency?: string; tone?: 'ok' | 'warn' | 'err'}>;
+     everyNode: boolean;
+     changeEveryNode: (value: boolean) => void;
++    scopeRegionToSub: boolean;
++    showScopeRegionToSub: boolean;
++    changeScopeRegionToSub: (value: boolean) => void;
+     advanced: boolean;
+     tags: Array<{id: string; label: string; nodeName: boolean; removeLabel: string; remove: () => void}>;
+     stillIn: string;
+@@ -191,6 +196,7 @@ type Draft = {
+   policy: string | null;
+   fixedIndex: string;
+   filters: GroupFilterDraft[];
++  scopeRegionToSub: boolean;
+   default: string | null;
+   final: string | null;
+   interrupt: string | null;
+@@ -249,9 +255,11 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     node: selectedIncludes(quickFilters, 'node'),
+     group: selectedIncludes(quickFilters, 'group')
+   };
++  const snapshotLabel = t('nodes.kind.snapshot');
++  const scopeRegionToSub = draft?.scopeRegionToSub ?? true;
+   const choices = useMemo(
+-    () => includeChoices(filters, nodes, providers.data?.providers ?? [], lang, declaredTags),
+-    [filters, nodes, providers.data, lang, declaredTags]
++    () => includeChoices(filters, nodes, providers.data?.providers ?? [], lang, declaredTags, snapshotLabel, scopeRegionToSub),
++    [filters, nodes, providers.data, lang, declaredTags, snapshotLabel, scopeRegionToSub]
+   );
+   const rawRoutes: RouteField[] = creating
+     ? manualPolicy(draft?.policy ?? null)
+@@ -536,7 +544,11 @@ export function useGroupDialog(input: Input): GroupDialogView {
+       groupSummary: selected.group.length ? t('group.selected', {n: selected.group.length}) : t('ui.none'),
+       nodeSummary: selected.node.length ? t('group.selected', {n: selected.node.length}) : t('ui.none'),
+       selected,
+-      change: (kind, value) => edit(prev => ({...prev, filters: editMembership(prev.filters, filters => setIncludes(filters, kind, value))})),
++      change: (kind, value) =>
++        edit(prev => ({
++          ...prev,
++          filters: editMembership(prev.filters, filters => setScopedIncludes(filters, kind, value, prev.scopeRegionToSub))
++        })),
+       count: t('group.memberCount', {n: choices.matchedNodes.length}),
+       names: [...new Set(choices.matchedNodes.map(node => node.name))],
+       matched: (() => {
+@@ -557,6 +569,14 @@ export function useGroupDialog(input: Input): GroupDialogView {
+         includesEveryNode(filters) &&
+         !draft?.filters.some(filter => advancedFilter(filter) && describeFilters([groupFilterText(filter) ?? filter.source]).everyNode),
+       changeEveryNode: value => edit(prev => ({...prev, filters: editMembership(prev.filters, filters => setEveryNode(filters, value))})),
++      scopeRegionToSub,
++      showScopeRegionToSub: selected.region.length > 0 && selected.subscription.length > 0,
++      changeScopeRegionToSub: value =>
++        edit(prev => ({
++          ...prev,
++          scopeRegionToSub: value,
++          filters: editMembership(prev.filters, filters => setRegionSubscriptionScope(filters, value))
++        })),
+       advanced: !!draft?.filters.some(advancedFilter),
+       tags: (['region', 'subscription', 'node', 'group'] as const).flatMap(kind =>
+         selected[kind].map(value => {
+@@ -571,10 +591,11 @@ export function useGroupDialog(input: Input): GroupDialogView {
+               edit(prev => ({
+                 ...prev,
+                 filters: editMembership(prev.filters, filters =>
+-                  setIncludes(
++                  setScopedIncludes(
+                     filters,
+                     kind,
+-                    selected[kind].filter(id => id !== value)
++                    selected[kind].filter(id => id !== value),
++                    prev.scopeRegionToSub
+                   )
+                 )
+               }))
+@@ -616,7 +637,9 @@ export function useGroupDialog(input: Input): GroupDialogView {
+       setHistory([]);
+       setProblem(null);
+       setTried(false);
+-      if (creating)
++      if (creating) {
++        const draftFilters = filters.map(filter => groupFilterDraft(filter));
++        const quick = groupFilterTexts(draftFilters.filter(filter => !advancedFilter(filter)));
+         setDraft({
+           name: '',
+           origin: source.main,
+@@ -624,7 +647,8 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           refused: false,
+           policy: defaultPolicy,
+           fixedIndex: String(fixedPolicyIndex(defaultPolicy) ?? 0),
+-          filters: filters.map(filter => groupFilterDraft(filter)),
++          filters: draftFilters,
++          scopeRegionToSub: !hasSeparateRegionAndSubscription(quick),
+           default: null,
+           final: null,
+           interrupt: null,
+@@ -632,7 +656,12 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           dialer: null,
+           landing: null
+         });
+-      else if (declared && !blocked)
++      } else if (declared && !blocked) {
++        const merged = filters.length
++          ? [...declared.entry.filters, ...filters.filter(filter => !declared.entry.filters.includes(filter))]
++          : declared.entry.filters;
++        const draftFilters = merged.map(filter => groupFilterDraft(filter));
++        const quick = groupFilterTexts(draftFilters.filter(filter => !advancedFilter(filter)));
+         setDraft({
+           name: declared.entry.name,
+           origin: declared.origin,
+@@ -640,10 +669,8 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           refused: false,
+           policy: declared.entry.policy,
+           fixedIndex: String(fixedPolicyIndex(declared.entry.policy) ?? 0),
+-          filters: (filters.length
+-            ? [...declared.entry.filters, ...filters.filter(filter => !declared.entry.filters.includes(filter))]
+-            : declared.entry.filters
+-          ).map(filter => groupFilterDraft(filter)),
++          filters: draftFilters,
++          scopeRegionToSub: !hasSeparateRegionAndSubscription(quick),
+           default: routeValue(declared.entry.default),
+           final: routeValue(declared.entry.final),
+           interrupt: declared.entry.interrupt,
+@@ -653,6 +680,7 @@ export function useGroupDialog(input: Input): GroupDialogView {
+             routeValue(declared.entry.landing ?? null) ??
+             (context.g?.members.length === 1 ? context.g.members[0].name : (selectedIncludes(declared.entry.filters, 'node')[0] ?? null))
+         });
++      }
+     },
+     view: () => {
+       session.next();
+diff --git a/src/features/policies/usePolicyGroup.ts b/src/features/policies/usePolicyGroup.ts
+index 4a54ef6a..3b620dfb 100644
+--- a/src/features/policies/usePolicyGroup.ts
++++ b/src/features/policies/usePolicyGroup.ts
+@@ -1,7 +1,7 @@
+ import {probeFallbackNotice, probeLevel} from '../shared/probe';
+ import type {ProbeOptions} from '../../store/probeOptions';
+ import {href} from '../../shell/route';
+-import {selectedIncludeLabels, selectedIncludes, recogniseInclude} from './group/groupIncludes';
++import {selectedIncludeLabels, selectedIncludes, recogniseInclude, recogniseScopedRegionFilter} from './group/groupIncludes';
+ import {quoteName, isWritableName} from '../../dae/groups';
+ import {useEffect, useEffectEvent, useMemo, useState} from 'react';
+ import {useT, useLang} from '../../i18n';
+@@ -132,8 +132,15 @@ export function usePolicyGroup(input: PolicyGroupInput) {
+     if (input.editRequested && declared.editable && !declared.open) openRequested();
+   }, [input.editRequested, declared.editable, declared.open]);
+   const filters = useMemo(() => (declaration.owner && declaration.owner !== 'ambiguous' ? declaration.owner.entry.filters : []), [declaration.owner]);
+-  const otherFilters = useMemo(() => filters.filter(filter => !recogniseInclude(filter)), [filters]);
+-  const named = useMemo(() => selectedIncludeLabels(filters, input.nodes ?? [], input.providers ?? [], lang), [filters, input.nodes, input.providers, lang]);
++  const otherFilters = useMemo(
++    () => filters.filter(filter => !recogniseInclude(filter) && !recogniseScopedRegionFilter(filter)),
++    [filters]
++  );
++  const snapshotLabel = t('nodes.kind.snapshot');
++  const named = useMemo(
++    () => selectedIncludeLabels(filters, input.nodes ?? [], input.providers ?? [], lang, snapshotLabel),
++    [filters, input.nodes, input.providers, lang, snapshotLabel]
++  );
+   const includes = {
+     filters: declaration.owner && declaration.owner !== 'ambiguous' ? (!filters.length || otherFilters.length ? otherFilters : null) : null,
+     tags: (['region', 'subscription', 'node', 'group'] as const).flatMap(kind =>
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 7d973b99..f56939d9 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1112,6 +1112,8 @@
+     "one": "{name}, {n} node",
+     "other": "{name}, {n} nodes"
+   },
++  "group.scopeRegionToSub": "Only match selected regions within selected subscriptions",
++  "group.scopeRegionToSubHelp": "Intersect region and subscription filters instead of combining all nodes from both.",
+   "group.subscriptions": "Subscriptions",
+   "group.takenName": "A group with this name already exists.",
+   "hint.config": "Accepted config files, validation and editing",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index ef77daaa..65189582 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -995,6 +995,8 @@
+   "group.selected": "已选 {n} 项",
+   "group.stillIn": "仍有 {n} 个节点符合其他 filter，会保留在组中。",
+   "group.subscriptionCount": "{name}，{n} 个节点",
++  "group.scopeRegionToSub": "仅匹配所选订阅内的所选地区节点",
++  "group.scopeRegionToSubHelp": "开启后按“订阅 ∩ 地区”筛选（例如仅使用该订阅中的美国节点）；关闭则合并全部。",
+   "group.subscriptions": "订阅",
+   "group.takenName": "已有同名的组。",
+   "hint.config": "生效的配置文件、校验与编辑",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index f528c175..95f1ea49 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -912,6 +912,8 @@
+   "group.selected": "已選 {n} 項",
+   "group.stillIn": "仍有 {n} 個節點符合其他 filter，會保留在群組中。",
+   "group.subscriptionCount": "{name}，{n} 個節點",
++  "group.scopeRegionToSub": "僅比對所選訂閱內的所選地區節點",
++  "group.scopeRegionToSubHelp": "開啟後按「訂閱 ∩ 地區」篩選；關閉則合併全部。",
+   "group.subscriptions": "訂閱",
+   "group.takenName": "已有同名的群組。",
+   "handoff.addSubscription": "新增訂閱",

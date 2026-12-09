@@ -104,6 +104,8 @@ impl Engine {
                         crate::compat::refresh_network();
                         crate::dns_transport::refresh_network();
                         crate::compat::refresh_tun_processes();
+                        crate::dns_server::maintain();
+                        crate::lan::maintain();
                     }
                 }
             }),
@@ -209,7 +211,15 @@ fn serve(listener: TcpListener, shutdown: Shutdown) {
         }
         match listener.accept() {
             Ok((stream, _)) => {
-                let Some(permit) = crate::admission::client() else { continue; };
+                let (permit, health_only) = match crate::admission::client() {
+                    Some(permit) => (permit, false),
+                    None => {
+                        let Some(permit) = crate::admission::health_fallback() else {
+                            continue;
+                        };
+                        (permit, true)
+                    }
+                };
                 // Windows accepted sockets inherit FIONBIO from the listener.
                 // Protocol handlers use blocking IO on every platform.
                 if stream.set_nonblocking(false).is_err() {
@@ -220,7 +230,7 @@ fn serve(listener: TcpListener, shutdown: Shutdown) {
                 };
                 let task = thread::Builder::new().name("local-client".into()).spawn(move || {
                     let _permit=permit;
-                    if let Err(err) = dispatch(stream) {
+                    if let Err(err) = dispatch(stream, health_only) {
                         if !matches!(
                             err.kind(),
                             io::ErrorKind::BrokenPipe
@@ -274,8 +284,17 @@ fn serve(listener: TcpListener, shutdown: Shutdown) {
     }
 }
 
-fn dispatch(mut stream: TcpStream) -> io::Result<()> {
-    let Some(header_permit)=crate::admission::headers() else {return Ok(())};
+fn dispatch(mut stream: TcpStream, mut health_only: bool) -> io::Result<()> {
+    let header_permit = match crate::admission::headers() {
+        Some(permit) => permit,
+        None => {
+            let Some(permit) = crate::admission::health_fallback() else {
+                return Ok(());
+            };
+            health_only = true;
+            permit
+        }
+    };
     if stopping() {
         return Ok(());
     }
@@ -284,6 +303,9 @@ fn dispatch(mut stream: TcpStream) -> io::Result<()> {
         Ok(None) => Ok(()),
         Ok(Some(first)) if first == socks5::VERSION => {
             drop(header_permit);
+            if health_only {
+                return Ok(());
+            }
             logs::debug(
                 "engine::inbound",
                 "Inbound connection accepted.",
@@ -291,7 +313,7 @@ fn dispatch(mut stream: TcpStream) -> io::Result<()> {
             );
             socks5::handle(stream)
         }
-        Ok(Some(_)) => http::handle_local(stream,header_permit),
+        Ok(Some(_)) => http::handle_local_with_mode(stream, header_permit, health_only),
         Err(err) => Err(err),
     }
 }

@@ -56,7 +56,7 @@ pub fn vmess(
     if share.protocol != "vmess" {
         return Err(invalid("节点分享链接不是 VMess"));
     }
-    let body = link_body(link)?;
+    let body = link_body(&share.link)?;
     let net = json::field(&body, "net").unwrap_or_default();
     if !matches!(net.as_str(), "" | "tcp" | "raw") {
         return Err(invalid(format!("VMess 传输层 `{net}` 尚未实现")));
@@ -129,14 +129,18 @@ fn cmd_key(uuid: &[u8; 16]) -> [u8; 16] {
 
 /// The Base64 JSON payload of a `vmess://` link.
 fn link_body(link: &str) -> io::Result<String> {
-    let body = link
+    let rest = link
         .split_once("://")
         .map(|(_, rest)| rest)
         .ok_or_else(|| invalid("VMess 链接缺少 scheme"))?;
-    let body = body.split('#').next().unwrap_or(body);
-    let decoded =
-        base64::decode(body.trim()).ok_or_else(|| invalid("VMess 链接不是有效的 Base64"))?;
-    String::from_utf8(decoded).map_err(|_| invalid("VMess 链接不是有效的 UTF-8"))
+    let (data, _, _) = share::split_opaque_link(rest);
+    let mut decoded = base64::decode_flexible(data)
+        .or_else(|| base64::decode_flexible(data.trim_end_matches('/')))
+        .ok_or_else(|| invalid("VMess 链接不是有效的 Base64"))?;
+    while decoded.last() == Some(&0) {
+        decoded.pop();
+    }
+    Ok(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 struct Session {

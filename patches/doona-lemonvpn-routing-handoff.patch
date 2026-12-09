@@ -1,0 +1,2120 @@
+diff --git a/src/api/api.ts b/src/api/api.ts
+index 727bddfd..e9aad067 100644
+--- a/src/api/api.ts
++++ b/src/api/api.ts
+@@ -70,8 +70,9 @@ export type GroupRemovalRequest = {
+   group_id: string;
+   replacement: string | null;
+   sources: Array<{source_id: string; content_sha256: string; content: string}>;
++  preserve_handoff?: boolean;
+ };
+-export type GroupRemovalResult = {generation_id: string; deleted: number; replacement: string | null; changed_sources: number};
++export type GroupRemovalResult = {generation_id: string; deleted: number; replacement: string | null; changed_sources: number; handoff_saved?: boolean};
+ export type NodeGroupsUpdate = {generation_id: string; group_ids: string[]; expected_group_ids: string[]};
+ export type NodeGroupsBatchUpdate = {generation_id: string; edits: Array<{node_id: string; group_ids: string[]; expected_group_ids: string[]}>};
+ export type NodeGroupsBatchResult = {generation_id: string; changed: boolean; changed_nodes: number; total_nodes: number};
+diff --git a/src/api/invalidation.ts b/src/api/invalidation.ts
+index e913dc44..31e4e581 100644
+--- a/src/api/invalidation.ts
++++ b/src/api/invalidation.ts
+@@ -39,7 +39,8 @@ export type ResourceName =
+   | 'geoCategories'
+   | 'geoDetails'
+   | 'dnsWireStats'
+-  | 'dnsWireCache';
++  | 'dnsWireCache'
++  | 'routingHandoff';
+ 
+ // The contract's Invalidates column (events.md). An operation's own changes arrive as the `runtime.updated` or
+ // `generation.changed` they produce, and its waiter refetches the operation, so `operation.updated` refreshes nothing here.
+@@ -74,7 +75,8 @@ export const invalidations: Record<EventKind, {now: ResourceName[] | 'all'}> = {
+       'groupProbeMembers',
+       'nodes',
+       'connections',
+-      'chainActivity'
++      'chainActivity',
++      'routingHandoff'
+     ]
+   },
+   'flow.updated': {now: ['flows', 'flow']},
+@@ -109,7 +111,8 @@ export const invalidations: Record<EventKind, {now: ResourceName[] | 'all'}> = {
+       'runtimeOutbounds',
+       'datapath',
+       'flows',
+-      'flow'
++      'flow',
++      'routingHandoff'
+     ]
+   }
+ };
+diff --git a/src/features/activity/ActivityHub.tsx b/src/features/activity/ActivityHub.tsx
+index db83c18e..efb54342 100644
+--- a/src/features/activity/ActivityHub.tsx
++++ b/src/features/activity/ActivityHub.tsx
+@@ -5,6 +5,7 @@ import {useCapabilities} from '../../store';
+ import type {PageProps} from '../../shell/routes';
+ import {within} from '../../shell/route';
+ import {Activity as Dashboard} from '../../shell/widgets/Dashboard';
++import {RoutingHandoffBanner} from '../shared/RoutingHandoffBanner';
+ 
+ const Connections = lazy(withCatalogue('rest', () => import('../connections/Connections').then(module => ({default: module.Connections}))));
+ 
+@@ -13,7 +14,18 @@ export function Activity(props: PageProps) {
+   const capabilities = useCapabilities();
+   const section = new URLSearchParams(props.query).get('section') === 'connections' ? 'connections' : 'dashboard';
+   const available = capabilities.data?.resources.connections.available !== false;
+-  const items = [{id: 'dashboard', label: t('activity.dashboardTab'), content: <Dashboard {...props} />}];
++  const items = [
++    {
++      id: 'dashboard',
++      label: t('activity.dashboardTab'),
++      content: (
++        <>
++          <RoutingHandoffBanner go={props.go} />
++          <Dashboard {...props} />
++        </>
++      )
++    }
++  ];
+   if (available)
+     items.push({
+       id: 'connections',
+diff --git a/src/features/nodes/Nodes.tsx b/src/features/nodes/Nodes.tsx
+index 2a3a1246..68b56fd5 100644
+--- a/src/features/nodes/Nodes.tsx
++++ b/src/features/nodes/Nodes.tsx
+@@ -23,6 +23,8 @@ import type {PageProps} from '../../shell/routes';
+ import {ProviderCards} from './ProviderCards';
+ import {NodeTable} from './NodeTable';
+ import {useNodesPage} from './useNodesPage';
++import {SourceRemoveDialog} from './SourceRemoveDialog';
++import {RoutingHandoffBanner} from '../shared/RoutingHandoffBanner';
+ // Dialog-only fields load when their editor opens, not with the node list.
+ const XhttpOptions = lazy(() => import('./XhttpOptions').then(module => ({default: module.XhttpOptions})));
+ const SubscriptionFields = lazy(() => import('./SubscriptionFields').then(module => ({default: module.SubscriptionFields})));
+@@ -37,6 +39,7 @@ export function Nodes(props: PageProps) {
+     nodeTable,
+     noSources,
+     add,
++    addProvider,
+     adding,
+     detected,
+     importError,
+@@ -56,6 +59,7 @@ export function Nodes(props: PageProps) {
+     headerDuplicates,
+     setXhttp,
+     removing,
++    smartRemovalTarget,
+     dialogTitle,
+     formValid,
+     formReason,
+@@ -84,6 +88,7 @@ export function Nodes(props: PageProps) {
+   );
+   const list = (
+     <>
++      <RoutingHandoffBanner go={props.go} onAddSubscription={addProvider ?? add ?? undefined} />
+       {noSources && intro}
+       <ErrorMessage error={error} onRetry={reload} />
+       {noSources ? (
+@@ -294,9 +299,14 @@ export function Nodes(props: PageProps) {
+           </Form>
+         )}
+       </ModalDialog>
++      <SourceRemoveDialog
++        target={smartRemovalTarget}
++        onClose={() => setDialog(null)}
++        onRemoved={reload}
++      />
+       <ConfirmDialog
+         title={dialogTitle}
+-        isOpen={removing}
++        isOpen={removing && !smartRemovalTarget}
+         onCancel={() => setDialog(null)}
+         confirmLabel={submitLabel}
+         isPending={pending}
+diff --git a/src/features/nodes/SourceRemoveDialog.tsx b/src/features/nodes/SourceRemoveDialog.tsx
+new file mode 100644
+index 00000000..88ea96af
+--- /dev/null
++++ b/src/features/nodes/SourceRemoveDialog.tsx
+@@ -0,0 +1,495 @@
++import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
++import {useLang, useT, formatList} from '../../i18n';
++import {errorText} from '../../api/error';
++import {refetchAll} from '../../store/resourceCore';
++import {ConfirmDialog, ErrorMessage, InlineAlert, Switch, toast, type Problem} from '../../ui/ui';
++import {SearchSelect, type SearchSection} from '../../ui/SearchSelect';
++import {Select} from '../../ui/ResourceFields';
++import {
++  fetchRemovalPlan,
++  submitSourceRemoval,
++  type GroupRemovalActionRequest,
++  type RemovalPlan,
++  type RemoveSourceRequest
++} from '../shared/routingHandoff';
++
++type GroupChoiceMode = 'replace_provider' | 'replace_nodes' | 'placeholder';
++type GroupChoiceDraft = {
++  mode: GroupChoiceMode;
++  providerId: string;
++  nodeName: string;
++};
++
++export type RemovalTarget = {
++  kind: 'provider' | 'node';
++  id: string;
++  name: string;
++};
++
++export function SourceRemoveDialog({
++  target,
++  onClose,
++  onRemoved
++}: {
++  target: RemovalTarget | null;
++  onClose: () => void;
++  onRemoved: () => void;
++}) {
++  if (!target) return null;
++  return <SourceRemoveInner key={`${target.kind}:${target.id}`} target={target} onClose={onClose} onRemoved={onRemoved} />;
++}
++
++function SourceRemoveInner({
++  target,
++  onClose,
++  onRemoved
++}: {
++  target: RemovalTarget;
++  onClose: () => void;
++  onRemoved: () => void;
++}) {
++  const t = useT();
++  const lang = useLang();
++  const [plan, setPlan] = useState<RemovalPlan | null>(null);
++  const [loadError, setLoadError] = useState<Error | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [reloadSeq, setReloadSeq] = useState(0);
++  const [submitting, setSubmitting] = useState(false);
++  const [problem, setProblem] = useState<Problem | null>(null);
++  const [groupChoices, setGroupChoices] = useState<Record<string, GroupChoiceDraft>>({});
++  const [directReplacement, setDirectReplacement] = useState('');
++  const [keepEmptyGroup, setKeepEmptyGroup] = useState(false);
++  const mounted = useRef(true);
++
++  useEffect(() => {
++    mounted.current = true;
++    return () => {
++      mounted.current = false;
++    };
++  }, []);
++
++  const reloadPlan = useCallback(() => {
++    setLoading(true);
++    setLoadError(null);
++    setProblem(null);
++    setReloadSeq(n => n + 1);
++  }, []);
++
++  useEffect(() => {
++    const controller = new AbortController();
++    void fetchRemovalPlan(target.kind, target.id, controller.signal).then(
++      loaded => {
++        if (controller.signal.aborted || !mounted.current) return;
++        setPlan(loaded);
++        const firstProvider = loaded.remaining_providers[0]?.id ?? '';
++        const firstNode = loaded.remaining_nodes[0]?.name ?? '';
++        const defaultMode: GroupChoiceMode =
++          loaded.remaining_node_count === 0
++            ? 'placeholder'
++            : firstProvider
++              ? 'replace_provider'
++              : 'replace_nodes';
++        const initialGroups: Record<string, GroupChoiceDraft> = {};
++        for (const group of loaded.emptied_groups) {
++          initialGroups[group.name] = {
++            mode: defaultMode,
++            providerId: firstProvider,
++            nodeName: firstNode
++          };
++        }
++        setGroupChoices(initialGroups);
++
++        if (loaded.remaining_node_count > 0 && loaded.direct_references.length > 0) {
++          const preferredGroup =
++            loaded.unaffected_groups[0]?.name ??
++            (defaultMode !== 'placeholder' ? loaded.emptied_groups[0]?.name : undefined);
++          const requiresProxy = loaded.direct_references.some(ref => ref.requires_proxy);
++          setDirectReplacement(preferredGroup ?? firstNode ?? (requiresProxy ? '' : 'direct'));
++        } else {
++          setDirectReplacement('');
++        }
++        setLoading(false);
++      },
++      err => {
++        if (controller.signal.aborted || !mounted.current) return;
++        setLoadError(err instanceof Error ? err : new Error(String(err)));
++        setLoading(false);
++      }
++    );
++    return () => controller.abort();
++  }, [target.kind, target.id, reloadSeq]);
++
++  const hasRemainingNodes = (plan?.remaining_node_count ?? 0) > 0;
++  const hasImpacts = !!plan && (plan.emptied_groups.length > 0 || plan.direct_references.length > 0);
++  const zeroNodePlaceholder = !!plan && !hasRemainingNodes && hasImpacts;
++
++  // Groups that remain valid outbounds for direct-reference retargeting (including emptied groups being refilled!).
++  const survivingGroupNames = useMemo(() => {
++    if (!plan) return [];
++    const names = plan.unaffected_groups.map(g => g.name);
++    for (const eg of plan.emptied_groups) {
++      const draft = groupChoices[eg.name];
++      if (draft && (draft.mode === 'replace_provider' || draft.mode === 'replace_nodes') && !names.includes(eg.name)) {
++        names.push(eg.name);
++      }
++    }
++    return names;
++  }, [plan, groupChoices]);
++
++  const directRequiresProxy = useMemo(
++    () => (plan?.direct_references ?? []).some(ref => ref.requires_proxy),
++    [plan]
++  );
++  const directAllowsBlock = useMemo(
++    () => !directRequiresProxy && (plan?.direct_references ?? []).every(ref => ref.allow_block),
++    [plan, directRequiresProxy]
++  );
++
++  const directSections = useMemo<SearchSection[]>(() => {
++    if (!plan || !hasRemainingNodes || !plan.direct_references.length) return [];
++    const sections: SearchSection[] = [];
++    if (survivingGroupNames.length > 0) {
++      sections.push({
++        id: 'groups',
++        title: t('rr.outboundGroups'),
++        items: survivingGroupNames.map(name => ({id: name, label: name}))
++      });
++    }
++    if (!directRequiresProxy) {
++      const builtinItems = [{id: 'direct', label: t('rr.direct')}];
++      if (directAllowsBlock) builtinItems.push({id: 'block', label: t('rr.block')});
++      sections.push({
++        id: 'builtin',
++        title: t('nodes.kind.builtin'),
++        items: builtinItems
++      });
++    }
++    if (plan.remaining_nodes.length > 0) {
++      sections.push({
++        id: 'nodes',
++        title: t('policy.pickNodes'),
++        items: plan.remaining_nodes.map(node => ({
++          id: node.name,
++          label: node.name,
++          desc: node.subscription_tag ?? node.provider_id ?? undefined
++        }))
++      });
++    }
++    return sections;
++  }, [plan, hasRemainingNodes, survivingGroupNames, directRequiresProxy, directAllowsBlock, t]);
++
++  const remainingNodeSections = useMemo<SearchSection[]>(() => {
++    if (!plan || !plan.remaining_nodes.length) return [];
++    const byOwner = new Map<string, typeof plan.remaining_nodes>();
++    for (const node of plan.remaining_nodes) {
++      const owner = node.subscription_tag ?? node.provider_id ?? t('nodes.kind.unattributed');
++      const list = byOwner.get(owner) ?? [];
++      list.push(node);
++      byOwner.set(owner, list);
++    }
++    return [...byOwner].map(([owner, list]) => ({
++      id: `owner-${owner}`,
++      title: owner,
++      items: list.map(n => ({id: n.name, label: n.name, desc: n.protocol}))
++    }));
++  }, [plan, t]);
++
++  const effectiveDirectReplacement = useMemo(() => {
++    if (!directSections.length) return '';
++    const offeredIds = directSections.flatMap(s => s.items.map(i => i.id));
++    if (offeredIds.includes(directReplacement)) return directReplacement;
++    return offeredIds[0] ?? '';
++  }, [directSections, directReplacement]);
++
++  const canSubmit = useMemo(() => {
++    if (!plan || loading || submitting || !!loadError) return false;
++    if (!hasRemainingNodes) return true;
++    for (const eg of plan.emptied_groups) {
++      const draft = groupChoices[eg.name];
++      if (!draft) return false;
++      if (draft.mode === 'replace_provider' && !draft.providerId) return false;
++      if (draft.mode === 'replace_nodes' && !draft.nodeName) return false;
++    }
++    if (plan.direct_references.length > 0 && !effectiveDirectReplacement) return false;
++    return true;
++  }, [plan, loading, submitting, loadError, hasRemainingNodes, groupChoices, effectiveDirectReplacement]);
++
++  const confirmLabel = useMemo(() => {
++    if (!plan || !hasImpacts) return t('nodes.remove', {name: target.name});
++    if (zeroNodePlaceholder) {
++      const anyRefs =
++        plan.direct_references.length > 0 || plan.emptied_groups.some(g => g.reference_count > 0) || keepEmptyGroup;
++      return t(anyRefs ? 'nodes.parkAndRemove' : 'nodes.remove', {name: target.name});
++    }
++    return t('nodes.replaceAndRemove', {name: target.name});
++  }, [plan, hasImpacts, zeroNodePlaceholder, keepEmptyGroup, t, target.name]);
++
++  const confirm = async () => {
++    if (!plan || !canSubmit) return;
++    setSubmitting(true);
++    setProblem(null);
++    try {
++      const group_actions: Record<string, GroupRemovalActionRequest> = {};
++      for (const eg of plan.emptied_groups) {
++        if (!hasRemainingNodes) {
++          group_actions[eg.name] = {action: 'placeholder', keep_empty_group: keepEmptyGroup};
++        } else {
++          const draft = groupChoices[eg.name];
++          if (draft?.mode === 'replace_provider') {
++            group_actions[eg.name] = {action: 'replace_provider', provider_id: draft.providerId};
++          } else if (draft?.mode === 'replace_nodes') {
++            group_actions[eg.name] = {action: 'replace_nodes', node_names: [draft.nodeName]};
++          } else {
++            group_actions[eg.name] = {action: 'placeholder', keep_empty_group: false};
++          }
++        }
++      }
++
++      const request: RemoveSourceRequest = {
++        target_kind: target.kind,
++        target_id: target.id,
++        generation_id: plan.generation_id,
++        group_actions,
++        direct_action:
++          plan.direct_references.length === 0
++            ? 'none'
++            : hasRemainingNodes
++              ? 'replace'
++              : 'placeholder',
++        direct_replacement:
++          plan.direct_references.length > 0 && hasRemainingNodes ? effectiveDirectReplacement : null
++      };
++
++      const result = await submitSourceRemoval(request);
++      await refetchAll();
++      onRemoved();
++      toast(
++        'positive',
++        t(result.handoff_saved ? 'nodes.removedWithHandoff' : 'nodes.removed', {name: target.name})
++      );
++      if (mounted.current) onClose();
++    } catch (error) {
++      const text = errorText(error, t);
++      if (mounted.current) {
++        setProblem(prev => ({id: (prev?.id ?? 0) + 1, text, kind: 'negative'}));
++        setReloadSeq(n => n + 1);
++      } else {
++        toast('negative', text);
++      }
++    } finally {
++      if (mounted.current) setSubmitting(false);
++    }
++  };
++
++  const title = t(target.kind === 'provider' ? 'nodes.removeProviderTitle' : 'nodes.removeNodeTitle', {name: target.name});
++  const totalZeroNodeRefs = plan
++    ? plan.direct_references.length + plan.emptied_groups.reduce((sum, g) => sum + g.reference_count, 0)
++    : 0;
++
++  return (
++    <ConfirmDialog
++      title={title}
++      isOpen
++      onCancel={onClose}
++      confirmLabel={confirmLabel}
++      isPending={submitting}
++      isDisabled={!canSubmit}
++      error={problem}
++      scrollBody
++      onConfirm={() => void confirm()}
++    >
++      <div className="rp-col">
++        {loading && (
++          <p className="rp-label" role="status">
++            {t('ui.loading')}
++          </p>
++        )}
++        <ErrorMessage error={loadError} onRetry={reloadPlan} />
++
++        {plan && !hasImpacts && (
++          <>
++            <p className="rp-label">
++              {t(target.kind === 'provider' ? 'nodes.removeProviderHelp' : 'nodes.removeNodeHelp')}
++            </p>
++            {plan.shrinking_groups.length > 0 && (
++              <p className="rp-note">
++                {t('nodes.removeShrinkingGroups', {
++                  groups: formatList(
++                    lang,
++                    plan.shrinking_groups.map(g => `${g.name} (${g.after_count})`)
++                  )
++                })}
++              </p>
++            )}
++          </>
++        )}
++
++        {plan && hasRemainingNodes && hasImpacts && (
++          <>
++            <p className="rp-label">{t('nodes.removeReplaceIntro')}</p>
++
++            {plan.emptied_groups.map(group => {
++              const draft = groupChoices[group.name] ?? {
++                mode: plan.remaining_providers.length ? 'replace_provider' : 'replace_nodes',
++                providerId: plan.remaining_providers[0]?.id ?? '',
++                nodeName: plan.remaining_nodes[0]?.name ?? ''
++              };
++              const modeOptions = [
++                ...(plan.remaining_providers.length > 0
++                  ? [{id: 'replace_provider', label: t('nodes.replaceModeProvider')}]
++                  : []),
++                {id: 'replace_nodes', label: t('nodes.replaceModeNode')},
++                {id: 'placeholder', label: t('nodes.replaceModePlaceholder')}
++              ];
++              return (
++                <div key={group.name} className="rp-col">
++                  <strong>{t('nodes.emptiedGroupHeader', {name: group.name})}</strong>
++                  {group.references.length > 0 && (
++                    <span className="rp-note">
++                      {t('nodes.emptiedGroupRefs', {refs: formatList(lang, group.references)})}
++                    </span>
++                  )}
++                  <Select
++                    label={t('nodes.replaceStrategyLabel')}
++                    value={draft.mode}
++                    disabled={submitting}
++                    items={modeOptions}
++                    onChange={mode =>
++                      setGroupChoices(prev => ({
++                        ...prev,
++                        [group.name]: {...draft, mode: mode as GroupChoiceMode}
++                      }))
++                    }
++                  />
++                  {draft.mode === 'replace_provider' && (
++                    <Select
++                      label={t('nodes.replaceProviderPick')}
++                      value={draft.providerId}
++                      disabled={submitting}
++                      items={plan.remaining_providers.map(p => ({
++                        id: p.id,
++                        label: `${p.name} (${p.node_count})`
++                      }))}
++                      onChange={providerId =>
++                        setGroupChoices(prev => ({
++                          ...prev,
++                          [group.name]: {...draft, providerId}
++                        }))
++                      }
++                    />
++                  )}
++                  {draft.mode === 'replace_nodes' && (
++                    <SearchSelect
++                      label={t('nodes.replaceNodePick')}
++                      searchLabel={t('ui.filterOutbounds')}
++                      value={draft.nodeName}
++                      sections={remainingNodeSections}
++                      isDisabled={submitting}
++                      onChange={nodeName =>
++                        setGroupChoices(prev => ({
++                          ...prev,
++                          [group.name]: {...draft, nodeName}
++                        }))
++                      }
++                    />
++                  )}
++                </div>
++              );
++            })}
++
++            {plan.direct_references.length > 0 && (
++              <div className="rp-col">
++                <strong>
++                  {t('nodes.directRefsHeader', {n: plan.direct_references.length})}
++                </strong>
++                <ul>
++                  {plan.direct_references.map(ref => (
++                    <li key={ref.id} className="rp-note">
++                      {ref.label} → {ref.current_outbound}
++                    </li>
++                  ))}
++                </ul>
++                <SearchSelect
++                  label={t('nodes.directReplacementLabel')}
++                  searchLabel={t('ui.filterOutbounds')}
++                  value={effectiveDirectReplacement}
++                  sections={directSections}
++                  isDisabled={submitting}
++                  description={t('nodes.directReplacementHelp')}
++                  onChange={setDirectReplacement}
++                />
++              </div>
++            )}
++
++            {plan.shrinking_groups.length > 0 && (
++              <p className="rp-note">
++                {t('nodes.removeShrinkingGroups', {
++                  groups: formatList(
++                    lang,
++                    plan.shrinking_groups.map(g => `${g.name} (${g.after_count})`)
++                  )
++                })}
++              </p>
++            )}
++          </>
++        )}
++
++        {plan && zeroNodePlaceholder && (
++          <>
++            <InlineAlert tone="informative" title={t('nodes.zeroNodePlaceholderTitle')}>
++              {t(
++                totalZeroNodeRefs > 0
++                  ? 'nodes.zeroNodePlaceholderDesc'
++                  : 'nodes.zeroNodeNoRefsDesc',
++                {n: totalZeroNodeRefs}
++              )}
++            </InlineAlert>
++
++            {plan.emptied_groups.length > 0 && (
++              <div className="rp-col">
++                <span className="rp-label">
++                  {t('nodes.zeroNodeGroupsList', {
++                    groups: formatList(
++                      lang,
++                      plan.emptied_groups.map(g => g.name)
++                    )
++                  })}
++                </span>
++                <ul>
++                  {plan.emptied_groups
++                    .filter(g => g.references.length > 0)
++                    .map(g => (
++                      <li key={g.name} className="rp-note">
++                        {g.name}：{formatList(lang, g.references)}
++                      </li>
++                    ))}
++                </ul>
++              </div>
++            )}
++
++            {plan.direct_references.length > 0 && (
++              <ul>
++                {plan.direct_references.map(ref => (
++                  <li key={ref.id} className="rp-note">
++                    {ref.label} → {ref.current_outbound}
++                  </li>
++                ))}
++              </ul>
++            )}
++
++            {plan.emptied_groups.length > 0 && (
++              <Switch
++                isSelected={keepEmptyGroup}
++                isDisabled={submitting}
++                onChange={setKeepEmptyGroup}
++                description={t('nodes.keepEmptyGroupHelp')}
++              >
++                {t('nodes.keepEmptyGroup')}
++              </Switch>
++            )}
++          </>
++        )}
++      </div>
++    </ConfirmDialog>
++  );
++}
+diff --git a/src/features/nodes/useNodesPage.ts b/src/features/nodes/useNodesPage.ts
+index 86921434..c245d10a 100644
+--- a/src/features/nodes/useNodesPage.ts
++++ b/src/features/nodes/useNodesPage.ts
+@@ -94,6 +94,7 @@ export function useNodesPage({go, query}: PageProps) {
+   const capabilities = useCapabilities().data;
+   const resources = capabilities?.resources;
+   const subscriptionDelete = (capabilities?.extensions?.['x-node-management'] as {subscription_delete?: boolean} | undefined)?.subscription_delete === true;
++  const removalPlanSupported = (capabilities?.extensions?.['x-node-management'] as {removal_plan?: boolean} | undefined)?.removal_plan === true;
+   const createOptions = resources?.providers.create_options;
+   const changes = dialog?.kind === 'editProvider' ? providerChanges(form, dialog.entry, createOptions?.cache) : null;
+   const edited = changes
+@@ -559,8 +560,15 @@ export function useNodesPage({go, query}: PageProps) {
+   // Removing a subscription, or renaming it where the write cannot carry every filter along, would leave the groups
+   // whose filters name it matching nothing, or everything once a last filter goes, so both wait until those groups
+   // are changed on the Policies page.
+-  const removal = subscriptionRemoval(config.data?.sources, config.loading, dialog?.kind === 'removeProvider' ? dialog.item : null);
+-  const blockedTag = dialog?.kind === 'removeProvider' && dialog.item.kind === 'subscription' ? dialog.item.name : subscriptionEdit.blockedTag;
++  const removal = subscriptionRemoval(
++    config.data?.sources,
++    config.loading,
++    dialog?.kind === 'removeProvider' && !removalPlanSupported ? dialog.item : null
++  );
++  const blockedTag =
++    dialog?.kind === 'removeProvider' && !removalPlanSupported && dialog.item.kind === 'subscription'
++      ? dialog.item.name
++      : subscriptionEdit.blockedTag;
+   const blockers =
+     dialog?.kind === 'editProvider' && blockedTag !== null
+       ? [...new Set(sources.flatMap(item => groupsNamingTag(item.content, blockedTag)))]
+@@ -756,6 +764,12 @@ export function useNodesPage({go, query}: PageProps) {
+       setForm(previous => ({...previous, value: writeXhttp(previous.value, change)}));
+     },
+     removing,
++    smartRemovalTarget:
++      removalPlanSupported && dialog?.kind === 'removeProvider'
++        ? {kind: 'provider' as const, id: dialog.item.id, name: dialog.item.name}
++        : removalPlanSupported && dialog?.kind === 'removeNode'
++          ? {kind: 'node' as const, id: dialog.item.id, name: dialog.item.name}
++          : null,
+     dialogTitle,
+     formValid,
+     nodeNameError,
+diff --git a/src/features/policies/Policies.tsx b/src/features/policies/Policies.tsx
+index da5debaa..ddf4437b 100644
+--- a/src/features/policies/Policies.tsx
++++ b/src/features/policies/Policies.tsx
+@@ -59,6 +59,8 @@ import type {OutboundCatalogue} from '../shared/groupText';
+ import {isWritableName, quoteName} from '../../dae/groups';
+ import {ChainInspector} from './ProxyChain';
+ import {GroupRemoveDialog} from './group/GroupRemoveDialog';
++import {RoutingHandoffBanner} from '../shared/RoutingHandoffBanner';
++import {RoutingHandoffDialog} from '../shared/RoutingHandoffDialog';
+ 
+ // The loaded tile's and scroll panel's heights (`.rp-node`, `.rp-nodegrid` in nodes.css).
+ const nodeTileHeight = 56;
+@@ -428,6 +430,11 @@ export function Policies(props: PageProps) {
+   );
+   const panel = (
+     <>
++      <RoutingHandoffBanner
++        go={props.go}
++        handoff={m.handoff}
++        onCreateGroup={!m.createDisabled ? () => m.create.show([], false) : undefined}
++      />
+       <ActionHelp reason={m.createDisabled ? m.create.tip : null}>
+         <Toolbar page>
+           {m.showKinds && <Segmented label={m.kindLabel} value={m.kind} onChange={m.setKind} items={m.kindItems} />}
+@@ -458,6 +465,13 @@ export function Policies(props: PageProps) {
+         panel
+       )}
+       <GroupDialog model={m.create} details={null} />
++      <RoutingHandoffDialog
++        handoff={m.handoff}
++        open={m.handoffPromptGroup !== null}
++        defaultTargetGroup={m.handoffPromptGroup}
++        createdJustNow
++        onClose={m.closeHandoffPrompt}
++      />
+     </div>
+   );
+ }
+diff --git a/src/features/policies/group/GroupRemoveDialog.tsx b/src/features/policies/group/GroupRemoveDialog.tsx
+index ad473da0..efb9c7e7 100644
+--- a/src/features/policies/group/GroupRemoveDialog.tsx
++++ b/src/features/policies/group/GroupRemoveDialog.tsx
+@@ -5,7 +5,7 @@ import {useConfig, useCompleteness} from '../../../store/config';
+ import {refetchAll, useCapabilities, useGroups, useNodes} from '../../../store';
+ import {useAction} from '../../../store/action';
+ import {editProblem, type MainSourceEdit} from '../../../store/mainSource';
+-import {ConfirmDialog, ErrorMessage, toast, type Problem} from '../../../ui/ui';
++import {ConfirmDialog, ErrorMessage, Switch, toast, type Problem} from '../../../ui/ui';
+ import {SearchSelect} from '../../../ui/SearchSelect';
+ import {groupReferenceDetails, planGroupRemoval, removeGroupEntry, excludedReplacements} from '../../../dae/groupRemoval';
+ import {isWritableName} from '../../../dae/groups';
+@@ -32,6 +32,8 @@ function Removal({name, close, source, declaration}: Props) {
+   const capabilities = useCapabilities();
+   const atomic =
+     !!api.deleteGroup && (capabilities.data?.extensions?.['x-group-management'] as {replace_references?: boolean} | undefined)?.replace_references === true;
++  const handoffSupported =
++    (capabilities.data?.extensions?.['x-group-management'] as {routing_handoff?: boolean} | undefined)?.routing_handoff === true;
+   const resourcesEnabled = (capabilities.data?.extensions?.['x-rules-runtime'] as {available?: boolean} | undefined)?.available === true;
+   const runtime = useRulesRuntime(resourcesEnabled);
+   const document = runtime.data?.document;
+@@ -52,6 +54,7 @@ function Removal({name, close, source, declaration}: Props) {
+   const needsGroup = refs.some(ref => ref.kind === 'group-filter');
+   const needsProxy = refs.some(ref => ref.kind === 'chain');
+   const [replacement, setReplacement] = useState('');
++  const [preserveHandoff, setPreserveHandoff] = useState(true);
+   const [problem, setProblem] = useState<Problem | null>(null);
+   const present = useRef(true);
+   useEffect(() => {
+@@ -110,6 +113,7 @@ function Removal({name, close, source, declaration}: Props) {
+               generation_id: config.data!.generation_id!,
+               group_id: `group-${name}`,
+               replacement: hasRefs ? replacement : null,
++              ...(hasRefs && handoffSupported && replacement === 'direct' && preserveHandoff ? {preserve_handoff: true} : {}),
+               sources: planned.map(item => ({
+                 source_id: item.id,
+                 content_sha256: sources.find(old => old.id === item.id)!.content_sha256,
+@@ -136,7 +140,7 @@ function Removal({name, close, source, declaration}: Props) {
+         if (saved.kind !== 'ok') return;
+       }
+       setModeDraft(null);
+-      toast('positive', t('group.removed', {name}));
++      toast('positive', t(result?.handoff_saved ? 'group.removedWithHandoff' : 'group.removed', {name}));
+       close();
+       void refetchAll();
+     } catch (error) {
+@@ -182,6 +186,11 @@ function Removal({name, close, source, declaration}: Props) {
+             isDisabled={pending || !atomic}
+             description={t(needsGroup ? 'group.replacementGroupOnly' : needsProxy ? 'group.replacementProxyOnly' : 'group.replacementHelp')}
+           />
++          {handoffSupported && replacement === 'direct' && (
++            <Switch isSelected={preserveHandoff} isDisabled={pending} onChange={setPreserveHandoff} description={t('handoff.groupPreserveHelp')}>
++              {t('handoff.groupPreserve')}
++            </Switch>
++          )}
+           {!atomic && <p className="rp-field-error">{t('group.replacementUnsupported')}</p>}
+           {atomic && !sections.length && !groups.loading && !nodes.loading && <p className="rp-field-error">{t('group.replacementNoChoices')}</p>}
+           <ul>
+diff --git a/src/features/policies/usePolicies.ts b/src/features/policies/usePolicies.ts
+index 43382b89..89b627ec 100644
+--- a/src/features/policies/usePolicies.ts
++++ b/src/features/policies/usePolicies.ts
+@@ -16,6 +16,7 @@ import {useGroupDialog} from './group/useGroupDialog';
+ import {quoteName, isWritableName} from '../../dae/groups';
+ import {useT} from '../../i18n';
+ import {declaredSubscriptions, uniqueEntries} from '../shared/subscriptionEntries';
++import {useRoutingHandoff} from '../shared/routingHandoff';
+ 
+ export function usePolicies({go, query}: PageProps) {
+   const t = useT();
+@@ -167,18 +168,27 @@ export function usePolicies({go, query}: PageProps) {
+   }, [focus, ready]);
+   const {refetch: refreshGroups} = groups;
+   const {refetch: refreshNodes} = nodes;
++  const handoff = useRoutingHandoff();
++  const [handoffPromptGroup, setHandoffPromptGroup] = useState<string | null>(null);
+   const reload = useCallback(() => {
+     if (runtimeGroups) refreshGroups();
+     else retry();
+     refreshNodes();
+-  }, [runtimeGroups, refreshGroups, refreshNodes, retry]);
++    if (handoff.supported) void handoff.refetch();
++  }, [runtimeGroups, refreshGroups, refreshNodes, retry, handoff]);
+   const create = useGroupDialog({
+     mode: 'create',
+     source,
+     taken: new Set([...outbounds.groups, ...owners.keys()]),
+     outbounds,
+     nodes: roster ?? [],
+-    onCreated: name => (runtimeGroups ? openGroup(go, name) : go('policies', within('', {group: name})))
++    onCreated: name => {
++      if (handoff.data?.has_pending) {
++        void handoff.refetch();
++        setHandoffPromptGroup(name);
++      }
++      return runtimeGroups ? openGroup(go, name) : go('policies', within('', {group: name}));
++    }
+   });
+   const openCreate = useEffectEvent(() => {
+     create.show(params.has('node') && isWritableName(params.get('node')!) ? [`name(${quoteName(params.get('node')!)})`] : [], section === 'chain');
+@@ -231,7 +241,10 @@ export function usePolicies({go, query}: PageProps) {
+     reload,
+     refreshGroups: groups.refetch,
+     refreshNodes: nodes.refetch,
+-    groups: groups.data
++    groups: groups.data,
++    handoff,
++    handoffPromptGroup,
++    closeHandoffPrompt: () => setHandoffPromptGroup(null)
+   };
+ }
+ // A card mounts its details the first time it nears the viewport and keeps them; `visible` follows the viewport.
+diff --git a/src/features/shared/RoutingHandoffBanner.tsx b/src/features/shared/RoutingHandoffBanner.tsx
+new file mode 100644
+index 00000000..76994c8b
+--- /dev/null
++++ b/src/features/shared/RoutingHandoffBanner.tsx
+@@ -0,0 +1,112 @@
++import {useState} from 'react';
++import {formatList, useLang, useT} from '../../i18n';
++import type {PageProps} from '../../shell/routes';
++import {Button, InlineAlert, Toolbar, toast} from '../../ui/ui';
++import {useRoutingHandoff} from './routingHandoff';
++import {RoutingHandoffDialog} from './RoutingHandoffDialog';
++
++type HandoffModel = ReturnType<typeof useRoutingHandoff>;
++
++export function RoutingHandoffBanner({
++  go,
++  handoff: external,
++  onAddSubscription,
++  onCreateGroup
++}: {
++  go: PageProps['go'];
++  handoff?: HandoffModel;
++  onAddSubscription?: () => void;
++  onCreateGroup?: () => void;
++}) {
++  const internal = useRoutingHandoff(!external);
++  const model = external ?? internal;
++  const t = useT();
++  const lang = useLang();
++  const [dialogOpen, setDialogOpen] = useState(false);
++
++  const status = model.data;
++  if (!model.supported || !status?.has_pending) return null;
++
++  const readyGroups = status.available_groups.filter(g => g.member_count > 0 || g.chain);
++  const hasNodes = status.available_node_count > 0;
++  const names = formatList(
++    lang,
++    status.slots.map(s => s.original_name)
++  );
++
++  const dismiss = async () => {
++    try {
++      await model.dismissHandoff(undefined, status.revision);
++      toast('neutral', t('handoff.dismissedToast'));
++    } catch {
++      void model.refetch();
++    }
++  };
++
++  if (!hasNodes) {
++    return (
++      <InlineAlert
++        tone="informative"
++        title={t('handoff.bannerWaitingTitle', {n: status.total_items})}
++        action={
++          <Toolbar>
++            <Button
++              small
++              accent
++              onPress={() => (onAddSubscription ? onAddSubscription() : go('nodes', 'add=subscription'))}
++            >
++              {t('handoff.addSubscription')}
++            </Button>
++            <Button small quiet isDisabled={model.busy} onPress={() => void dismiss()}>
++              {t('handoff.dismiss')}
++            </Button>
++          </Toolbar>
++        }
++      >
++        {t('handoff.bannerWaitingDesc', {names})}
++      </InlineAlert>
++    );
++  }
++
++  return (
++    <>
++      <InlineAlert
++        tone="notice"
++        title={t('handoff.bannerReadyTitle', {n: status.total_items})}
++        action={
++          <Toolbar>
++            {readyGroups.length > 0 && (
++              <Button small accent onPress={() => setDialogOpen(true)}>
++                {t('handoff.bindExistingGroup')}
++              </Button>
++            )}
++            <Button
++              small
++              accent={readyGroups.length === 0}
++              secondary={readyGroups.length > 0}
++              onPress={() => (onCreateGroup ? onCreateGroup() : go('policies', 'new=1'))}
++            >
++              {t('handoff.createGroupAndInherit')}
++            </Button>
++            <Button small quiet isDisabled={model.busy} onPress={() => void dismiss()}>
++              {t('handoff.dismiss')}
++            </Button>
++          </Toolbar>
++        }
++      >
++        {t(
++          readyGroups.length > 0
++            ? 'handoff.bannerReadyWithGroupDesc'
++            : 'handoff.bannerReadyNeedGroupDesc',
++          {names}
++        )}
++      </InlineAlert>
++      <RoutingHandoffDialog
++        handoff={model}
++        open={dialogOpen}
++        defaultTargetGroup={readyGroups[0]?.name ?? null}
++        onClose={() => setDialogOpen(false)}
++      />
++    </>
++  );
++}
+diff --git a/src/features/shared/RoutingHandoffDialog.tsx b/src/features/shared/RoutingHandoffDialog.tsx
+new file mode 100644
+index 00000000..3e332799
+--- /dev/null
++++ b/src/features/shared/RoutingHandoffDialog.tsx
+@@ -0,0 +1,356 @@
++import {useMemo, useState} from 'react';
++import {formatList, useLang, useT} from '../../i18n';
++import {errorText} from '../../api/error';
++import {Button, InlineAlert, ModalDialog, ProblemAlert, Toolbar, toast, type Problem} from '../../ui/ui';
++import {Check, Select} from '../../ui/ResourceFields';
++import type {
++  HandoffCategory,
++  HandoffModeAction,
++  useRoutingHandoff
++} from './routingHandoff';
++
++type HandoffModel = ReturnType<typeof useRoutingHandoff>;
++
++export function RoutingHandoffDialog({
++  handoff,
++  open,
++  defaultTargetGroup,
++  createdJustNow = false,
++  onClose
++}: {
++  handoff: HandoffModel;
++  open: boolean;
++  defaultTargetGroup?: string | null;
++  createdJustNow?: boolean;
++  onClose: () => void;
++}) {
++  if (!open || !handoff.data?.has_pending) return null;
++  return (
++    <RoutingHandoffInner
++      key={`${handoff.data.revision}:${defaultTargetGroup ?? ''}`}
++      handoff={handoff}
++      defaultTargetGroup={defaultTargetGroup}
++      createdJustNow={createdJustNow}
++      onClose={onClose}
++    />
++  );
++}
++
++function RoutingHandoffInner({
++  handoff,
++  defaultTargetGroup,
++  createdJustNow,
++  onClose
++}: {
++  handoff: HandoffModel;
++  defaultTargetGroup?: string | null;
++  createdJustNow: boolean;
++  onClose: () => void;
++}) {
++  const t = useT();
++  const lang = useLang();
++  const status = handoff.data!;
++  const groupOptions = useMemo(() => {
++    const ready = status.available_groups.filter(g => g.member_count > 0 || g.chain);
++    const items = ready.map(g => ({
++      id: g.name,
++      label: g.chain ? g.name : `${g.name} (${g.member_count})`
++    }));
++    if (defaultTargetGroup && !items.some(item => item.id === defaultTargetGroup)) {
++      items.unshift({id: defaultTargetGroup, label: defaultTargetGroup});
++    }
++    return items;
++  }, [status.available_groups, defaultTargetGroup]);
++
++  const [targetGroup, setTargetGroup] = useState(
++    () => defaultTargetGroup ?? groupOptions[0]?.id ?? ''
++  );
++  const [selectedSlotIds, setSelectedSlotIds] = useState<string[]>(() =>
++    status.slots.map(s => s.id)
++  );
++  const [categories, setCategories] = useState<Record<HandoffCategory, boolean>>({
++    routing: true,
++    bindings: true,
++    resolvers: true,
++    downloads: true
++  });
++  const [modeAction, setModeAction] = useState<HandoffModeAction>('ensure_rule');
++  const [problem, setProblem] = useState<Problem | null>(null);
++
++  const activeSlots = useMemo(
++    () => status.slots.filter(s => selectedSlotIds.includes(s.id)),
++    [status.slots, selectedSlotIds]
++  );
++
++  const counts = useMemo(() => {
++    let routing = 0;
++    let bindings = 0;
++    let resolvers = 0;
++    let downloads = 0;
++    let hadGlobal = false;
++    const bindingNames: string[] = [];
++    const resolverNames: string[] = [];
++    const ruleSamples: string[] = [];
++
++    for (const slot of activeSlots) {
++      routing += slot.routing_count;
++      bindings += slot.binding_count;
++      resolvers += slot.resolver_count;
++      downloads += slot.download_count;
++      if (slot.had_global_mode) hadGlobal = true;
++      for (const b of slot.resource_bindings) {
++        if (!bindingNames.includes(b.name)) bindingNames.push(b.name);
++      }
++      for (const r of slot.dns_resolvers) {
++        if (!resolverNames.includes(r.name)) resolverNames.push(r.name);
++      }
++      if (slot.had_routing_fallback && ruleSamples.length < 3) {
++        ruleSamples.push('fallback');
++      }
++      for (const rule of slot.routing_rules) {
++        if (ruleSamples.length < 3 && !ruleSamples.includes(rule.condition)) {
++          ruleSamples.push(rule.condition);
++        }
++      }
++    }
++    return {
++      routing,
++      bindings,
++      resolvers,
++      downloads,
++      hadGlobal,
++      bindingNames,
++      resolverNames,
++      ruleSamples
++    };
++  }, [activeSlots]);
++
++  const selectedCategories = useMemo<HandoffCategory[]>(() => {
++    const list: HandoffCategory[] = [];
++    if (categories.routing && counts.routing > 0) list.push('routing');
++    if (categories.bindings && counts.bindings > 0) list.push('bindings');
++    if (categories.resolvers && counts.resolvers > 0) list.push('resolvers');
++    if (categories.downloads && counts.downloads > 0) list.push('downloads');
++    return list;
++  }, [categories, counts]);
++
++  const effectiveTarget = groupOptions.some(g => g.id === targetGroup)
++    ? targetGroup
++    : (groupOptions[0]?.id ?? '');
++
++  const canApply =
++    !handoff.busy &&
++    !!effectiveTarget &&
++    activeSlots.length > 0 &&
++    (selectedCategories.length > 0 || counts.hadGlobal);
++
++  const toggleSlot = (id: string, checked: boolean) => {
++    setSelectedSlotIds(prev => (checked ? [...new Set([...prev, id])] : prev.filter(x => x !== id)));
++  };
++
++  const apply = async () => {
++    if (!canApply) return;
++    setProblem(null);
++    try {
++      const result = await handoff.applyHandoff({
++        revision: status.revision,
++        target_group: effectiveTarget,
++        slot_ids: selectedSlotIds,
++        categories:
++          selectedCategories.length > 0
++            ? selectedCategories
++            : (['routing', 'bindings', 'resolvers', 'downloads'] as HandoffCategory[]),
++        mode_action: modeAction,
++        cleanup_empty_groups: true
++      });
++      if (!result) return;
++      toast(
++        'positive',
++        t(
++          modeAction === 'restore_global'
++            ? 'handoff.appliedGlobalToast'
++            : 'handoff.appliedRuleToast',
++          {n: result.restored_count, group: result.target_group}
++        )
++      );
++      onClose();
++    } catch (error) {
++      setProblem(prev => ({
++        id: (prev?.id ?? 0) + 1,
++        text: errorText(error, t),
++        kind: 'negative'
++      }));
++    }
++  };
++
++  const discard = async () => {
++    if (handoff.busy) return;
++    setProblem(null);
++    try {
++      if (selectedSlotIds.length === status.slots.length) {
++        await handoff.dismissHandoff(undefined, status.revision);
++      } else {
++        for (const id of selectedSlotIds) {
++          await handoff.dismissHandoff(id);
++        }
++      }
++      toast('neutral', t('handoff.dismissedToast'));
++      onClose();
++    } catch (error) {
++      setProblem(prev => ({
++        id: (prev?.id ?? 0) + 1,
++        text: errorText(error, t),
++        kind: 'negative'
++      }));
++    }
++  };
++
++  const slotSummary = formatList(
++    lang,
++    status.slots.map(s => s.original_name)
++  );
++
++  return (
++    <ModalDialog
++      title={t('handoff.dialogTitle')}
++      narrow
++      scrollBody
++      isOpen
++      onOpenChange={isOpen => {
++        if (!isOpen && !handoff.busy) onClose();
++      }}
++      footer={() => (
++        <Toolbar>
++          <Button quiet isDisabled={handoff.busy || !activeSlots.length} onPress={() => void discard()}>
++            {t('handoff.discardOld')}
++          </Button>
++          <span className="rp-grow" />
++          <Button isDisabled={handoff.busy} onPress={onClose}>
++            {t('handoff.later')}
++          </Button>
++          <Button
++            accent
++            isDisabled={!canApply}
++            isPending={handoff.actionKind === 'apply'}
++            onPress={() => void apply()}
++          >
++            {t('handoff.confirmApply')}
++          </Button>
++        </Toolbar>
++      )}
++    >
++      <div className="rp-col">
++        {problem && <ProblemAlert key={problem.id} problem={problem} />}
++
++        <InlineAlert tone="informative">
++          {createdJustNow && effectiveTarget
++            ? t('handoff.createdIntro', {group: effectiveTarget, old: slotSummary})
++            : t('handoff.bindIntro', {old: slotSummary})}
++        </InlineAlert>
++
++        {groupOptions.length > 1 || !createdJustNow ? (
++          <Select
++            label={t('handoff.targetGroupLabel')}
++            value={effectiveTarget}
++            disabled={handoff.busy}
++            items={groupOptions}
++            onChange={setTargetGroup}
++          />
++        ) : null}
++
++        {status.slots.length > 1 && (
++          <div className="rp-col">
++            <strong>{t('handoff.selectSlotsHeader')}</strong>
++            {status.slots.map(slot => (
++              <Check
++                key={slot.id}
++                value={selectedSlotIds.includes(slot.id)}
++                disabled={handoff.busy}
++                onChange={checked => toggleSlot(slot.id, checked)}
++                label={t('handoff.slotOption', {
++                  name: slot.original_name,
++                  n: slot.reference_count
++                })}
++              />
++            ))}
++          </div>
++        )}
++
++        {(counts.routing > 0 || counts.bindings > 0 || counts.resolvers > 0 || counts.downloads > 0) && (
++          <div className="rp-col">
++            <strong>{t('handoff.categoriesHeader')}</strong>
++
++            {counts.routing > 0 && (
++              <div className="rp-col">
++                <Check
++                  value={categories.routing}
++                  disabled={handoff.busy}
++                  onChange={routing => setCategories(prev => ({...prev, routing}))}
++                  label={t('handoff.catRouting', {n: counts.routing})}
++                />
++                {counts.ruleSamples.length > 0 && (
++                  <span className="rp-note">{formatList(lang, counts.ruleSamples)}</span>
++                )}
++              </div>
++            )}
++
++            {counts.bindings > 0 && (
++              <div className="rp-col">
++                <Check
++                  value={categories.bindings}
++                  disabled={handoff.busy}
++                  onChange={bindings => setCategories(prev => ({...prev, bindings}))}
++                  label={t('handoff.catBindings', {n: counts.bindings})}
++                />
++                {counts.bindingNames.length > 0 && (
++                  <span className="rp-note">{formatList(lang, counts.bindingNames)}</span>
++                )}
++              </div>
++            )}
++
++            {counts.resolvers > 0 && (
++              <div className="rp-col">
++                <Check
++                  value={categories.resolvers}
++                  disabled={handoff.busy}
++                  onChange={resolvers => setCategories(prev => ({...prev, resolvers}))}
++                  label={t('handoff.catResolvers', {n: counts.resolvers})}
++                />
++                {counts.resolverNames.length > 0 && (
++                  <span className="rp-note">{formatList(lang, counts.resolverNames)}</span>
++                )}
++              </div>
++            )}
++
++            {counts.downloads > 0 && (
++              <Check
++                value={categories.downloads}
++                disabled={handoff.busy}
++                onChange={downloads => setCategories(prev => ({...prev, downloads}))}
++                label={t('handoff.catDownloads', {n: counts.downloads})}
++              />
++            )}
++          </div>
++        )}
++
++        <Select
++          label={t('handoff.modeActionLabel')}
++          value={modeAction}
++          disabled={handoff.busy}
++          onChange={v => setModeAction(v as HandoffModeAction)}
++          items={[
++            {id: 'ensure_rule', label: t('handoff.modeEnsureRule')},
++            {
++              id: 'restore_global',
++              label: t(
++                counts.hadGlobal
++                  ? 'handoff.modeRestoreGlobalPrev'
++                  : 'handoff.modeRestoreGlobal'
++              )
++            }
++          ]}
++        />
++      </div>
++    </ModalDialog>
++  );
++}
+diff --git a/src/features/shared/resources/DnsWorkspace.tsx b/src/features/shared/resources/DnsWorkspace.tsx
+index b6b9ba84..69d1e867 100644
+--- a/src/features/shared/resources/DnsWorkspace.tsx
++++ b/src/features/shared/resources/DnsWorkspace.tsx
+@@ -52,29 +52,40 @@ export function DnsPolicies() {
+ function PresetEditor({close}: {close: () => void}) {
+   const t = useT();
+   const model = useRulesRuntime();
+-  const [outbound, setOutbound] = useState('direct');
++  const groupProxy = model.data?.outbounds.find(o => o.kind === 'group')?.id;
++  const defaultProxy = groupProxy ?? model.data?.outbounds.find(o => o.id !== 'direct' && o.id !== 'block')?.id ?? 'direct';
++  const [selectedOutbound, setSelectedOutbound] = useState<string | null>(null);
++  const outbound = selectedOutbound ?? defaultProxy;
+   const [routing, setRouting] = useState(false);
+   const [domestic, setDomestic] = useState('https://dns.alidns.com/dns-query');
+   const [foreign, setForeign] = useState('https://cloudflare-dns.com/dns-query');
+   const apply = async () => {
+     if (!model.data) return;
+     const old = model.data.document;
+-    const cn = resourceId(),
+-      remote = resourceId(),
+-      localPool = resourceId(),
+-      remotePool = resourceId();
++    const cnName = t('rr.domestic');
++    const remoteName = t('rr.foreign');
++    const existingCn = old.resolvers.find(r => r.name === cnName);
++    const existingRemote = old.resolvers.find(r => r.name === remoteName);
++    const cn = existingCn?.id ?? resourceId();
++    const remote = existingRemote?.id ?? resourceId();
++    const existingLocalPool = old.pools.find(p => p.name === cnName);
++    const existingRemotePool = old.pools.find(p => p.name === remoteName);
++    const localPool = existingLocalPool?.id ?? resourceId();
++    const remotePool = existingRemotePool?.id ?? resourceId();
++    const nextResolvers = [
++      ...old.resolvers.filter(r => r.id !== cn && r.id !== remote),
++      {id: cn, name: cnName, url: domestic.trim(), outbound: 'direct', bootstrap: ['223.5.5.5'], tls_name: '', timeout_ms: 3000},
++      {id: remote, name: remoteName, url: foreign.trim(), outbound, bootstrap: ['1.1.1.1', '2606:4700:4700::1111'], tls_name: '', timeout_ms: 5000}
++    ];
++    const nextPools = [
++      ...old.pools.filter(p => p.id !== localPool && p.id !== remotePool),
++      {id: localPool, name: cnName, members: [cn], strategy: 'fallback', failover: ''},
++      {id: remotePool, name: remoteName, members: [remote], strategy: 'fallback', failover: ''}
++    ];
+     const document: RulesDocument = {
+       ...old,
+-      resolvers: [
+-        ...old.resolvers,
+-        {id: cn, name: t('rr.domestic'), url: domestic, outbound: 'direct', bootstrap: ['223.5.5.5'], tls_name: '', timeout_ms: 3000},
+-        {id: remote, name: t('rr.foreign'), url: foreign, outbound, bootstrap: ['1.1.1.1', '2606:4700:4700::1111'], tls_name: '', timeout_ms: 5000}
+-      ],
+-      pools: [
+-        ...old.pools,
+-        {id: localPool, name: t('rr.domestic'), members: [cn], strategy: 'fallback'},
+-        {id: remotePool, name: t('rr.foreign'), members: [remote], strategy: 'fallback'}
+-      ],
++      resolvers: nextResolvers,
++      pools: nextPools,
+       policies: [
+         ...old.policies,
+         {
+@@ -85,14 +96,14 @@ function PresetEditor({close}: {close: () => void}) {
+           pool: localPool,
+           address_mode: 'real-ip'
+         },
+-        {id: resourceId(), name: t('rr.domestic'), enabled: true, condition: 'domain(geosite: cn)', pool: localPool, address_mode: 'real-ip'},
+-        {id: resourceId(), name: t('rr.foreign'), enabled: true, condition: 'domain(regex: ".*")', pool: remotePool, address_mode: 'fake-ip'}
++        {id: resourceId(), name: cnName, enabled: true, condition: 'domain(geosite: cn)', pool: localPool, address_mode: 'real-ip'},
++        {id: resourceId(), name: remoteName, enabled: true, condition: 'domain(regex: ".*")', pool: remotePool, address_mode: 'fake-ip'}
+       ],
+       bindings: routing
+         ? [
+             ...old.bindings,
+-            {id: resourceId(), name: t('rr.domestic'), enabled: true, condition: 'domain(geosite: cn)', outbound: 'direct'},
+-            {id: resourceId(), name: t('rr.foreign'), enabled: true, condition: 'domain(regex: ".*")', outbound}
++            {id: resourceId(), name: cnName, enabled: true, condition: 'domain(geosite: cn)', outbound: 'direct'},
++            {id: resourceId(), name: remoteName, enabled: true, condition: 'domain(regex: ".*")', outbound}
+           ]
+         : old.bindings
+     };
+@@ -111,7 +122,7 @@ function PresetEditor({close}: {close: () => void}) {
+           <Button isDisabled={model.busy} onPress={close}>
+             {t('ui.cancel')}
+           </Button>
+-          <Button accent isPending={model.busy} isDisabled={!model.data || outbound === 'direct'} onPress={() => void apply()}>
++          <Button accent isPending={model.busy} isDisabled={!model.data || !domestic.trim() || !foreign.trim()} onPress={() => void apply()}>
+             {t('rr.save')}
+           </Button>
+         </Toolbar>
+@@ -124,7 +135,12 @@ function PresetEditor({close}: {close: () => void}) {
+           <Field label={t('rr.domestic')} value={domestic} onChange={setDomestic} />
+           <Field label={t('rr.foreign')} value={foreign} onChange={setForeign} />
+         </Grid>
+-        <OutboundSelect model={model} value={outbound} onChange={setOutbound} />
++        <OutboundSelect
++          model={model}
++          value={outbound}
++          onChange={setSelectedOutbound}
++        />
++        {model.data && !groupProxy && <p className="rp-note">{t('rr.presetPreferGroupHint')}</p>}
+         <Check label={t('rr.presetRouting')} value={routing} onChange={setRouting} />
+         <ol>
+           <li>
+diff --git a/src/features/shared/resources/common.tsx b/src/features/shared/resources/common.tsx
+index 791ca871..9bed8206 100644
+--- a/src/features/shared/resources/common.tsx
++++ b/src/features/shared/resources/common.tsx
+@@ -65,15 +65,23 @@ export function OutboundSelect({
+   allowBlock?: boolean;
+ }) {
+   const t = useT();
++  const all = (model.data?.outbounds ?? []).filter(o => allowBlock || o.id !== 'block');
++  const builtins = all
++    .filter(o => o.kind === 'builtin' || o.id === 'direct' || o.id === 'block')
++    .map(o => ({id: o.id, label: o.id === 'direct' ? t('rr.direct') : o.id === 'block' ? t('rr.block') : o.id}));
++  const groups = all.filter(o => o.kind === 'group').map(o => ({id: o.id, label: o.id}));
++  const nodes = all.filter(o => o.kind === 'node').map(o => ({id: o.id, label: o.id}));
+   return (
+     <Select
+       label={label ?? t('rr.outbound')}
+       value={value}
+       onChange={onChange}
+       disabled={model.busy}
+-      items={(model.data?.outbounds ?? [])
+-        .filter(o => allowBlock || o.id !== 'block')
+-        .map(o => ({id: o.id, label: o.id === 'direct' ? t('rr.direct') : o.id === 'block' ? t('rr.block') : o.id}))}
++      items={builtins}
++      groups={[
++        {id: 'groups', label: t('rr.outboundGroups'), items: groups},
++        {id: 'nodes', label: t('rr.outboundNodes'), items: nodes}
++      ]}
+     />
+   );
+ }
+diff --git a/src/features/shared/routingHandoff.test.ts b/src/features/shared/routingHandoff.test.ts
+new file mode 100644
+index 00000000..32c44eb9
+--- /dev/null
++++ b/src/features/shared/routingHandoff.test.ts
+@@ -0,0 +1,62 @@
++import {describe, expect, it} from 'vitest';
++import type {HandoffStatus, RemovalPlan} from './routingHandoff';
++
++function preferredDirectTarget(plan: RemovalPlan, refilledGroups: string[]): string {
++  const unaffected = plan.unaffected_groups[0]?.name;
++  if (unaffected) return unaffected;
++  if (refilledGroups.length > 0) return refilledGroups[0];
++  if (plan.remaining_nodes.length > 0) return plan.remaining_nodes[0].name;
++  return plan.direct_references.some(r => r.requires_proxy) ? '' : 'direct';
++}
++
++describe('routing handoff & removal planning helpers', () => {
++  it('prefers surviving or refilled policy groups over raw nodes when rebinding direct references', () => {
++    const plan: RemovalPlan = {
++      generation_id: 'generation-1',
++      resource_revision: 'rev-1',
++      target_kind: 'provider',
++      target_id: 'teamnode.lemon.vin',
++      target_name: 'teamnode.lemon.vin',
++      removed_node_count: 2,
++      remaining_node_count: 1,
++      config_authored_node_count: 0,
++      remaining_providers: [{id: 'backup-sub', name: 'backup-sub', kind: 'subscription', node_count: 1}],
++      remaining_nodes: [{id: 'node-Backup-01', name: 'Backup-01', protocol: 'vless', provider_id: 'backup-sub', subscription_tag: 'backup-sub'}],
++      unaffected_groups: [],
++      shrinking_groups: [],
++      emptied_groups: [{name: 'Proxy', policy: 'selector', before_count: 2, reference_count: 2, references: ['活动页全局出站']}],
++      direct_references: [
++        {
++          kind: 'binding',
++          id: 'b_foreign',
++          label: '分类分流 · 代理域名解析',
++          current_outbound: 'Team-US-01',
++          requires_proxy: false,
++          allow_block: true
++        }
++      ]
++    };
++
++    expect(preferredDirectTarget(plan, ['Proxy'])).toBe('Proxy');
++    expect(preferredDirectTarget(plan, [])).toBe('Backup-01');
++  });
++
++  it('tracks waiting vs ready handoff banner states accurately', () => {
++    const waiting: HandoffStatus = {
++      revision: 'r1',
++      generation_id: 'g1',
++      has_pending: true,
++      total_items: 4,
++      available_node_count: 0,
++      available_groups: [],
++      slots: []
++    };
++    const ready: HandoffStatus = {
++      ...waiting,
++      available_node_count: 8,
++      available_groups: [{id: 'group-Main', name: 'Main', member_count: 8, chain: false}]
++    };
++    expect(waiting.available_node_count === 0).toBe(true);
++    expect(ready.available_groups.filter(g => g.member_count > 0).map(g => g.name)).toEqual(['Main']);
++  });
++});
+diff --git a/src/features/shared/routingHandoff.ts b/src/features/shared/routingHandoff.ts
+new file mode 100644
+index 00000000..b172a92d
+--- /dev/null
++++ b/src/features/shared/routingHandoff.ts
+@@ -0,0 +1,236 @@
++import {useCallback} from 'react';
++import {runtime} from '../../api/rulesRuntime';
++import {useCapabilities} from '../../store';
++import {useAction} from '../../store/action';
++import {useResource} from '../../store/resource';
++import {refetchAll} from '../../store/resourceCore';
++
++export type RemainingProviderPlan = {
++  id: string;
++  name: string;
++  kind: 'subscription' | 'inline';
++  node_count: number;
++};
++
++export type RemainingNodePlan = {
++  id: string;
++  name: string;
++  protocol: string;
++  provider_id: string | null;
++  subscription_tag: string | null;
++};
++
++export type UnaffectedGroupPlan = {
++  name: string;
++  policy: string;
++  member_count: number;
++};
++
++export type ShrinkingGroupPlan = {
++  name: string;
++  before_count: number;
++  after_count: number;
++};
++
++export type EmptiedGroupPlan = {
++  name: string;
++  policy: string;
++  before_count: number;
++  reference_count: number;
++  references: string[];
++};
++
++export type DirectReferencePlan = {
++  kind: 'global_mode' | 'routing_rule' | 'routing_fallback' | 'chain_hop' | 'group_final' | 'binding' | 'resolver' | 'rule_provider';
++  id: string;
++  label: string;
++  current_outbound: string;
++  requires_proxy: boolean;
++  allow_block: boolean;
++};
++
++export type RemovalPlan = {
++  generation_id: string;
++  resource_revision: string;
++  target_kind: 'provider' | 'node';
++  target_id: string;
++  target_name: string;
++  removed_node_count: number;
++  remaining_node_count: number;
++  config_authored_node_count: number;
++  remaining_providers: RemainingProviderPlan[];
++  remaining_nodes: RemainingNodePlan[];
++  unaffected_groups: UnaffectedGroupPlan[];
++  shrinking_groups: ShrinkingGroupPlan[];
++  emptied_groups: EmptiedGroupPlan[];
++  direct_references: DirectReferencePlan[];
++};
++
++export type GroupRemovalActionRequest =
++  | {action: 'replace_provider'; provider_id: string}
++  | {action: 'replace_nodes'; node_names: string[]}
++  | {action: 'placeholder'; keep_empty_group?: boolean}
++  | {action: 'keep_empty'};
++
++export type RemoveSourceRequest = {
++  target_kind: 'provider' | 'node';
++  target_id: string;
++  generation_id: string;
++  group_actions: Record<string, GroupRemovalActionRequest>;
++  direct_action: 'none' | 'replace' | 'placeholder';
++  direct_replacement?: string | null;
++};
++
++export type RemoveSourceResult = {
++  deleted: number;
++  generation_id: string;
++  handoff_saved: boolean;
++};
++
++export type ParkedRoutingRule = {
++  source_path: string;
++  condition: string;
++  occurrence: number;
++  expression: string;
++  parked_outbound: string;
++};
++
++export type ParkedResourceRef = {
++  id: string;
++  name: string;
++  detail: string;
++  parked_outbound: string;
++};
++
++export type ParkedGroupField = {
++  source_path: string;
++  group_name: string;
++  parked_outbound: string;
++};
++
++export type HandoffSlotView = {
++  id: string;
++  original_name: string;
++  original_kind: 'group' | 'node';
++  source_provider: string | null;
++  created_at: number;
++  kept_empty_group: boolean;
++  previous_mode: 'rule' | 'global' | 'direct';
++  had_global_mode: boolean;
++  had_routing_fallback: boolean;
++  routing_rules: ParkedRoutingRule[];
++  resource_bindings: ParkedResourceRef[];
++  dns_resolvers: ParkedResourceRef[];
++  rule_providers: ParkedResourceRef[];
++  had_geodata_download: boolean;
++  group_finals: ParkedGroupField[];
++  reference_count: number;
++  routing_count: number;
++  binding_count: number;
++  resolver_count: number;
++  download_count: number;
++};
++
++export type HandoffAvailableGroup = {
++  id: string;
++  name: string;
++  member_count: number;
++  chain: boolean;
++};
++
++export type HandoffStatus = {
++  revision: string;
++  generation_id: string;
++  has_pending: boolean;
++  total_items: number;
++  available_node_count: number;
++  available_groups: HandoffAvailableGroup[];
++  slots: HandoffSlotView[];
++};
++
++export type HandoffCategory = 'routing' | 'bindings' | 'resolvers' | 'downloads';
++export type HandoffModeAction = 'ensure_rule' | 'restore_global' | 'keep_current';
++
++export type HandoffApplyRequest = {
++  revision: string;
++  generation_id?: string;
++  target_group: string;
++  slot_ids?: string[];
++  categories?: HandoffCategory[];
++  mode_action: HandoffModeAction;
++  cleanup_empty_groups?: boolean;
++};
++
++export type HandoffApplyResult = {
++  generation_id: string;
++  restored_count: number;
++  skipped_count: number;
++  mode: 'rule' | 'global' | 'direct';
++  target_group: string;
++  handoff: HandoffStatus;
++};
++
++export function fetchRemovalPlan(kind: 'provider' | 'node', id: string, signal?: AbortSignal): Promise<RemovalPlan> {
++  return runtime<RemovalPlan>('GET', `/removal-plan?kind=${encodeURIComponent(kind)}&id=${encodeURIComponent(id)}`, undefined, signal);
++}
++
++export function submitSourceRemoval(request: RemoveSourceRequest, signal?: AbortSignal): Promise<RemoveSourceResult> {
++  return runtime<RemoveSourceResult>('POST', '/remove-source', request, signal);
++}
++
++export function useRoutingHandoffSupported(): boolean {
++  const capabilities = useCapabilities().data;
++  const nodeExt = capabilities?.extensions?.['x-node-management'] as {routing_handoff?: boolean} | undefined;
++  return nodeExt?.routing_handoff === true;
++}
++
++export function useRemovalPlanSupported(): boolean {
++  const capabilities = useCapabilities().data;
++  const nodeExt = capabilities?.extensions?.['x-node-management'] as {removal_plan?: boolean} | undefined;
++  return nodeExt?.removal_plan === true;
++}
++
++export function useRoutingHandoff(enabled = true) {
++  const supported = useRoutingHandoffSupported();
++  const resource = useResource(
++    {
++      key: ['routingHandoff'],
++      every: 15000,
++      fetch: signal => runtime<HandoffStatus>('GET', '/handoff', undefined, signal)
++    },
++    {enabled: enabled && supported}
++  );
++  const action = useAction<'apply' | 'dismiss'>({shared: 'routing-handoff', rethrow: true});
++
++  const applyHandoff = useCallback(
++    (request: HandoffApplyRequest) =>
++      action.run('apply', async signal => {
++        const result = await runtime<HandoffApplyResult>('POST', '/handoff/apply', request, signal);
++        await refetchAll();
++        return result;
++      }),
++    [action]
++  );
++
++  const dismissHandoff = useCallback(
++    (slotId?: string, revision?: string) =>
++      action.run('dismiss', async signal => {
++        const body: {slot_id?: string; revision?: string} = {};
++        if (slotId) body.slot_id = slotId;
++        if (revision) body.revision = revision;
++        const result = await runtime<HandoffStatus>('DELETE', '/handoff', body, signal);
++        await refetchAll();
++        return result;
++      }),
++    [action]
++  );
++
++  return {
++    ...resource,
++    supported,
++    busy: !!action.busy,
++    actionKind: action.busy,
++    applyHandoff,
++    dismissHandoff
++  };
++}
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 24fb3bb3..7d973b99 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -6,20 +6,75 @@
+   "group.policy.fixedOutOfRange": "Exceeds the {n} matched members; falls back to index 0.",
+   "group.policy.fixedTarget": "Targets: {name}",
+   "group.policy.randomHint": "Picks a random healthy node for each connection while avoiding stalled or failed ones",
++  "group.removedWithHandoff": "Removed {name} and saved its routing split for inheritance",
++  "handoff.addSubscription": "Add subscription",
++  "handoff.appliedGlobalToast": "Inherited {n} settings to {group} and switched to Global mode",
++  "handoff.appliedRuleToast": "Inherited {n} split-routing settings to {group} (Rule mode active)",
++  "handoff.bannerReadyNeedGroupDesc": "Split-routing settings from {names} are waiting. Create a policy group to inherit and restore them.",
++  "handoff.bannerReadyTitle": "New nodes ready — restore {n} previous split-routing settings",
++  "handoff.bannerReadyWithGroupDesc": "Bind the split-routing settings from {names} to an existing policy group or create a new one.",
++  "handoff.bannerWaitingDesc": "Split-routing and DNS settings from {names} are safely parked on direct during the gap. Add a new subscription and create a policy group to restore them.",
++  "handoff.bannerWaitingTitle": "Routing split placeholder active ({n} settings preserved)",
++  "handoff.bindExistingGroup": "Bind to existing group…",
++  "handoff.bindIntro": "Restore the saved split-routing and DNS settings from {old} to the selected policy group.",
++  "handoff.catBindings": "Category routing bindings ({n})",
++  "handoff.catDownloads": "Rule-set & GeoData download outbounds ({n})",
++  "handoff.catResolvers": "Proxied DNS upstream resolvers ({n})",
++  "handoff.catRouting": "Routing split rules & fallback ({n})",
++  "handoff.categoriesHeader": "Split-routing settings to inherit",
++  "handoff.confirmApply": "Inherit & activate routing",
++  "handoff.createGroupAndInherit": "New group & inherit",
++  "handoff.createdIntro": "Policy group \"{group}\" created! Inherit the saved split-routing and DNS settings from {old}?",
++  "handoff.dialogTitle": "Inherit previous split-routing settings",
++  "handoff.discardOld": "Discard placeholder",
++  "handoff.dismiss": "Dismiss",
++  "handoff.dismissedToast": "Cleared pending routing placeholder",
++  "handoff.groupPreserve": "Save routing placeholder for future group inheritance",
++  "handoff.groupPreserveHelp": "Records rules, category bindings, and DNS upstreams pointing to this group so a new policy group can inherit them in one click.",
++  "handoff.later": "Later",
++  "handoff.modeActionLabel": "Outbound mode after inheritance",
++  "handoff.modeEnsureRule": "Enable Rule mode (recommended for split routing)",
++  "handoff.modeRestoreGlobal": "Switch to Global mode (route all traffic via this group)",
++  "handoff.modeRestoreGlobalPrev": "Restore Global mode (was Global before removal)",
++  "handoff.selectSlotsHeader": "Select original outbound placeholders to inherit",
++  "handoff.slotOption": "Original outbound: {name} ({n} references)",
++  "handoff.targetGroupLabel": "Target policy group",
+   "nodes.anyLatency": "All latencies",
+   "nodes.deleteNoChange": "Node was not deleted. Refresh and try again.",
++  "nodes.directRefsHeader": "Rules & services directly referencing removed nodes ({n})",
++  "nodes.directReplacementHelp": "Recommended: rebind to a policy group so future subscription changes require no rule edits.",
++  "nodes.directReplacementLabel": "Rebind references to outbound",
++  "nodes.emptiedGroupHeader": "Affected policy group: {name}",
++  "nodes.emptiedGroupRefs": "Used by: {refs}",
++  "nodes.keepEmptyGroup": "Keep empty policy group shells",
++  "nodes.keepEmptyGroupHelp": "By default empty groups are cleaned up and their split rules pop up for inheritance when you create a new group.",
+   "nodes.latencyAvailable": "Available ({n})",
+   "nodes.latencyFast": "Low ≤150 ms ({n})",
+   "nodes.latencySlow": "High >300 ms ({n})",
+   "nodes.latencyUnavailable": "Unavailable -1 ({n})",
+   "nodes.latencyUntested": "Untested ({n})",
+   "nodes.latencyVerySlow": "Very high >500 ms ({n})",
++  "nodes.parkAndRemove": "Save placeholder & remove {name}",
+   "nodes.quickSelect": "Quick select",
++  "nodes.removeReplaceIntro": "Some policy groups or rules use this source. Choose replacement sources or nodes below to switch and remove in one step:",
++  "nodes.removeShrinkingGroups": "Policy groups {groups} will automatically drop these nodes and keep their remaining nodes.",
++  "nodes.removedWithHandoff": "Removed {name} and saved split-routing settings as placeholder",
++  "nodes.replaceAndRemove": "Replace & remove {name}",
++  "nodes.replaceModeNode": "Pick a replacement node",
++  "nodes.replaceModePlaceholder": "Park as placeholder (restore with new subscription)",
++  "nodes.replaceModeProvider": "Use nodes from another subscription/source (recommended)",
++  "nodes.replaceNodePick": "Replacement node",
++  "nodes.replaceProviderPick": "Replacement source",
++  "nodes.replaceStrategyLabel": "Group replacement mode",
+   "nodes.selectAllVisible": "Select all shown ({n})",
+   "nodes.selectInvert": "Invert selection",
+   "nodes.selectSlow": "Select high latency >300 ms ({n})",
+   "nodes.selectUnavailable": "Select -1 ({n})",
+   "nodes.selectUntested": "Select untested ({n})",
++  "nodes.zeroNodeGroupsList": "Policy groups entering placeholder: {groups}",
++  "nodes.zeroNodeNoRefsDesc": "No proxy nodes will remain after removal. Empty groups from this source will be cleaned up.",
++  "nodes.zeroNodePlaceholderDesc": "No proxy nodes will remain. All {n} split-routing and DNS references will be saved as a placeholder and safely parked on direct; once you add a new subscription and create a policy group, you will be prompted to inherit them.",
++  "nodes.zeroNodePlaceholderTitle": "Preserve split-routing placeholder",
+   "policy.degraded.badge": "Degraded",
+   "policy.degraded.cooldown": "{reason} · cooldown {n}s",
+   "policy.degraded.dialFailed": "Dial failed",
+@@ -1943,6 +1998,8 @@
+   "rr.offlineHint": "Offline analysis; sends no network requests.",
+   "rr.otherDomains": "Other domains",
+   "rr.outbound": "Connection outbound",
++  "rr.outboundGroups": "Policy groups (recommended)",
++  "rr.outboundNodes": "Individual nodes",
+   "rr.pending": "In flight",
+   "rr.policies": "DNS policies",
+   "rr.policyHelp": "First matching policy selects the pool and address mode.",
+@@ -1955,6 +2012,7 @@
+   "rr.preset": "Set up regional DNS",
+   "rr.presetHint": "Review servers and proxy outbound, then apply the following policies together.",
+   "rr.presetMissingGeo": "Requires GeoSite cn. Missing data leaves the previous configuration unchanged. Existing rules are preserved.",
++  "rr.presetPreferGroupHint": "No policy groups exist yet. Creating a policy group first is recommended so changing subscriptions will not break rules.",
+   "rr.presetRouting": "Also create matching routing bindings",
+   "rr.previous": "Previous",
+   "rr.downloadOutbound": "Download rule set via",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 4c9c3dee..ef77daaa 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -6,20 +6,75 @@
+   "group.policy.fixedOutOfRange": "超出当前匹配的 {n} 个成员，将自动回退到序号 0。",
+   "group.policy.fixedTarget": "当前指向：{name}",
+   "group.policy.randomHint": "从健康节点中随机分配新连接，自动避开卡顿或失效节点",
++  "group.removedWithHandoff": "已删除 {name}，并暂存其分流设置以备继承",
++  "handoff.addSubscription": "添加新订阅",
++  "handoff.appliedGlobalToast": "已将 {n} 项设置继承至 {group}，并切换为全局模式",
++  "handoff.appliedRuleToast": "已将 {n} 项规则分流设置继承至 {group}（当前为规则模式）",
++  "handoff.bannerReadyNeedGroupDesc": "原出站 {names} 的分流与解析设置正在等待接管。请新建一个策略组即可弹窗一键继承恢复。",
++  "handoff.bannerReadyTitle": "新节点已就绪，可恢复之前的 {n} 项规则分流设置",
++  "handoff.bannerReadyWithGroupDesc": "可将原出站 {names} 的分流与解析设置绑定到现有策略组，或新建策略组进行继承。",
++  "handoff.bannerWaitingDesc": "原出站 {names} 的分流与 DNS 设置已安全停靠为直连，等待期不断网。导入新订阅并创建策略组后即可一键恢复。",
++  "handoff.bannerWaitingTitle": "分流占位待命中（已保留 {n} 项分流与解析设置）",
++  "handoff.bindExistingGroup": "绑定到现有策略组…",
++  "handoff.bindIntro": "将此前暂存的原出站（{old}）分流与 DNS 设置恢复到所选策略组，并确保分流模式正常生效。",
++  "handoff.catBindings": "分类分流 / 路由绑定（{n} 项）",
++  "handoff.catDownloads": "规则集与地理数据更新出站（{n} 项）",
++  "handoff.catResolvers": "DNS 代理上游服务器（{n} 项）",
++  "handoff.catRouting": "路由分流规则与兜底（{n} 项）",
++  "handoff.categoriesHeader": "要继承恢复的分流设置",
++  "handoff.confirmApply": "继承并启用分流",
++  "handoff.createGroupAndInherit": "新建策略组并继承",
++  "handoff.createdIntro": "策略组“{group}”已创建！检测到原出站（{old}）暂存的分流与 DNS 设置，是否由当前策略组继承？",
++  "handoff.dialogTitle": "继承之前的规则分流设置",
++  "handoff.discardOld": "放弃旧占位",
++  "handoff.dismiss": "忽略占位",
++  "handoff.dismissedToast": "已清除待恢复的分流占位",
++  "handoff.groupPreserve": "保留分流占位以便新策略组继承",
++  "handoff.groupPreserveHelp": "记录当前指向该策略组的路由规则、分类分流与 DNS 上游，后续新建策略组时自动提示一键恢复。",
++  "handoff.later": "稍后处理",
++  "handoff.modeActionLabel": "应用后的出站模式",
++  "handoff.modeEnsureRule": "启用规则模式（推荐，保证规则分流生效）",
++  "handoff.modeRestoreGlobal": "切换为全局模式（全部流量走此策略组）",
++  "handoff.modeRestoreGlobalPrev": "恢复全局模式（删前为全局模式，全部流量走此策略组）",
++  "handoff.selectSlotsHeader": "选择要继承的原出站占位",
++  "handoff.slotOption": "原出站：{name}（{n} 项引用）",
++  "handoff.targetGroupLabel": "继承目标策略组",
+   "nodes.anyLatency": "全部延迟",
+   "nodes.deleteNoChange": "节点未删除，请刷新后重试",
++  "nodes.directRefsHeader": "直接引用待删节点的规则与服务（{n} 项）",
++  "nodes.directReplacementHelp": "推荐改绑至策略组，后续增删或更换订阅时无需再改分流规则。",
++  "nodes.directReplacementLabel": "统一改绑至出站",
++  "nodes.emptiedGroupHeader": "受影响的策略组：{name}",
++  "nodes.emptiedGroupRefs": "当前使用处：{refs}",
++  "nodes.keepEmptyGroup": "保留原空策略组壳",
++  "nodes.keepEmptyGroupHelp": "默认自动清理空策略组，待导入新订阅并在「出站」新建策略组后自动弹窗继承原分流设置。",
+   "nodes.latencyAvailable": "可用（{n}）",
+   "nodes.latencyFast": "低延迟 ≤150 ms（{n}）",
+   "nodes.latencySlow": "高延迟 >300 ms（{n}）",
+   "nodes.latencyUnavailable": "不可用 -1（{n}）",
+   "nodes.latencyUntested": "未测速（{n}）",
+   "nodes.latencyVerySlow": "极高延迟 >500 ms（{n}）",
++  "nodes.parkAndRemove": "保留分流占位并移除 {name}",
+   "nodes.quickSelect": "快捷选择",
++  "nodes.removeReplaceIntro": "检测到部分策略组或分流规则正在使用此来源。可在下方直接指定替代来源或节点，一次完成平滑切换与移除：",
++  "nodes.removeShrinkingGroups": "策略组 {groups} 将自动剔除此来源节点并保留其余可用节点。",
++  "nodes.removedWithHandoff": "已移除 {name}，分流与解析设置已保存为占位",
++  "nodes.replaceAndRemove": "替换并移除 {name}",
++  "nodes.replaceModeNode": "从剩余节点中指定替代节点",
++  "nodes.replaceModePlaceholder": "移入分流占位（稍后新订阅恢复）",
++  "nodes.replaceModeProvider": "改用其他订阅 / 来源的节点（推荐）",
++  "nodes.replaceNodePick": "替代节点",
++  "nodes.replaceProviderPick": "替代订阅 / 来源",
++  "nodes.replaceStrategyLabel": "策略组替代方式",
+   "nodes.selectAllVisible": "全选当前（{n}）",
+   "nodes.selectInvert": "反选当前",
+   "nodes.selectSlow": "选中高延迟 >300 ms（{n}）",
+   "nodes.selectUnavailable": "选中 -1（{n}）",
+   "nodes.selectUntested": "选中未测速（{n}）",
++  "nodes.zeroNodeGroupsList": "将转入占位的策略组：{groups}",
++  "nodes.zeroNodeNoRefsDesc": "移除后当前将无可用代理节点。此来源下的空策略组将被清理。",
++  "nodes.zeroNodePlaceholderDesc": "移除后暂无其他代理节点。系统将为您暂存全部 {n} 项分流与 DNS 引用，等待期间暂走直连防断网；导入新订阅并在「出站」新建策略组后，将自动提示一键继承恢复。",
++  "nodes.zeroNodePlaceholderTitle": "保留分流占位并安全过渡",
+   "policy.degraded.badge": "降权",
+   "policy.degraded.cooldown": "{reason} · 冷却 {n}s",
+   "policy.degraded.dialFailed": "拨号失败",
+@@ -1766,6 +1821,8 @@
+   "rr.offlineHint": "仅离线分析，不发送网络请求。",
+   "rr.otherDomains": "其余域名",
+   "rr.outbound": "连接出站",
++  "rr.outboundGroups": "策略组（推荐）",
++  "rr.outboundNodes": "单节点",
+   "rr.pending": "进行中",
+   "rr.policies": "解析策略",
+   "rr.policyHelp": "从上到下匹配，命中后使用指定解析池和地址模式。",
+@@ -1778,6 +1835,7 @@
+   "rr.preset": "配置国内外分流",
+   "rr.presetHint": "先确认上游和代理出站，再一次应用以下规则。",
+   "rr.presetMissingGeo": "需要已加载 GeoSite cn；缺失时会提示并保持原配置。不会自动更改已有规则。",
++  "rr.presetPreferGroupHint": "当前尚无策略组，建议先在「出站」创建策略组再绑定，后续更换订阅无需改规则。",
+   "rr.presetRouting": "同时建立对应路由分流",
+   "rr.previous": "上一页",
+   "rr.downloadOutbound": "下载规则集经由",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index 0e3a0aed..f528c175 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -897,6 +897,7 @@
+   "group.removeReferenced": "請先更換以下引用；全域出站需更換後按「套用」。",
+   "group.removeTitle": "刪除 {name}",
+   "group.removed": "已刪除 {name}",
++  "group.removedWithHandoff": "已刪除 {name}，並暫存其分流設定以備繼承",
+   "group.replaceAndDelete": "替換並刪除",
+   "group.replacementGroupOnly": "組篩選需替換為其他策略組。",
+   "group.replacementHelp": "保留規則條件與順序，替換後立即生效。",
+@@ -913,6 +914,38 @@
+   "group.subscriptionCount": "{name}，{n} 個節點",
+   "group.subscriptions": "訂閱",
+   "group.takenName": "已有同名的群組。",
++  "handoff.addSubscription": "新增訂閱",
++  "handoff.appliedGlobalToast": "已將 {n} 項設定繼承至 {group}，並切換為全域模式",
++  "handoff.appliedRuleToast": "已將 {n} 項規則分流設定繼承至 {group}（目前為規則模式）",
++  "handoff.bannerReadyNeedGroupDesc": "原出站 {names} 的分流與解析設定正在等待接管。請建立一個策略組即可彈窗一鍵繼承恢復。",
++  "handoff.bannerReadyTitle": "新節點已就緒，可恢復先前的 {n} 項規則分流設定",
++  "handoff.bannerReadyWithGroupDesc": "可將原出站 {names} 的分流與解析設定綁定到現有策略組，或建立新策略組進行繼承。",
++  "handoff.bannerWaitingDesc": "原出站 {names} 的分流與 DNS 設定已安全停靠為直連，等待期不斷網。匯入新訂閱並建立策略組後即可一鍵恢復。",
++  "handoff.bannerWaitingTitle": "分流佔位待命中（已保留 {n} 項分流與解析設定）",
++  "handoff.bindExistingGroup": "綁定到現有策略組…",
++  "handoff.bindIntro": "將先前暫存的原出站（{old}）分流與 DNS 設定恢復到所選策略組，並確保分流模式正常生效。",
++  "handoff.catBindings": "分類分流 / 路由綁定（{n} 項）",
++  "handoff.catDownloads": "規則集與地理資料更新出站（{n} 項）",
++  "handoff.catResolvers": "DNS 代理上游伺服器（{n} 項）",
++  "handoff.catRouting": "路由分流規則與兜底（{n} 項）",
++  "handoff.categoriesHeader": "要繼承恢復的分流設定",
++  "handoff.confirmApply": "繼承並啟用分流",
++  "handoff.createGroupAndInherit": "建立策略組並繼承",
++  "handoff.createdIntro": "策略組「{group}」已建立！偵測到原出站（{old}）暫存的分流與 DNS 設定，是否由目前策略組繼承？",
++  "handoff.dialogTitle": "繼承先前的規則分流設定",
++  "handoff.discardOld": "放棄舊佔位",
++  "handoff.dismiss": "忽略佔位",
++  "handoff.dismissedToast": "已清除待恢復的分流佔位",
++  "handoff.groupPreserve": "保留分流佔位以便新策略組繼承",
++  "handoff.groupPreserveHelp": "記錄目前指向該策略組的路由規則、分類分流與 DNS 上游，後續建立策略組時自動提示一鍵恢復。",
++  "handoff.later": "稍後處理",
++  "handoff.modeActionLabel": "套用後的出站模式",
++  "handoff.modeEnsureRule": "啟用規則模式（推薦，保證規則分流生效）",
++  "handoff.modeRestoreGlobal": "切換為全域模式（全部流量走此策略組）",
++  "handoff.modeRestoreGlobalPrev": "恢復全域模式（刪前為全域模式，全部流量走此策略組）",
++  "handoff.selectSlotsHeader": "選擇要繼承的原出站佔位",
++  "handoff.slotOption": "原出站：{name}（{n} 項引用）",
++  "handoff.targetGroupLabel": "繼承目標策略組",
+   "hint.config": "生效的設定檔、驗證與編輯",
+   "hint.connections": "目前的連線，依裝置分組",
+   "hint.dns": "網域解析與快取內容",
+@@ -1093,6 +1126,9 @@
+   "nodes.cacheHelp": "保留最近一次取得的內容，啟動時無需連網即可載入。",
+   "nodes.deleteSelected": "移除所選（{n}）",
+   "nodes.details": "節點詳細資料",
++  "nodes.directRefsHeader": "直接引用待刪節點的規則與服務（{n} 項）",
++  "nodes.directReplacementHelp": "推薦改綁至策略組，後續增刪或更換訂閱時無需再改分流規則。",
++  "nodes.directReplacementLabel": "統一改綁至出站",
+   "nodes.edit": "編輯 {name}",
+   "nodes.editAction": "編輯…",
+   "nodes.editManagedHelp": "修改訂閱網址及更新選項後儲存，再重新整理以取得新節點。更新成功前保留現有節點。",
+@@ -1104,6 +1140,8 @@
+   "nodes.editProviderHelp": "在項目原處編輯這個訂閱，其他選項保持原樣。",
+   "nodes.editProviderTitle": "編輯訂閱 {name}",
+   "nodes.edited": "已儲存 {name}",
++  "nodes.emptiedGroupHeader": "受影響的策略組：{name}",
++  "nodes.emptiedGroupRefs": "目前使用處：{refs}",
+   "nodes.empty": "此節點來源沒有節點",
+   "nodes.everyDuration": "每 {duration}",
+   "nodes.everyHours": "每 {n} 小時",
+@@ -1131,6 +1169,8 @@
+   "nodes.intervalInvalid": "須填寫大於或等於 0 的整數",
+   "nodes.intervalTooLarge": "間隔超出 JavaScript 的安全整數範圍",
+   "nodes.intervalUnit": "單位",
++  "nodes.keepEmptyGroup": "保留原空策略組殼",
++  "nodes.keepEmptyGroupHelp": "預設自動清理空策略組，待匯入新訂閱並在「出站」建立策略組後自動彈窗繼承原分流設定。",
+   "nodes.kind.builtin": "內建",
+   "nodes.kind.file": "檔案",
+   "nodes.kind.inline": "組態內",
+@@ -1186,6 +1226,7 @@
+   "nodes.note": "管理訂閱、檔案與組態內的節點。",
+   "nodes.of": "{name} 的節點",
+   "nodes.openPolicies": "前往策略頁",
++  "nodes.parkAndRemove": "保留分流佔位並移除 {name}",
+   "nodes.portOnly": "僅連接埠連通",
+   "nodes.probe": "測試 {name}",
+   "nodes.probeError": "無法測試 {name}",
+@@ -1208,10 +1249,20 @@
+   "nodes.removeNodeTitle": "移除節點 {name}",
+   "nodes.removeProviderHelp": "從主組態刪除此節點來源及其節點，並重載。",
+   "nodes.removeProviderTitle": "移除節點來源 {name}",
++  "nodes.removeReplaceIntro": "偵測到部分策略組或分流規則正在使用此來源。可在下方直接指定替代來源或節點，一次完成平滑切換與移除：",
++  "nodes.removeShrinkingGroups": "策略組 {groups} 將自動剔除此來源節點並保留其餘可用節點。",
+   "nodes.removed": "{name} 已移除",
++  "nodes.removedWithHandoff": "已移除 {name}，分流與解析設定已儲存為佔位",
+   "nodes.renameElsewhere": "其他來源引用此節點。請先修改引用，再重新命名。",
+   "nodes.renameGroups": "同時更新 {groups} 中的訂閱篩選條件",
+   "nodes.renameGroupsHelp": "否則這些群組將失去 {name} 的節點。",
++  "nodes.replaceAndRemove": "替換並移除 {name}",
++  "nodes.replaceModeNode": "從剩餘節點中指定替代節點",
++  "nodes.replaceModePlaceholder": "移入分流佔位（稍後新訂閱恢復）",
++  "nodes.replaceModeProvider": "改用其他訂閱 / 來源的節點（推薦）",
++  "nodes.replaceNodePick": "替代節點",
++  "nodes.replaceProviderPick": "替代訂閱 / 來源",
++  "nodes.replaceStrategyLabel": "策略組替代方式",
+   "nodes.routeHelp": "只影響擷取訂閱本身，不影響其節點的流量。",
+   "nodes.scope": "目前顯示 {name} 的節點。可從上方清單選取其他節點來源。",
+   "nodes.search": "搜尋節點",
+@@ -1259,6 +1310,10 @@
+   "nodes.xhttp.postBytes": "單次 POST 最大位元組（scMaxEachPostBytes）",
+   "nodes.xhttp.postInterval": "POST 最小間隔毫秒（scMinPostsIntervalMs）",
+   "nodes.xhttp.title": "XHTTP 選項",
++  "nodes.zeroNodeGroupsList": "將轉入佔位的策略組：{groups}",
++  "nodes.zeroNodeNoRefsDesc": "移除後目前將無可用代理節點。此來源下的空策略組將被清理。",
++  "nodes.zeroNodePlaceholderDesc": "移除後暫無其他代理節點。系統將為您暫存全部 {n} 項分流與 DNS 引用，等待期間暫走直連防斷網；匯入新訂閱並在「出站」建立策略組後，將自動提示一鍵繼承恢復。",
++  "nodes.zeroNodePlaceholderTitle": "保留分流佔位並安全過渡",
+   "outbound.policies": "策略組",
+   "ov.attachments": "掛載點",
+   "ov.available": "可用",
+@@ -1756,6 +1811,8 @@
+   "rr.offlineHint": "仅离线分析，不发送网络请求。",
+   "rr.otherDomains": "其余域名",
+   "rr.outbound": "连接出站",
++  "rr.outboundGroups": "策略組（推薦）",
++  "rr.outboundNodes": "單節點",
+   "rr.pending": "进行中",
+   "rr.policies": "解析策略",
+   "rr.policyHelp": "从上到下匹配，命中后使用指定解析池和地址模式。",
+@@ -1768,6 +1825,7 @@
+   "rr.preset": "配置国内外分流",
+   "rr.presetHint": "先确认上游和代理出站，再一次应用以下规则。",
+   "rr.presetMissingGeo": "需要已加载 GeoSite cn；缺失时会提示并保持原配置。不会自动更改已有规则。",
++  "rr.presetPreferGroupHint": "目前尚無策略組，建議先在「出站」建立策略組再綁定，後續更換訂閱無需改規則。",
+   "rr.presetRouting": "同时建立对应路由分流",
+   "rr.previous": "上一页",
+   "rr.providerHelp": "资源定义匹配范围，路由、DNS 和 Fake-IP 共用引用。",
+diff --git a/src/ui/ResourceFields.tsx b/src/ui/ResourceFields.tsx
+index d4bec262..657e180f 100644
+--- a/src/ui/ResourceFields.tsx
++++ b/src/ui/ResourceFields.tsx
+@@ -50,12 +50,14 @@ export function Select({
+   value,
+   onChange,
+   items,
++  groups,
+   disabled
+ }: {
+   label: string;
+   value: string;
+   onChange: (value: string) => void;
+   items: {id: string; label: string}[];
++  groups?: {id: string; label: string; items: {id: string; label: string}[]}[];
+   disabled?: boolean;
+ }) {
+   const id = useId();
+@@ -68,6 +70,17 @@ export function Select({
+             {item.label}
+           </option>
+         ))}
++        {groups?.map(group =>
++          group.items.length > 0 ? (
++            <optgroup key={group.id} label={group.label}>
++              {group.items.map(item => (
++                <option key={`${group.id}:${item.id}`} value={item.id}>
++                  {item.label}
++                </option>
++              ))}
++            </optgroup>
++          ) : null
++        )}
+       </select>
+     </label>
+   );

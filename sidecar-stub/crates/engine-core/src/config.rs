@@ -26,7 +26,12 @@ mod group_removal;
 pub(crate) use group_removal::remove_group;
 #[path = "node_removal.rs"]
 mod node_removal;
-pub(crate) use node_removal::{delete_managed_node, delete_managed_provider};
+pub(crate) use node_removal::{
+    delete_managed_node, delete_managed_provider, node_removal_plan, provider_removal_plan,
+    remove_managed_node_with_plan, remove_managed_provider_with_plan,
+};
+#[path = "routing_handoff.rs"]
+pub(crate) mod routing_handoff;
 #[path = "rule_management.rs"]
 mod rule_management;
 pub(crate) use rule_management::{manage_rules, rule_defaults_json};
@@ -1391,13 +1396,13 @@ fn outbound_seed_for(config: &Config) -> Vec<(String, &'static str)> {
         ("direct".to_owned(), "builtin"),
         ("block".to_owned(), "builtin"),
     ];
-    seed.extend(config.nodes.iter().map(|node| (node.name.clone(), "node")));
     seed.extend(
         config
             .groups
             .iter()
             .map(|group| (group.name.clone(), "group")),
     );
+    seed.extend(config.nodes.iter().map(|node| (node.name.clone(), "node")));
     seed
 }
 
