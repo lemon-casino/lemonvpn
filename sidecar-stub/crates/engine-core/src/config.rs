@@ -1014,23 +1014,8 @@ pub(crate) fn decide_connection_for(
         let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
         let config=current();
         if config.generation!=generation {continue;}
-        let final_eval = RoutingInput { answer_ips: &addresses, ..input };
-        let direct_private;
-        let rule = match selected.and_then(|id| config.rules.iter().find(|r| r.id == id)) {
-            Some(matched) => matched,
-            None if config.fallback.outbound != "direct"
-                && config.fallback.outbound != "block"
-                && is_local_or_private_target(&final_eval) =>
-            {
-                direct_private = Rule {
-                    outbound: "direct".into(),
-                    ..config.fallback.clone()
-                };
-                &direct_private
-            }
-            None => &config.fallback,
-        };
-        return decision_for_rule(&config, rule, &final_eval, true);
+        let rule=selected.and_then(|id|config.rules.iter().find(|r|r.id==id)).unwrap_or(&config.fallback);
+        return decision_for_rule(&config,rule,&RoutingInput{answer_ips:&addresses,..input},true);
     }
     let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
     let config=current();
@@ -3929,6 +3914,27 @@ mod tests {
         }
         let pub_input = super::RoutingInput::new("github.com", "tcp");
         assert!(!super::is_local_or_private_target(&pub_input));
+
+        // Explicit Dae `fallback: via` (without `# doona: outbound mode`) must remain
+        // authoritative even for loopback/private targets (used by loopback fixtures
+        // and intranet-over-proxy fallbacks).
+        let explicit_fb = super::build_with_providers(
+            "node {\n  us: 'socks5://198.51.100.10:1080'\n}\n\
+             group {\n  via {\n    filter: name('us')\n    policy: fixed(0)\n  }\n}\n\
+             routing {\n  fallback: via\n}\n"
+                .to_owned(),
+            None,
+            &[],
+        );
+        assert!(explicit_fb.rules.is_empty());
+        assert!(!explicit_fb.fallback.is_mode_rule);
+        let lo_decision = super::decision_for_rule(
+            &explicit_fb,
+            &explicit_fb.fallback,
+            &super::RoutingInput::new("127.0.0.1", "tcp"),
+            true,
+        );
+        assert_eq!(lo_decision.outbound, "via");
     }
 }
 
