@@ -79,6 +79,7 @@ pub struct CompiledSet {
     pub format: String,
     pub entries: Vec<String>,
     pub domain_only: bool,
+    pub private_ip_only: bool,
     exact: HashSet<String>,
     suffix: HashSet<String>,
     subdomains: HashSet<String>,
@@ -91,6 +92,10 @@ pub struct CompiledSet {
 impl CompiledSet {
     pub(crate) fn needs_resolution(&self,input:&RoutingInput<'_>)->bool {
         self.enabled && !self.matches(input) && ((!self.v4.is_empty() || !self.v6.is_empty()) || self.rest.iter().any(|c|crate::config::condition_needs_resolution(c,input)))
+    }
+
+    pub(crate) fn is_private_ip_only(&self) -> bool {
+        self.private_ip_only
     }
 
     pub(crate) fn collect_geo_codes(
@@ -458,6 +463,7 @@ pub fn compile(provider: &Provider, bytes: &[u8]) -> Result<CompiledSet, String>
         format,
         entries: entries.clone(),
         domain_only: true,
+        private_ip_only: false,
         exact: HashSet::new(),
         suffix: HashSet::new(),
         subdomains: HashSet::new(),
@@ -536,7 +542,26 @@ pub fn compile(provider: &Provider, bytes: &[u8]) -> Result<CompiledSet, String>
             set.subdomains.insert(suffix);
         }
     }
+    let has_patterns = !patterns.is_empty();
     set.patterns = RegexIndex::build(patterns).map_err(|e| format!("{}：{e}", provider.name))?;
+    set.private_ip_only = !has_patterns
+        && set.exact.is_empty()
+        && set.suffix.is_empty()
+        && set.subdomains.is_empty()
+        && set.rest.is_empty()
+        && (!set.v4.is_empty() || !set.v6.is_empty())
+        && set.v4.iter().all(|(prefix, nets)| {
+            *prefix >= 8
+                && nets.iter().all(|net| {
+                    crate::config::is_non_public_ip(IpAddr::V4(std::net::Ipv4Addr::from(*net)))
+                })
+        })
+        && set.v6.iter().all(|(prefix, nets)| {
+            *prefix >= 7
+                && nets.iter().all(|net| {
+                    crate::config::is_non_public_ip(IpAddr::V6(std::net::Ipv6Addr::from(*net)))
+                })
+        });
     if provider.enabled {
         set.projection
             .extend(set.exact.iter().map(|v| format!("DOMAIN,{v}")));

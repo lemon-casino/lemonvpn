@@ -574,6 +574,8 @@ pub fn compile(document: Document) -> Result<Snapshot, String> {
     let _reset = Reset;
     let mut policies = Vec::new();
     let mut bindings = Vec::new();
+    let mut seen_policies: HashSet<(String, String, String)> = HashSet::new();
+    let mut seen_bindings: HashSet<(String, String)> = HashSet::new();
     for policy in document.policies.iter().filter(|p| p.enabled) {
         if !matches!(
             policy.address_mode.as_str(),
@@ -593,14 +595,22 @@ pub fn compile(document: Document) -> Result<Snapshot, String> {
         if policy.address_mode != "inherit" && !set::domain_only(&condition) {
             return Err("Fake-IP 策略只能使用纯域名条件".into());
         }
-        policies.push((policy.clone(), condition));
+        if seen_policies.insert((
+            policy.condition.trim().to_owned(),
+            policy.pool.clone(),
+            policy.address_mode.clone(),
+        )) {
+            policies.push((policy.clone(), condition));
+        }
     }
     for binding in document.bindings.iter().filter(|p| p.enabled) {
         let condition = condition(&binding.condition)?;
         if !crate::config::routing_condition_supported(&condition) {
             return Err("路由条件不适用".into());
         }
-        bindings.push((binding.clone(), condition));
+        if seen_bindings.insert((binding.condition.trim().to_owned(), binding.outbound.clone())) {
+            bindings.push((binding.clone(), condition));
+        }
     }
     let revision = crate::sha256::hex(&serde_json::to_vec(&document).map_err(|e| e.to_string())?);
     let signature=crate::sha256::hex(json!({

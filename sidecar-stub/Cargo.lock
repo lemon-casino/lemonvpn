@@ -539,6 +539,7 @@ dependencies = [
  "tokio",
  "url",
  "webpki-roots 0.26.11",
+ "windows-sys 0.52.0",
  "zstd",
 ]
 

@@ -194,10 +194,44 @@ fn is_local_kernel_transient(error: &io::Error) -> bool {
         || text.contains("协议内核正在更新")
 }
 
-fn target_is_ipv6_literal(host: &str) -> bool {
-    host.trim_matches(['[', ']'])
-        .parse::<std::net::Ipv6Addr>()
-        .is_ok()
+fn configure_tunnel_socket(stream: &TcpStream) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Never use SO_RCVTIMEO / SO_SNDTIMEO on blocking Windows TCP sockets:
+        // WinSock2 cancels in-flight overlapped IRPs on timeout without rolling
+        // back partial bytes committed to afd.sys, leaving the TCP stream
+        // corrupted during large uploads over high-RTT proxies. Non-blocking IO
+        // paired with WSAPoll readiness checks preserves exact byte counts.
+        stream.set_read_timeout(None)?;
+        stream.set_write_timeout(None)?;
+        stream.set_nonblocking(true)
+    }
+    #[cfg(not(windows))]
+    {
+        // Periodic reads let an embedded host stop idle tunnels even when an
+        // OS does not interrupt a pending recv on a duplicated socket.
+        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+        stream.set_write_timeout(Some(Duration::from_millis(250)))
+    }
+}
+
+#[cfg(windows)]
+fn wait_socket_windows(stream: &TcpStream, write: bool, timeout: Duration) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLRDNORM, POLLWRNORM, SOCKET_ERROR, WSAPOLLFD,
+    };
+    let mut pfd = WSAPOLLFD {
+        fd: stream.as_raw_socket() as usize,
+        events: if write { POLLWRNORM } else { POLLRDNORM } as i16,
+        revents: 0,
+    };
+    let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let rc = unsafe { WSAPoll(&mut pfd, 1, ms) };
+    if rc == SOCKET_ERROR {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
 }
 
 pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result<TcpStream> {
@@ -286,10 +320,7 @@ pub fn tunnel(
     let started = Instant::now();
     let meter = outbounds::Meter::open(decision);
     for stream in [&client, &upstream] {
-        // Periodic reads let an embedded host stop idle tunnels even when an
-        // OS does not interrupt a pending recv on a duplicated socket.
-        stream.set_read_timeout(Some(Duration::from_millis(250)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        configure_tunnel_socket(stream)?;
     }
 
     let _open = OpenConnection::new();
@@ -390,7 +421,7 @@ pub fn tunnel(
     // Preserve the health signal for a clean upstream EOF before a response
     // while the client still has its sending side open. Skip literal IPv6
     // targets so IPv4-only relays are not penalized when clients probe IPv6.
-    let ipv6_target = target_is_ipv6_literal(target.0);
+    let ipv6_target = crate::group_policy::is_ipv6_only_target(target.0);
     let no_response = !cancelled
         && download.is_ok()
         && relay.first_error().is_none()
@@ -665,6 +696,15 @@ impl Write for RelayWriter {
             }
             let attempt = self.stall.as_ref().map(|_| Instant::now());
             match self.inner.write(bytes) {
+                #[cfg(windows)]
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    let wait_started = Instant::now();
+                    wait_socket_windows(&self.inner, true, Duration::from_millis(250))?;
+                    if let Some(monitor) = self.stall.as_mut() {
+                        monitor.on_blocked(wait_started.elapsed());
+                    }
+                    continue;
+                }
                 Err(e)
                     if matches!(
                         e.kind(),
@@ -718,8 +758,8 @@ impl Drop for OpenConnection {
     }
 }
 
-struct Counted<R> {
-    inner: R,
+struct Counted {
+    inner: TcpStream,
     add: fn(u64),
     counter: Arc<connections::Counters>,
     outbound: Option<outbounds::Handle>,
@@ -731,13 +771,18 @@ struct Counted<R> {
 enum Feedback {Node(config::Node),Chain(Vec<config::Node>)}
 impl Feedback{fn record(&self,good:bool,target_host:Option<&str>){match self{Self::Node(node)=>crate::group_policy::relay_result_for_target(node,target_host,good),Self::Chain(nodes)=>crate::group_policy::chain_result(nodes,"tcp",good)}}}
 
-impl<R: Read> Read for Counted<R> {
+impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let count = loop {
             if self.relay.stopped() {
                 return Ok(0);
             }
             match self.inner.read(buf) {
+                #[cfg(windows)]
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                    wait_socket_windows(&self.inner, false, Duration::from_millis(250))?;
+                    continue;
+                }
                 Err(err)
                     if matches!(
                         err.kind(),
@@ -850,5 +895,74 @@ mod tests {
         assert_eq!(parse_authority("example.com:notaport", 80), None);
         assert_eq!(parse_authority(":80", 80), None);
         assert_eq!(parse_authority("[::1", 80), None);
+    }
+
+    #[test]
+    fn tunnel_preserves_exact_bytes_under_multi_megabyte_backpressure() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener, TcpStream};
+        use std::thread;
+        use std::time::Duration;
+
+        // 2.5 MiB upload with deterministic pattern + midstream 400ms reader pause
+        // (> 250ms poll interval) to exercise full TCP window backpressure on Windows.
+        let payload_len = 2_560_000usize;
+        let expected: Vec<u8> = (0..payload_len)
+            .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+            .collect();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let origin_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_addr = origin_listener.local_addr().unwrap();
+
+        let expected_for_origin = expected.clone();
+        let origin_worker = thread::spawn(move || {
+            let (mut stream, _) = origin_listener.accept().unwrap();
+            let mut received = Vec::with_capacity(payload_len);
+            let mut buf = [0u8; 16384];
+            let mut paused_once = false;
+            loop {
+                let n = stream.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buf[..n]);
+                if !paused_once && received.len() >= 128 * 1024 {
+                    paused_once = true;
+                    // Force send buffer saturation well past 250ms poll window.
+                    thread::sleep(Duration::from_millis(420));
+                }
+            }
+            assert_eq!(received.len(), expected_for_origin.len());
+            assert_eq!(received, expected_for_origin, "corrupted bytes during upload backpressure");
+            stream.write_all(b"OK-2.5MB").unwrap();
+            let _ = stream.shutdown(Shutdown::Write);
+        });
+
+        let relay_worker = thread::spawn(move || {
+            let (client_side, _) = proxy_listener.accept().unwrap();
+            let upstream_side = TcpStream::connect(origin_addr).unwrap();
+            let decision = crate::config::decide_connection("example.com", 443, None, "tcp");
+            super::tunnel(
+                client_side,
+                upstream_side,
+                None,
+                &decision,
+                ("example.com", 443),
+                None,
+            )
+            .unwrap();
+        });
+
+        let mut client = TcpStream::connect(proxy_addr).unwrap();
+        client.write_all(&expected).unwrap();
+        client.shutdown(Shutdown::Write).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert_eq!(reply, b"OK-2.5MB");
+
+        origin_worker.join().unwrap();
+        relay_worker.join().unwrap();
     }
 }

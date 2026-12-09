@@ -10,11 +10,14 @@ const git = (directory, args) => spawnSync('git', ['apply', ...args, patch], {cw
 export function v2raynBase64Applied(directory) {
   const importLinksPath = join(directory, 'src/features/nodes/importLinks.ts');
   const groupIncludesPath = join(directory, 'src/features/policies/group/groupIncludes.ts');
+  const dnsWorkspacePath = join(directory, 'src/features/shared/resources/DnsWorkspace.tsx');
   if (
     existsSync(importLinksPath) &&
     readFileSync(importLinksPath, 'utf8').includes('export function expandImportLinks') &&
     existsSync(groupIncludesPath) &&
-    readFileSync(groupIncludesPath, 'utf8').includes('export function recogniseScopedRegionFilter')
+    readFileSync(groupIncludesPath, 'utf8').includes('export function recogniseScopedRegionFilter') &&
+    existsSync(dnsWorkspacePath) &&
+    readFileSync(dnsWorkspacePath, 'utf8').includes('const presetPolicyConditions = new Set')
   ) {
     return true;
   }

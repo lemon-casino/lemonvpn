@@ -142,6 +142,7 @@ pub struct Rule {
     pub condition: Option<Condition>,
     pub line: u32,
     pub source_id: Option<String>,
+    pub(crate) is_mode_rule: bool,
 }
 
 #[cfg(test)]
@@ -988,10 +989,26 @@ pub(crate) fn decide_connection_for(
         for rule in rules {
             let Some(condition)=&rule.condition else {continue};
             let evaluation=RoutingInput{answer_ips:&addresses,..input};
-            if input.destination_ip.is_none() && !queried && condition_needs_resolution(condition,&evaluation) {
+            if rule.is_mode_rule
+                && rule.outbound != "direct"
+                && is_local_or_private_target(&evaluation)
+            {
+                continue;
+            }
+            if input.destination_ip.is_none()
+                && !queried
+                && condition_needs_resolution(condition, &evaluation)
+                && !should_skip_private_ip_resolution(condition, &evaluation)
+            {
                 addresses=crate::dns::resolve(&host).unwrap_or_default();queried=true;
             }
             let evaluation=RoutingInput{answer_ips:&addresses,..input};
+            if rule.is_mode_rule
+                && rule.outbound != "direct"
+                && is_local_or_private_target(&evaluation)
+            {
+                continue;
+            }
             if condition_matches_input(condition,&evaluation) {selected=Some(rule.id.as_str());break;}
         }
         let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
@@ -1005,6 +1022,77 @@ pub(crate) fn decide_connection_for(
     let mut blocked=config.fallback.clone();blocked.outbound="block".into();
     decision_for_rule(&config,&blocked,&input,true)
 
+}
+
+pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || (v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+fn is_local_or_private_target(input: &RoutingInput<'_>) -> bool {
+    if let Some(ip) = input.destination_ip {
+        return is_non_public_ip(ip);
+    }
+    if !input.answer_ips.is_empty() && input.answer_ips.iter().copied().all(is_non_public_ip) {
+        return true;
+    }
+    let host = input.host.trim_end_matches('.');
+    !host.is_empty()
+        && (!host.contains('.')
+            || crate::dns_local::private_name(host)
+            || host.ends_with(".internal"))
+}
+
+pub(crate) fn condition_is_private_ip_only(condition: &Condition) -> bool {
+    match condition {
+        Condition::IpCidr(ip, prefix) => {
+            let min_prefix = if ip.is_ipv4() { 8 } else { 7 };
+            *prefix >= min_prefix && is_non_public_ip(*ip)
+        }
+        Condition::RuleSet(set) => set.set.is_private_ip_only(),
+        Condition::Any(parts) => !parts.is_empty() && parts.iter().all(condition_is_private_ip_only),
+        _ => false,
+    }
+}
+
+fn dns_route_uses_proxy_resolver(host: &str) -> bool {
+    let Some((pool_id, _)) = crate::rules_runtime::dns_route(host, Some("A")) else {
+        return false;
+    };
+    let doc = &crate::rules_runtime::current().document;
+    let Some(pool) = doc.pools.iter().find(|p| p.id == pool_id) else {
+        return false;
+    };
+    pool.members.iter().any(|member_id| {
+        doc.resolvers
+            .iter()
+            .any(|r| &r.id == member_id && r.outbound != "direct")
+    })
+}
+
+fn should_skip_private_ip_resolution(condition: &Condition, input: &RoutingInput<'_>) -> bool {
+    if !condition_is_private_ip_only(condition) {
+        return false;
+    }
+    let host = input.host.trim_end_matches('.');
+    if !host.contains('.') || is_local_or_private_target(input) {
+        return false;
+    }
+    dns_route_uses_proxy_resolver(host)
 }
 
 pub(crate) fn condition_needs_resolution(condition:&Condition,input:&RoutingInput<'_>)->bool {
@@ -1032,12 +1120,18 @@ pub(crate) fn trace_input(input: RoutingInput<'_>) -> serde_json::Value {
     let mut missing = Vec::new();
     let mut outbound = None;
     for rule in config.rules.iter().chain(std::iter::once(&config.fallback)) {
-        let (matched, absent) = rule
-            .condition
-            .as_ref()
-            .map_or((Some(true), Vec::new()), |condition| {
-                trace_condition(condition, &input)
-            });
+        let (matched, absent) = if rule.is_mode_rule
+            && rule.outbound != "direct"
+            && is_local_or_private_target(&input)
+        {
+            (Some(false), Vec::new())
+        } else {
+            rule.condition
+                .as_ref()
+                .map_or((Some(true), Vec::new()), |condition| {
+                    trace_condition(condition, &input)
+                })
+        };
         rules.push(serde_json::json!({
             "rule_id":rule.id,"expression":rule.expression,
             "result":match matched { Some(true)=>"matched",Some(false)=>"not_matched",None=>"indeterminate" },
@@ -2206,6 +2300,7 @@ struct RawRule {
     condition: Option<Condition>,
     line: u32,
     source_id: Option<String>,
+    is_mode_rule: bool,
 }
 
 #[derive(Default)]
@@ -2365,7 +2460,7 @@ fn build_with_sources_with_resources(
     let resources = include_runtime_resources.then(crate::rules_runtime::current);
     if let Some(resources) = &resources {
         for (binding, condition) in &resources.bindings {
-            parsed.rules.push(RawRule {source_id: None, expression: format!("{} -> {}", binding.condition, binding.outbound), outbound: binding.outbound.clone(), condition: Some(condition.clone()), line: 0});
+            parsed.rules.push(RawRule {source_id: None, expression: format!("{} -> {}", binding.condition, binding.outbound), outbound: binding.outbound.clone(), condition: Some(condition.clone()), line: 0, is_mode_rule: false});
         }
         for pool in &resources.document.pools {
             if parsed.upstreams.iter().any(|p|p.name==pool.id) { parsed.diagnostics.push(diagnostic(0,"dns_pool_collision",format!("解析池 ID {} 与旧上游名称冲突",pool.id))); }
@@ -2443,6 +2538,7 @@ fn build_with_sources_with_resources(
                 outbound: "direct".to_string(),
                 condition: None,
                 line: 0,
+                is_mode_rule: false,
             }
         }
     };
@@ -2493,6 +2589,7 @@ fn build_with_sources_with_resources(
             outbound: "direct".to_string(),
             condition: None,
             line: fallback.line,
+            is_mode_rule: false,
         }
     };
 
@@ -2507,6 +2604,7 @@ fn build_with_sources_with_resources(
             outbound: raw.outbound,
             condition: raw.condition,
             line: raw.line,
+            is_mode_rule: raw.is_mode_rule,
         })
         .collect();
     let fallback = Rule {
@@ -2517,6 +2615,7 @@ fn build_with_sources_with_resources(
         outbound: fallback.outbound,
         condition: None,
         line: fallback.line,
+        is_mode_rule: false,
     };
     let mut make_dns_rules = |raws: Vec<DnsRuleRaw>, response: bool| {
         raws.into_iter()
@@ -2830,7 +2929,10 @@ fn parse(content: &str) -> Parsed {
         }
 
         match stack.last().cloned() {
-            Some(Ctx::Routing) => parse_routing_line(text, line, &mut parsed),
+            Some(Ctx::Routing) => {
+                let (_, comment) = memberships::uncomment(raw);
+                parse_routing_line(text, line, routing_handoff::is_mode_comment(comment), &mut parsed);
+            }
             Some(Ctx::Node) => parse_node_line(text, line, &mut parsed),
             Some(Ctx::Group(_)) => parse_group_line(text, line, &mut group),
             Some(Ctx::DnsUpstream) => {
@@ -3163,7 +3265,7 @@ fn parse_upstream_line(text: &str, line: u32, parsed: &mut Parsed) {
     }
 }
 
-fn parse_routing_line(text: &str, line: u32, parsed: &mut Parsed) {
+fn parse_routing_line(text: &str, line: u32, is_mode_rule: bool, parsed: &mut Parsed) {
     if let Some(value) = text.strip_prefix("fallback:") {
         match outbound_name(value.trim()) {
             Some(outbound) => {
@@ -3173,6 +3275,7 @@ fn parse_routing_line(text: &str, line: u32, parsed: &mut Parsed) {
                     outbound,
                     condition: None,
                     line,
+                    is_mode_rule: false,
                 })
             }
             None => parsed.diagnostics.push(diagnostic(
@@ -3216,6 +3319,7 @@ fn parse_routing_line(text: &str, line: u32, parsed: &mut Parsed) {
         outbound,
         condition: Some(condition),
         line,
+        is_mode_rule,
     });
 }
 
@@ -3663,6 +3767,7 @@ mod tests {
             outbound: "block".into(),
             condition: Some(condition),
             line: 1,
+            is_mode_rule: false,
         };
         assert!(rule(full.clone()).matches("example.com"));
         assert!(!rule(full).matches("www.example.com"));
@@ -3773,6 +3878,33 @@ mod tests {
             assert!(!valid);
             assert!(diagnostics.contains("group_policy"));
         });
+    }
+
+    #[test]
+    fn global_outbound_mode_rule_does_not_hijack_loopback_or_private_lan() {
+        let cfg = super::build_with_providers(
+            "node {\n  us: 'socks5://198.51.100.10:1080'\n}\n\
+             group {\n  US {\n    filter: name('us')\n    policy: fixed(0)\n  }\n}\n\
+             routing {\n\
+               l4proto(tcp, udp) -> US # doona: outbound mode\n\
+               domain(full: localhost) -> direct\n\
+               ip(cidr: 127.0.0.0/8) -> direct\n\
+               fallback: direct\n\
+             }\n"
+            .to_owned(),
+            None,
+            &[],
+        );
+        assert!(cfg.rules[0].is_mode_rule);
+        for local_host in ["localhost", "127.0.0.1", "192.168.0.6", "10.0.0.1", "nas.local"] {
+            let input = super::RoutingInput::new(local_host, "tcp");
+            assert!(
+                super::is_local_or_private_target(&input),
+                "{local_host} should be recognized as local/private"
+            );
+        }
+        let pub_input = super::RoutingInput::new("github.com", "tcp");
+        assert!(!super::is_local_or_private_target(&pub_input));
     }
 }
 

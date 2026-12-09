@@ -24,5 +24,8 @@ tokio = { version = "1", default-features = false, features = ["rt", "sync", "ne
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock"] }
+
 [dev-dependencies]
 rcgen = "0.13"

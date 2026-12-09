@@ -454,12 +454,18 @@ pub(crate) fn relay_result(node: &Node, good: bool) {
     relay_result_for_target(node, None, good);
 }
 
-fn is_ipv6_only_target(target_host: &str) -> bool {
-    let trimmed = target_host.trim().trim_matches(['[', ']']);
+pub(crate) fn is_ipv6_only_target(target_host: &str) -> bool {
+    let trimmed = target_host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
         return true;
     }
-    trimmed.to_ascii_lowercase().starts_with("ipv6.")
+    let lower = trimmed.to_ascii_lowercase();
+    lower.split('.').any(|label| {
+        matches!(
+            label,
+            "ipv6" | "dns6" | "ds6" | "v6" | "ipv6only" | "test-ipv6" | "ipv6-test"
+        )
+    })
 }
 
 fn is_subscription_banner_node(node: &Node) -> bool {
@@ -1258,6 +1264,9 @@ mod tests {
             "ipv6.msftconnecttest.com",
             "ipv6.msftncsi.com",
             "ipv6.ping0.cc",
+            "19a3bd79aa.dns6.browserleaks.net",
+            "36bc515acc.dns6.browserleaks.net",
+            "v6.ident.me",
             "2001:4860:4860::8888",
         ] {
             relay_result_for_target(&real_us, Some(target), false);
