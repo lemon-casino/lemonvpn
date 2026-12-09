@@ -944,9 +944,14 @@ mod tests {
         let controller = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let api_port = controller.local_addr().unwrap().port();
 
-        let udp_dns = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let dns_addr = udp_dns.local_addr().unwrap();
-        let tcp_dns = TcpListener::bind(dns_addr).unwrap();
+        let (tcp_dns, udp_dns, dns_addr) = (0..32)
+            .find_map(|_| {
+                let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+                let addr = tcp.local_addr().ok()?;
+                let udp = UdpSocket::bind(addr).ok()?;
+                Some((tcp, udp, addr))
+            })
+            .expect("failed to bind matching loopback TCP+UDP DNS fixture port");
 
         let tun_enabled = std::sync::Arc::new(AtomicBool::new(false));
         let dns_enabled = std::sync::Arc::new(AtomicBool::new(false));
