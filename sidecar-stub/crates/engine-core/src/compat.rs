@@ -498,6 +498,134 @@ fn endpoint_addresses(host: &str) -> io::Result<Vec<String>> {
     Ok(result)
 }
 
+#[derive(Clone)]
+struct RankedEndpointCache {
+    epoch: u64,
+    ranked: Vec<std::net::IpAddr>,
+    at: Instant,
+}
+
+static ENDPOINT_RTT_CACHE: std::sync::OnceLock<Mutex<BTreeMap<(String, u16), RankedEndpointCache>>> =
+    std::sync::OnceLock::new();
+
+fn endpoint_rtt_cache() -> &'static Mutex<BTreeMap<(String, u16), RankedEndpointCache>> {
+    ENDPOINT_RTT_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn invalidate_endpoint_ips(host: &str, port: u16) {
+    let key = (host.trim().to_ascii_lowercase(), port);
+    if let Ok(mut guard) = endpoint_rtt_cache().lock() {
+        guard.remove(&key);
+    }
+}
+
+/// Races a quick TCP handshake across multi-IP hostname answers (e.g. a shared
+/// CFIP domain with 5 `A` records), sorting responsive IPs fastest-first and
+/// pruning dead/timed-out IPs. Falls back to the original list if 0 TCP probes
+/// succeed (preserving UDP-only or congested endpoints).
+pub(crate) fn rank_endpoint_ips(
+    host: &str,
+    port: u16,
+    addresses: Vec<std::net::IpAddr>,
+) -> Vec<std::net::IpAddr> {
+    if addresses.len() < 2
+        || port == 0
+        || host.trim().parse::<std::net::IpAddr>().is_ok()
+        || addresses.iter().all(|ip| ip.is_loopback())
+    {
+        return addresses;
+    }
+    let normalized = host.trim().to_ascii_lowercase();
+    let epoch = crate::dns_transport::epoch();
+    let cache_key = (normalized, port);
+    if let Ok(mut guard) = endpoint_rtt_cache().lock() {
+        guard.retain(|_, v| v.at.elapsed() < Duration::from_secs(120) && v.epoch == epoch);
+        if let Some(entry) = guard.get(&cache_key) {
+            let mut cached: Vec<std::net::IpAddr> = entry
+                .ranked
+                .iter()
+                .copied()
+                .filter(|ip| addresses.contains(ip))
+                .collect();
+            if !cached.is_empty() {
+                for ip in &addresses {
+                    if !cached.contains(ip) && !entry.ranked.contains(ip) {
+                        cached.push(*ip);
+                    }
+                }
+                return cached;
+            }
+        }
+    }
+
+    let timeout = match crate::io_budget::remaining(Duration::from_millis(1200)) {
+        Ok(rem) if rem >= Duration::from_millis(150) => rem.min(Duration::from_millis(1200)),
+        _ => return addresses,
+    };
+
+    let probe_slice: Vec<(usize, std::net::IpAddr)> =
+        addresses.iter().copied().enumerate().take(8).collect();
+    let outcomes: Mutex<Vec<(Duration, usize, std::net::IpAddr)>> = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for (idx, ip) in probe_slice {
+            let outcomes = &outcomes;
+            scope.spawn(move || {
+                let started = Instant::now();
+                let addr = SocketAddr::new(ip, port);
+                if let Ok(stream) = crate::platform::current().connect_tcp(addr, timeout) {
+                    let elapsed = started.elapsed();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    if let Ok(mut list) = outcomes.lock() {
+                        list.push((elapsed, idx, ip));
+                    }
+                }
+            });
+        }
+    });
+
+    let mut good = outcomes.into_inner().unwrap_or_default();
+    let ranked = if good.is_empty() {
+        addresses
+    } else {
+        good.sort_by_key(|(elapsed, idx, _)| (*elapsed, *idx));
+        let mut ordered: Vec<std::net::IpAddr> = good.into_iter().map(|(_, _, ip)| ip).collect();
+        for ip in addresses.into_iter().skip(8) {
+            if !ordered.contains(&ip) {
+                ordered.push(ip);
+            }
+        }
+        ordered
+    };
+
+    if let Ok(mut guard) = endpoint_rtt_cache().lock() {
+        if guard.len() >= 128 && !guard.contains_key(&cache_key) {
+            if let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.at)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(
+            cache_key,
+            RankedEndpointCache {
+                epoch,
+                ranked: ranked.clone(),
+                at: Instant::now(),
+            },
+        );
+    }
+    ranked
+}
+
+pub(crate) fn protocol_uses_udp_transport(protocol: &str) -> bool {
+    matches!(
+        protocol.trim().to_ascii_lowercase().as_str(),
+        "wireguard" | "hysteria" | "hysteria2" | "hy2" | "tuic"
+    )
+}
+
 fn node_endpoint_addresses(node: &config::Node, address: Option<&str>) -> io::Result<Vec<String>> {
     let endpoint = address.unwrap_or(&node.host);
     if let Ok(ip) = endpoint.parse::<std::net::IpAddr>() {
@@ -514,7 +642,22 @@ fn node_endpoint_addresses(node: &config::Node, address: Option<&str>) -> io::Re
             return Ok(addresses);
         }
     }
-    endpoint_addresses(endpoint)
+    let raw = endpoint_addresses(endpoint)?;
+    if address.is_none()
+        && raw.len() >= 2
+        && node.port > 0
+        && !protocol_uses_udp_transport(&node.protocol)
+    {
+        let parsed: Vec<std::net::IpAddr> =
+            raw.iter().filter_map(|s| s.parse().ok()).collect();
+        if parsed.len() >= 2 {
+            return Ok(rank_endpoint_ips(&node.host, node.port, parsed)
+                .into_iter()
+                .map(|ip| ip.to_string())
+                .collect());
+        }
+    }
+    Ok(raw)
 }
 
 pub(crate) fn connect(
@@ -527,12 +670,14 @@ pub(crate) fn connect(
         if let Some(node) = node {
             let mut last = io::Error::other("节点没有可用地址");
             let addresses = node_endpoint_addresses(node, address)?;
-            let mut tried = [false; 2];
+            let multiple = addresses.len() > 1;
+            let mut tried = [0u8; 2];
             for (index, endpoint) in addresses.iter().enumerate() {
                 let family = usize::from(endpoint.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_ipv6()));
-                if std::mem::replace(&mut tried[family], true) {
+                if tried[family] >= 2 {
                     continue;
                 }
+                tried[family] += 1;
                 let mut endpoints = addresses.clone();
                 endpoints.swap(0, index);
                 let result = render_endpoints(node, endpoints)
@@ -540,7 +685,12 @@ pub(crate) fn connect(
                     .and_then(|listener| control(listener, 1, host, port));
                 match result {
                     Ok((stream, _)) => return Ok(stream),
-                    Err(error) => last = error,
+                    Err(error) => {
+                        if multiple && address.is_none() {
+                            invalidate_endpoint_ips(&node.host, node.port);
+                        }
+                        last = error;
+                    }
                 }
             }
             return Err(last);
@@ -645,7 +795,11 @@ impl Datagram {
         if let config::Target::Chain{nodes,..}=&decision.target{if !crate::group_policy::chain_ready(nodes,"udp",true){return Err(io::Error::new(io::ErrorKind::NotConnected,"UDP 链路处于失败退避期"));}}
         let started = Instant::now();
         let result = Self::open_inner(decision, host, port);
-        if result.is_err() && !crate::io_budget::cancelled() {
+        let local_transient = result
+            .as_ref()
+            .err()
+            .is_some_and(crate::proxy::is_local_network_transient);
+        if result.is_err() && !local_transient && !crate::io_budget::cancelled() {
             if let config::Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_result(nodes,"udp",false);}
             if let config::Target::Node(node) = &decision.target {
                 crate::group_policy::dial_result(node, "udp", false, started.elapsed());

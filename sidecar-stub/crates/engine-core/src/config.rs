@@ -1014,8 +1014,23 @@ pub(crate) fn decide_connection_for(
         let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
         let config=current();
         if config.generation!=generation {continue;}
-        let rule=selected.and_then(|id|config.rules.iter().find(|r|r.id==id)).unwrap_or(&config.fallback);
-        return decision_for_rule(&config,rule,&RoutingInput{answer_ips:&addresses,..input},true);
+        let final_eval = RoutingInput { answer_ips: &addresses, ..input };
+        let direct_private;
+        let rule = match selected.and_then(|id| config.rules.iter().find(|r| r.id == id)) {
+            Some(matched) => matched,
+            None if config.fallback.outbound != "direct"
+                && config.fallback.outbound != "block"
+                && is_local_or_private_target(&final_eval) =>
+            {
+                direct_private = Rule {
+                    outbound: "direct".into(),
+                    ..config.fallback.clone()
+                };
+                &direct_private
+            }
+            None => &config.fallback,
+        };
+        return decision_for_rule(&config, rule, &final_eval, true);
     }
     let _publication=ROUTING_PUBLICATION.read().unwrap_or_else(|p|p.into_inner());
     let config=current();
@@ -1527,9 +1542,16 @@ pub(crate) fn connect_infrastructure(
     crate::proxy::connect(decision, host, port)
 }
 /// A connected proxy socket is not proof that its encrypted destination works.
-/// Feed transport failures back to automatic selection; never retry via direct.
-pub(crate) fn infrastructure_failure(decision: &Decision, error: &std::io::Error) {
-    if crate::io_budget::cancelled() {
+/// Feed post-connect transport failures back as relay outcomes (never falsely
+/// labeling an already-dialed node as `dial_failed` or cross-penalizing TCP on UDP);
+/// never retry via direct.
+pub(crate) fn infrastructure_failure_for(
+    decision: &Decision,
+    target_host: Option<&str>,
+    network: &str,
+    error: &std::io::Error,
+) {
+    if crate::io_budget::cancelled() || crate::proxy::is_local_network_transient(error) {
         return;
     }
     use std::io::ErrorKind::*;
@@ -1545,17 +1567,19 @@ pub(crate) fn infrastructure_failure(decision: &Decision, error: &std::io::Error
             | WriteZero
     ) {
         if let Target::Node(node) = &decision.target {
-            crate::group_policy::dial_result(node, "tcp", false, std::time::Duration::ZERO);
+            crate::group_policy::relay_result_for_network(node, network, target_host, false);
         }
         if let Target::Chain { nodes, .. } = &decision.target {
-            crate::group_policy::chain_result(nodes, "tcp", false);
+            crate::group_policy::chain_result(nodes, network, false);
         }
     }
 }
-pub(crate) fn infrastructure_success(decision: &Decision) {
+pub(crate) fn infrastructure_success_for(decision: &Decision, network: &str) {
     match &decision.target {
-        Target::Node(node) => crate::group_policy::relay_result(node, true),
-        Target::Chain { nodes, .. } => crate::group_policy::chain_result(nodes, "tcp", true),
+        Target::Node(node) => {
+            crate::group_policy::relay_result_for_network(node, network, None, true)
+        }
+        Target::Chain { nodes, .. } => crate::group_policy::chain_result(nodes, network, true),
         _ => {}
     }
 }

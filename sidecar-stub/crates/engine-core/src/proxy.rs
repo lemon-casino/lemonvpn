@@ -192,6 +192,54 @@ fn is_local_kernel_transient(error: &io::Error) -> bool {
         || text.contains("协议内核正在启动")
         || text.contains("协议内核正在恢复")
         || text.contains("协议内核正在更新")
+        || text.contains("引擎正在停止")
+}
+
+pub(crate) fn is_local_network_transient(error: &io::Error) -> bool {
+    if is_local_kernel_transient(error) {
+        return true;
+    }
+    if matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+    ) {
+        return true;
+    }
+    if let Some(code) = error.raw_os_error() {
+        #[cfg(windows)]
+        if matches!(code, 10049 | 10050 | 10051 | 10065) {
+            return true;
+        }
+        #[cfg(unix)]
+        if matches!(
+            code,
+            libc::ENETDOWN | libc::ENETUNREACH | libc::EHOSTUNREACH | libc::EADDRNOTAVAIL
+        ) {
+            return true;
+        }
+    }
+    let text = error.to_string();
+    text.contains("没有对应地址族的可用出口")
+        || text.contains("没有可用引导 DNS")
+        || text.contains("链路处于失败退避期")
+        || text.contains("UDP 链路处于失败退避期")
+        || (error.kind() == io::ErrorKind::NotConnected
+            && (text.contains("引导解析失败")
+                || text.contains("可用出口")
+                || text.contains("无法选出")))
+        || (text.contains("引导解析失败")
+            && (text.contains("NotConnected")
+                || text.contains("NetworkUnreachable")
+                || text.contains("NetworkDown")
+                || text.contains("AddrNotAvailable")
+                || text.contains("os error 10049")
+                || text.contains("os error 10050")
+                || text.contains("os error 10051")
+                || text.contains("os error 10057")
+                || text.contains("os error 10065")))
 }
 
 fn configure_tunnel_socket(stream: &TcpStream) -> io::Result<()> {
@@ -268,7 +316,7 @@ pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result
         config::Target::Node(node) => crate::outbound::connect(node, host, port),
         config::Target::Chain { nodes, .. } => crate::compat::connect_chain(nodes, host, port),
     };
-    let local_transient = result.as_ref().err().is_some_and(is_local_kernel_transient);
+    let local_transient = result.as_ref().err().is_some_and(is_local_network_transient);
     if let config::Target::Node(node) = &decision.target {
         if !local_transient && (result.is_err() || !crate::compat::available()) {
             if !crate::io_budget::cancelled(){crate::group_policy::dial_result(node, "tcp", result.is_ok(), started.elapsed());}

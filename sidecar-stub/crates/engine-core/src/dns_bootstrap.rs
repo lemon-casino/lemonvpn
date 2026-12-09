@@ -183,7 +183,16 @@ pub(super) fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
         domain: domain.clone(),
         cell: cell.clone(),
     };
-    let result = lookup(&domain, &roots, &generation, ipv6)
+    let lookup_outcome = lookup(&domain, &roots, &generation, ipv6);
+    let local_offline = lookup_outcome
+        .as_ref()
+        .err()
+        .is_some_and(crate::proxy::is_local_network_transient);
+    let failure_kind = lookup_outcome
+        .as_ref()
+        .err()
+        .map_or(io::ErrorKind::Other, io::Error::kind);
+    let result = lookup_outcome
         .map_err(|error| format!("域名“{domain}”引导解析失败：{error}"));
     let active = !crate::io_budget::cancelled()
         && config::generation() == generation
@@ -205,6 +214,32 @@ pub(super) fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
             match &result {
                 Ok(_) => {
                     state.failures.remove(&domain);
+                }
+                Err(message) if local_offline => {
+                    // Local machine offline/sleep-wake is not a remote domain outage;
+                    // keep retry window very short (2s) without escalating to 300s.
+                    if state.failures.len() >= MAX_FAILURES && !state.failures.contains_key(&domain)
+                    {
+                        if let Some(oldest) = state
+                            .failures
+                            .iter()
+                            .min_by_key(|(_, f)| f.at)
+                            .map(|(key, _)| key.clone())
+                        {
+                            state.failures.remove(&oldest);
+                        }
+                    }
+                    state.failures.insert(
+                        domain.clone(),
+                        Failure {
+                            domain,
+                            message: message.clone(),
+                            attempts: 1,
+                            at: Instant::now(),
+                            observed: SystemTime::now(),
+                            retry: Instant::now() + Duration::from_secs(2),
+                        },
+                    );
                 }
                 Err(message) => {
                     let attempts = state
@@ -246,7 +281,7 @@ pub(super) fn resolve(host: &str) -> io::Result<Vec<IpAddr>> {
         *reply = Some(result.clone());
     }
     wake.notify_all();
-    result.map_err(io::Error::other)
+    result.map_err(|msg| io::Error::new(failure_kind, msg))
 }
 fn lookup(host: &str, roots: &[String], generation: &str, ipv6: bool) -> io::Result<Vec<IpAddr>> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -330,6 +365,7 @@ fn lookup_kind(
     let _scope = budget.enter();
     let started = Instant::now();
     let mut result = Vec::new();
+    let mut last_kind = io::ErrorKind::Other;
     let mut last = "没有可用引导 DNS".to_owned();
     let query = encode_query(
         QUERY_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -380,14 +416,20 @@ fn lookup_kind(
                         // NXDOMAIN and NODATA are valid answers, not upstream outages.
                         break;
                     }
-                    Err(e) => last = e.to_string(),
+                    Err(e) => {
+                        last_kind = e.kind();
+                        last = e.to_string();
+                    }
                 }
             }
-            Err(e) => last = e.to_string(),
+            Err(e) => {
+                last_kind = e.kind();
+                last = e.to_string();
+            }
         }
     }
     if result.is_empty() {
-        Err(io::Error::other(last))
+        Err(io::Error::new(last_kind, last))
     } else {
         Ok(result)
     }

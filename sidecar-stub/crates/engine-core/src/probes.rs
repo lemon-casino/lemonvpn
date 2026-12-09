@@ -585,10 +585,13 @@ fn probe_tcp(node: &config::Node, version: &'static str) -> Outcome {
 }
 
 fn probe_http(node: &config::Node, version: &'static str) -> Outcome {
-    let addresses = match addresses(&node.host, version) {
+    let mut addresses = match addresses(&node.host, version) {
         Ok(addresses) => addresses,
         Err(error) => return unresolved(version, "data", error),
     };
+    if !crate::compat::protocol_uses_udp_transport(&node.protocol) {
+        addresses = crate::compat::rank_endpoint_ips(&node.host, node.port, addresses);
+    }
 
     let mut last = None;
     for ip in addresses {
@@ -626,6 +629,9 @@ fn probe_http(node: &config::Node, version: &'static str) -> Outcome {
                 }
             }
             Err(error) => {
+                if crate::proxy::is_local_network_transient(&error) {
+                    return unresolved(version, "data", error.to_string());
+                }
                 last = Some(Outcome {
                     state: "unavailable",
                     latency: None,
@@ -687,10 +693,13 @@ fn dns_probe_target(protocol: &str) -> (String, u16) {
 
 fn probe_dns(node: &config::Node, version: &'static str) -> Outcome {
     let (upstream_host, upstream_port) = dns_probe_target("tcp");
-    let addresses = match addresses(&node.host, version) {
+    let mut addresses = match addresses(&node.host, version) {
         Ok(addresses) => addresses,
         Err(error) => return unresolved(version, "dns", error),
     };
+    if !crate::compat::protocol_uses_udp_transport(&node.protocol) {
+        addresses = crate::compat::rank_endpoint_ips(&node.host, node.port, addresses);
+    }
 
     let mut last = None;
     for ip in addresses {
@@ -740,6 +749,9 @@ fn probe_dns(node: &config::Node, version: &'static str) -> Outcome {
                 }
             }
             Err(error) => {
+                if crate::proxy::is_local_network_transient(&error) {
+                    return unresolved(version, "dns", error.to_string());
+                }
                 last = Some(Outcome {
                     state: "unavailable",
                     latency: None,

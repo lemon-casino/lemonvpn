@@ -332,7 +332,7 @@ fn once(
     let transport_error = |label: &str, error: io::Error| {
         if !crate::io_budget::cancelled() {
             if let Some(decision) = &decision {
-                crate::config::infrastructure_failure(decision, &error);
+                crate::config::infrastructure_failure_for(decision, Some(host), "tcp", &error);
             }
         }
         Failure::io(label, error)

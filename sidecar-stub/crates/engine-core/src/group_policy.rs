@@ -100,6 +100,17 @@ impl HostHealth {
         self.penalty_updated = Some(now);
         self.degradations = self.degradations.saturating_add(1);
     }
+
+    fn on_healthy_member_success(&mut self, now: Instant) {
+        let current = self.current_penalty(now);
+        if current <= 0.0 {
+            self.penalty_ms = 0.0;
+            return;
+        }
+        let next = current * 0.7;
+        self.penalty_ms = if next < 1.0 { 0.0 } else { next };
+        self.penalty_updated = Some(now);
+    }
 }
 
 #[derive(Default)]
@@ -389,26 +400,52 @@ fn host_penalty(state: &State, node: &Node, network: &str, now: Instant) -> f64 
         .map_or(0.0, |entry| entry.current_penalty(now))
 }
 
+fn decay_host_penalty_if_member_healthy(
+    state: &mut State,
+    node: &Node,
+    network: &str,
+    member_clean: bool,
+    now: Instant,
+) {
+    if !member_clean {
+        return;
+    }
+    let Some(host) = shared_host_key(node) else {
+        return;
+    };
+    if let Some(entry) = state.hosts.get_mut(&(host, network.to_owned())) {
+        entry.on_healthy_member_success(now);
+    }
+}
+
 pub(crate) fn probe_result(node: &Node, network: &str, good: bool, delay: Option<u32>) {
     config::sync_chain_selections();
     let mut state = state();
     let now = Instant::now();
-    let health = state.health.entry(key(node, network)).or_default();
-    let delay = delay.map(|delay| delay as f64);
-    health.last_check = Some((now, good));
-    health.checks.push_back((good, delay));
-    while health.checks.len() > 10 {
-        health.checks.pop_front();
+    let mut member_clean = false;
+    {
+        let health = state.health.entry(key(node, network)).or_default();
+        let delay = delay.map(|delay| delay as f64);
+        health.last_check = Some((now, good));
+        health.checks.push_back((good, delay));
+        while health.checks.len() > 10 {
+            health.checks.pop_front();
+        }
+        if good {
+            if let Some(delay) = delay {
+                health.moving = Some(
+                    health
+                        .moving
+                        .map_or(delay, |previous| previous * 0.7 + delay * 0.3),
+                );
+            }
+            health.record_success(now);
+            member_clean = !health.in_cooldown(now)
+                && health.current_penalty(now) < NODE_PENALIZED_THRESHOLD_MS;
+        }
     }
     if good {
-        if let Some(delay) = delay {
-            health.moving = Some(
-                health
-                    .moving
-                    .map_or(delay, |previous| previous * 0.7 + delay * 0.3),
-            );
-        }
-        health.record_success(now);
+        decay_host_penalty_if_member_healthy(&mut state, node, network, member_clean, now);
     }
     drop(state);
     config::sync_chain_selections();
@@ -496,37 +533,67 @@ fn is_subscription_banner_node(node: &Node) -> bool {
     BANNER_KEYWORDS.iter().any(|kw| name.contains(kw))
 }
 
+pub(crate) fn is_non_public_target(target_host: &str) -> bool {
+    let trimmed = target_host.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(crate::config::is_non_public_ip)
+}
+
 pub(crate) fn relay_result_for_target(node: &Node, target_host: Option<&str>, good: bool) {
-    if !good && target_host.is_some_and(is_ipv6_only_target) {
-        // An IPv4-only proxy node failing on an explicit IPv6-only probe target
-        // (such as Windows NCSI `ipv6.msftconnecttest.com` or `ipv6.ping0.cc`)
-        // must not degrade or penalize the node's general TCP health score.
+    relay_result_for_network(node, "tcp", target_host, good);
+}
+
+pub(crate) fn relay_result_for_network(
+    node: &Node,
+    network: &str,
+    target_host: Option<&str>,
+    good: bool,
+) {
+    let network = if network == "udp" { "udp" } else { "tcp" };
+    if !good
+        && target_host.is_some_and(|host| is_ipv6_only_target(host) || is_non_public_target(host))
+    {
+        // An IPv4-only proxy node failing on an explicit IPv6-only probe target,
+        // or a remote public proxy failing to reach a private RFC1918/loopback LAN IP,
+        // must not degrade or penalize the node's health score.
         return;
     }
     let mut state = state();
     let now = Instant::now();
-    let health = state.health.entry(key(node, "tcp")).or_default();
+    let mut member_clean = false;
+    let mut should_penalize_host = false;
+    {
+        let health = state.health.entry(key(node, network)).or_default();
+        if good {
+            health.dials.push_back(true);
+            while health.dials.len() > 32 {
+                health.dials.pop_front();
+            }
+            health.record_success(now);
+            member_clean = !health.in_cooldown(now)
+                && health.current_penalty(now) < NODE_PENALIZED_THRESHOLD_MS;
+        } else if !health.is_isolated_target_failure(target_host, now) {
+            health.dials.push_back(false);
+            while health.dials.len() > 32 {
+                health.dials.pop_front();
+            }
+            health.record_failure(BASE_FAILURE_COOLDOWN, now);
+            if health.add_penalty(MIDSTREAM_RESET_PENALTY_MS, "relay_failed", now) {
+                should_penalize_host = true;
+            }
+        }
+    }
     if good {
-        health.dials.push_back(true);
-        while health.dials.len() > 32 {
-            health.dials.pop_front();
-        }
-        health.record_success(now);
-    } else if !health.is_isolated_target_failure(target_host, now) {
-        health.dials.push_back(false);
-        while health.dials.len() > 32 {
-            health.dials.pop_front();
-        }
-        health.record_failure(BASE_FAILURE_COOLDOWN, now);
-        if health.add_penalty(MIDSTREAM_RESET_PENALTY_MS, "relay_failed", now) {
-            record_host_penalty(
-                &mut state,
-                node,
-                "tcp",
-                MIDSTREAM_RESET_PENALTY_MS * HOST_PENALTY_SHARE,
-                now,
-            );
-        }
+        decay_host_penalty_if_member_healthy(&mut state, node, network, member_clean, now);
+    } else if should_penalize_host {
+        record_host_penalty(
+            &mut state,
+            node,
+            network,
+            MIDSTREAM_RESET_PENALTY_MS * HOST_PENALTY_SHARE,
+            now,
+        );
     }
     // The policy worker observes this on its next tick. Do not retire a chain
     // from its own first-payload read or while its relay state is locked.
@@ -738,18 +805,20 @@ pub(crate) fn group_runtime_diagnostics(
             .map_or(0, |until| until.saturating_duration_since(now).as_millis());
         let consecutive_failures = health.map_or(0, |h| h.consecutive_failures);
         let degradations = health.map_or(0, |h| h.degradations);
-        let reason = health.and_then(|h| h.last_degradation);
-        if node_penalty >= UI_NODE_DEGRADED_THRESHOLD_MS
-            || hp >= UI_HOST_DEGRADED_THRESHOLD_MS
-            || cooldown_ms > 0
-        {
+        let node_degraded = node_penalty >= UI_NODE_DEGRADED_THRESHOLD_MS || cooldown_ms > 0;
+        let reason = if node_degraded {
+            health.and_then(|h| h.last_degradation)
+        } else {
+            None
+        };
+        if node_degraded || hp >= UI_HOST_DEGRADED_THRESHOLD_MS {
             degraded.push(serde_json::json!({
                 "member_id": format!("node-{name}"),
-                "penalty_ms": node_penalty.round() as u64,
+                "penalty_ms": if node_degraded { node_penalty.round() as u64 } else { 0 },
                 "host_penalty_ms": hp.round() as u64,
                 "cooldown_remaining_ms": cooldown_ms as u64,
-                "consecutive_failures": consecutive_failures,
-                "degradations": degradations,
+                "consecutive_failures": if node_degraded { consecutive_failures } else { 0 },
+                "degradations": if node_degraded { degradations } else { 0 },
                 "reason": reason,
             }));
         }
@@ -1276,5 +1345,161 @@ mod tests {
             diag["degraded_members"].as_array().unwrap().is_empty(),
             "IPv6-only target failures must not mark IPv4 proxy node degraded: {diag}"
         );
+    }
+
+    #[test]
+    fn infrastructure_doh_timeout_uses_relay_semantics_and_never_cross_pollutes_tcp_from_udp() {
+        let active = test_node("gp-doh-active", "cdst-test-a.example.com", 443);
+        let dead = test_node("gp-doh-dead", "cdst-test-b.example.com", 443);
+        let nodes = vec![active.clone(), dead.clone()];
+        let group = test_group(
+            "gp-doh-group",
+            Policy::MovingAverage,
+            &["gp-doh-active", "gp-doh-dead"],
+        );
+        probe_result(&active, "tcp", true, Some(120));
+        probe_result(&dead, "tcp", true, Some(130));
+        relay_result_for_target(&active, Some("www.google.com"), true);
+
+        let make_decision = |n: &Node| config::Decision {
+            epoch: crate::connections::route_epoch_for(&[], "tcp"),
+            answer_ips: std::sync::Arc::default(),
+            process: None,
+            outbound: "gp-doh-group".into(),
+            chain: vec![],
+            dependencies: vec![],
+            target: config::Target::Node(Box::new(n.clone())),
+            rule_id: "infrastructure".into(),
+            generation: String::new(),
+            expression: String::new(),
+        };
+        let timeout_err = std::io::Error::new(std::io::ErrorKind::TimedOut, "DoH read timed out");
+
+        // Single isolated DoH timeout on an actively working node must not mark it dial_failed.
+        config::infrastructure_failure_for(
+            &make_decision(&active),
+            Some("cloudflare-dns.com"),
+            "tcp",
+            &timeout_err,
+        );
+        let diag_active = group_runtime_diagnostics(&group, &nodes, "tcp");
+        assert!(
+            diag_active["degraded_members"].as_array().unwrap().is_empty(),
+            "isolated DoH timeout must not degrade active node: {diag_active}"
+        );
+
+        // A UDP DNS timeout must never penalize TCP policy health.
+        config::infrastructure_failure_for(
+            &make_decision(&active),
+            Some("1.1.1.1"),
+            "udp",
+            &timeout_err,
+        );
+        let diag_tcp_after_udp = group_runtime_diagnostics(&group, &nodes, "tcp");
+        assert!(
+            diag_tcp_after_udp["degraded_members"].as_array().unwrap().is_empty(),
+            "UDP DNS failure must not leak into TCP health: {diag_tcp_after_udp}"
+        );
+
+        // When a genuinely blackholed node fails across distinct targets (e.g. DoH + HTTPS),
+        // it records `relay_failed` rather than false `dial_failed`.
+        config::infrastructure_failure_for(
+            &make_decision(&dead),
+            Some("cloudflare-dns.com"),
+            "tcp",
+            &timeout_err,
+        );
+        config::infrastructure_failure_for(
+            &make_decision(&dead),
+            Some("raw.githubusercontent.com"),
+            "tcp",
+            &timeout_err,
+        );
+        let diag_dead = group_runtime_diagnostics(&group, &nodes, "tcp");
+        let row = diag_dead["degraded_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["member_id"] == "node-gp-doh-dead")
+            .expect("dead node should be degraded as relay_failed");
+        assert_eq!(row["reason"], "relay_failed");
+    }
+
+    #[test]
+    fn private_lan_targets_are_ignored_and_shared_host_siblings_clear_stale_reasons() {
+        let n1 = test_node("gp-lan-1", "shared-cfip.example.com", 443);
+        let n2 = test_node("gp-lan-2", "shared-cfip.example.com", 443);
+        let nodes = vec![n1.clone(), n2.clone()];
+        let group = test_group("gp-lan-group", Policy::MovingAverage, &["gp-lan-1", "gp-lan-2"]);
+        probe_result(&n1, "tcp", true, Some(100));
+        probe_result(&n2, "tcp", true, Some(110));
+
+        // Private LAN targets like 192.168.0.6 must never penalize a public proxy node.
+        for target in ["192.168.0.6", "10.0.0.1", "127.0.0.1", "172.16.5.4"] {
+            relay_result_for_target(&n1, Some(target), false);
+        }
+        assert!(
+            group_runtime_diagnostics(&group, &nodes, "tcp")["degraded_members"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Simulate n2 having an old decayed dial_failed (0ms remaining), then n1 stalling
+        // so shared-cfip.example.com gets +300ms host penalty. n2 must NOT resurrect `dial_failed`,
+        // and healthy traffic on n2 should decay the shared host penalty.
+        {
+            let mut st = state();
+            let old = Instant::now() - Duration::from_secs(3600);
+            let h2 = st.health.entry(key(&n2, "tcp")).or_default();
+            h2.penalty_ms = 600.0;
+            h2.penalty_updated = Some(old);
+            h2.last_penalty_tick = Some(old);
+            h2.last_degradation = Some("dial_failed");
+        }
+        relay_degraded(&n1, DegradationKind::WriteStall);
+        let diag = group_runtime_diagnostics(&group, &nodes, "tcp");
+        let row2 = diag["degraded_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["member_id"] == "node-gp-lan-2")
+            .expect("n2 has shared host penalty");
+        assert_eq!(row2["penalty_ms"], 0);
+        assert!(row2["reason"].is_null(), "stale dial_failed must not reappear on healthy sibling");
+
+        // Healthy sibling traffic decays shared host penalty below the 200ms UI threshold.
+        relay_result_for_target(&n2, Some("github.com"), true);
+        relay_result_for_target(&n2, Some("github.com"), true);
+        let diag_after = group_runtime_diagnostics(&group, &nodes, "tcp");
+        assert!(
+            !diag_after["degraded_members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["member_id"] == "node-gp-lan-2"),
+            "healthy sibling traffic should heal shared host penalty: {diag_after}"
+        );
+    }
+
+    #[test]
+    fn local_network_outage_errors_are_detected_without_matching_remote_timeouts() {
+        let offline1 = std::io::Error::new(
+            std::io::ErrorKind::NetworkUnreachable,
+            "network unreachable",
+        );
+        let offline2 = std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "域名“cdst.lemon.vin”引导解析失败：NotConnected",
+        );
+        let offline3 = std::io::Error::new(
+            std::io::ErrorKind::NotConnected,
+            "没有对应地址族的可用出口",
+        );
+        let remote_timeout = std::io::Error::new(std::io::ErrorKind::TimedOut, "proxy dial timed out");
+        assert!(crate::proxy::is_local_network_transient(&offline1));
+        assert!(crate::proxy::is_local_network_transient(&offline2));
+        assert!(crate::proxy::is_local_network_transient(&offline3));
+        assert!(!crate::proxy::is_local_network_transient(&remote_timeout));
     }
 }

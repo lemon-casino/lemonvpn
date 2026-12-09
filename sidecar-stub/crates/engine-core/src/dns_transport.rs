@@ -365,12 +365,20 @@ fn exchange_pool_once(pool: &crate::rules_runtime::model::Pool, document: &crate
         budget.cancel();
     } else {
         let budget = Instant::now();
+        let single_member = members.len() == 1;
         for mut resolver in members {
             let left = 10000u64.saturating_sub(budget.elapsed().as_millis() as u64);
             if left < 250 {
                 break;
             }
-            resolver.timeout_ms = resolver.timeout_ms.min(left);
+            if single_member
+                && resolver.outbound != "direct"
+                && resolver.url.starts_with("https://")
+            {
+                resolver.timeout_ms = resolver.timeout_ms.max(7000).min(left);
+            } else {
+                resolver.timeout_ms = resolver.timeout_ms.min(left);
+            }
             match exchange(&resolver, query) {
                 Ok(reply) => {
                     ENDPOINT.with(|v| *v.borrow_mut() = Some(resolver.id));
@@ -420,7 +428,7 @@ fn exchange_at(
             io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe |
             io::ErrorKind::NotConnected));
         let left = resolver.timeout_ms.saturating_sub(started.elapsed().as_millis() as u64);
-        if retryable && resolver.outbound != "direct" && left >= 250 {
+        if retryable && resolver.outbound != "direct" && left >= 1500 {
             let mut next = resolver.clone(); next.timeout_ms = left;
             once_retry(&next, query, local_server, true)
         } else { first }
@@ -591,9 +599,11 @@ fn once_retry(
                         continue;
                     }
                 };
+                let mut opened = false;
                 let attempt = (|| -> io::Result<Vec<u8>> {
                     let relay =
                         crate::compat::Datagram::open(&decision, &address.ip().to_string(), port)?;
+                    opened = true;
                     relay.send(query)?;
                     let mut reply = vec![0; 65535];
                     let wait = Instant::now();
@@ -619,7 +629,7 @@ fn once_retry(
                 })();
                 match attempt {
                     Ok(reply) => {
-                        crate::config::infrastructure_success(&decision);
+                        crate::config::infrastructure_success_for(&decision, "udp");
                         if reply[2] & 2 != 0 {
                             let mut tcp = resolver.clone();
                             let mut tcp_url = url.clone();
@@ -634,8 +644,8 @@ fn once_retry(
                         }
                     }
                     Err(e) => {
-                        if !crate::io_budget::cancelled() {
-                            crate::config::infrastructure_failure(&decision, &e);
+                        if opened && !crate::io_budget::cancelled() {
+                            crate::config::infrastructure_failure_for(&decision, Some(&host), "udp", &e);
                         }
                         last = e;
                     }
@@ -767,11 +777,17 @@ fn once_retry(
             return once_retry(resolver, query, local_server, false);
         }
         Err(e) => {
-            if !crate::io_budget::cancelled(){if let Some(decision) = &decision { crate::config::infrastructure_failure(decision, &e); }}
+            if !crate::io_budget::cancelled() {
+                if let Some(decision) = &decision {
+                    crate::config::infrastructure_failure_for(decision, Some(&host), "tcp", &e);
+                }
+            }
             return Err(e);
         },
     };
-    if let Some(decision)=&decision{crate::config::infrastructure_success(decision);}
+    if let Some(decision) = &decision {
+        crate::config::infrastructure_success_for(decision, "tcp");
+    }
     if reusable && generation == crate::config::generation() {
         let mut pool = POOL.get().unwrap().lock().unwrap();
         if epoch == self::epoch() && !crate::runtime::stopping() {
