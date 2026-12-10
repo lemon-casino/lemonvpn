@@ -348,6 +348,145 @@ routing {
     assert_eq!(final_rr["document"]["bindings"][0]["outbound"], "主力自动");
     assert_eq!(final_rr["document"]["resolvers"][0]["outbound"], "主力自动");
 
+    // 7. Create a second group `HK` and switch active outbound from `主力自动` -> `HK` in Rule Mode!
+    let (_, cfg_before_hk) = request(addr, "GET", "/api/v1/config", None, &[]);
+    let sha_before_hk = cfg_before_hk["sources"][0]["content_sha256"].as_str().unwrap();
+    let content_before_hk = cfg_before_hk["sources"][0]["content"].as_str().unwrap();
+    let updated_with_hk = content_before_hk.replace(
+        "routing {",
+        "group {\n  HK {\n    policy: min_moving_avg\n  }\n}\nrouting {",
+    );
+    let (st, _) = request(
+        addr,
+        "PUT",
+        "/api/v1/config/sources/source-main",
+        Some(&json!({"content": updated_with_hk}).to_string()),
+        &[("If-Match", sha_before_hk)],
+    );
+    assert_eq!(st, 202);
+
+    let (st, active_before) = request(addr, "GET", "/api/v1/routing/active-outbound", None, &[]);
+    assert_eq!(st, 200, "active-outbound GET failed: {active_before}");
+    assert_eq!(active_before["mode"], "rule");
+    assert_eq!(active_before["rule_primary"], "主力自动");
+    assert_eq!(active_before["active_group"], "主力自动");
+
+    let (st, switched) = request(
+        addr,
+        "POST",
+        "/api/v1/routing/active-outbound",
+        Some(&json!({"target_group": "HK"}).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "active-outbound switch failed: {switched}");
+    assert_eq!(switched["mode"], "rule");
+    assert_eq!(switched["previous_group"], "主力自动");
+    assert_eq!(switched["target_group"], "HK");
+    assert_eq!(switched["updated_count"], 4);
+    assert_eq!(switched["active_outbound"]["active_group"], "HK");
+
+    let (_, switched_cfg) = request(addr, "GET", "/api/v1/config", None, &[]);
+    let switched_dae = switched_cfg["sources"][0]["content"].as_str().unwrap();
+    assert!(switched_dae.contains("domain(suffix: google.com) -> HK"));
+    assert!(switched_dae.contains("fallback: HK"));
+    let (_, switched_rr) = request(addr, "GET", "/api/v1/rules/runtime", None, &[]);
+    assert_eq!(switched_rr["document"]["bindings"][0]["outbound"], "HK");
+    assert_eq!(switched_rr["document"]["resolvers"][0]["outbound"], "HK");
+
+    // 8. Switch to Global Mode targeting `HK`, then switch active outbound to `主力自动` in Global Mode!
+    let sha_switched = switched_cfg["sources"][0]["content_sha256"].as_str().unwrap();
+    let with_global = switched_dae.replace(
+        "routing {\n",
+        "routing {\n  l4proto(tcp, udp) -> HK # doona: outbound mode\n",
+    );
+    let (st, _) = request(
+        addr,
+        "PUT",
+        "/api/v1/config/sources/source-main",
+        Some(&json!({"content": with_global}).to_string()),
+        &[("If-Match", sha_switched)],
+    );
+    assert_eq!(st, 202);
+
+    let (st, active_global) = request(addr, "GET", "/api/v1/routing/active-outbound", None, &[]);
+    assert_eq!(st, 200);
+    assert_eq!(active_global["mode"], "global");
+    assert_eq!(active_global["active_group"], "HK");
+
+    let (st, switched_global) = request(
+        addr,
+        "POST",
+        "/api/v1/routing/active-outbound",
+        Some(&json!({"target_group": "主力自动"}).to_string()),
+        &[],
+    );
+    assert_eq!(st, 200, "global switch failed: {switched_global}");
+    assert_eq!(switched_global["mode"], "global");
+    assert_eq!(switched_global["target_group"], "主力自动");
+    assert_eq!(switched_global["active_outbound"]["active_group"], "主力自动");
+
+    // 9. Test per-rule outbound assignment, multi-group detection, fallback change, and all_proxy unification!
+    let google_rule_id = switched_global["active_outbound"]["user_rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["condition"].as_str().unwrap_or("").contains("google.com"))
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (st, per_rule) = request(
+        addr,
+        "POST",
+        "/api/v1/routing/active-outbound",
+        Some(
+            &json!({
+                "action": "set_rule_outbound",
+                "rule_id": google_rule_id,
+                "target_group": "主力自动"
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "set_rule_outbound failed: {per_rule}");
+    assert_eq!(per_rule["active_outbound"]["multi_group"], true);
+
+    let (st, fb_res) = request(
+        addr,
+        "POST",
+        "/api/v1/routing/active-outbound",
+        Some(
+            &json!({
+                "action": "set_fallback",
+                "target_group": "direct"
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "set_fallback failed: {fb_res}");
+    assert_eq!(fb_res["active_outbound"]["fallback_outbound"], "direct");
+
+    let (st, unified) = request(
+        addr,
+        "POST",
+        "/api/v1/routing/active-outbound",
+        Some(
+            &json!({
+                "scope": "all_proxy",
+                "target_group": "HK"
+            })
+            .to_string(),
+        ),
+        &[],
+    );
+    assert_eq!(st, 200, "all_proxy unification failed: {unified}");
+    assert_eq!(unified["active_outbound"]["multi_group"], false);
+    assert_eq!(unified["active_outbound"]["rule_primary"], "HK");
+    // Direct fallback stayed untouched during all_proxy unification!
+    assert_eq!(unified["active_outbound"]["fallback_outbound"], "direct");
+
     engine.shutdown().unwrap();
     let _ = std::fs::remove_dir_all(&directory);
 }

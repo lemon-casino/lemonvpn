@@ -1448,6 +1448,633 @@ fn restore_group_final_in_source(
     (out, true)
 }
 
+#[derive(Default)]
+struct OutboundRefCount {
+    bindings: usize,
+    resolvers: usize,
+    routing: usize,
+    downloads: usize,
+}
+
+impl OutboundRefCount {
+    fn total(&self) -> usize {
+        self.bindings + self.resolvers + self.routing + self.downloads
+    }
+}
+
+fn collect_rule_outbound_counts(
+    config: &Config,
+    doc: &crate::rules_runtime::model::Document,
+) -> Vec<(String, OutboundRefCount)> {
+    let group_order: HashMap<&str, usize> = config
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(i, g)| (g.name.as_str(), i))
+        .collect();
+    let mut counts: HashMap<String, OutboundRefCount> = HashMap::new();
+    let is_proxy_group = |name: &str| {
+        !name.is_empty()
+            && !matches!(name, "direct" | "block")
+            && group_order.contains_key(name)
+    };
+
+    for binding in &doc.bindings {
+        if binding.enabled && is_proxy_group(&binding.outbound) {
+            counts.entry(binding.outbound.clone()).or_default().bindings += 1;
+        }
+    }
+    for resolver in &doc.resolvers {
+        if is_proxy_group(&resolver.outbound) {
+            counts.entry(resolver.outbound.clone()).or_default().resolvers += 1;
+        }
+    }
+    for provider in &doc.providers {
+        if is_proxy_group(&provider.outbound) {
+            counts.entry(provider.outbound.clone()).or_default().downloads += 1;
+        }
+    }
+    for rule in &config.rules {
+        if rule.line > 0 && !rule.is_mode_rule && is_proxy_group(&rule.outbound) {
+            counts.entry(rule.outbound.clone()).or_default().routing += 1;
+        }
+    }
+    if is_proxy_group(&config.fallback.outbound) {
+        counts
+            .entry(config.fallback.outbound.clone())
+            .or_default()
+            .routing += 1;
+    }
+    for group in &config.groups {
+        if crate::geodata_updates::uses_download_group(&group.name) {
+            counts.entry(group.name.clone()).or_default().downloads += 1;
+        }
+    }
+
+    let mut ranked: Vec<(String, OutboundRefCount)> = counts.into_iter().collect();
+    ranked.sort_by(|a, b| {
+        b.1.total()
+            .cmp(&a.1.total())
+            .then_with(|| {
+                group_order
+                    .get(a.0.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    .cmp(&group_order.get(b.0.as_str()).copied().unwrap_or(usize::MAX))
+            })
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    ranked
+}
+
+fn active_outbound_value(
+    config: &Config,
+    doc: &crate::rules_runtime::model::Document,
+) -> Value {
+    let (mode, global_target) = detect_outbound_mode(&config.content);
+    let ranked = collect_rule_outbound_counts(config, doc);
+    let rule_primary = ranked.first().map(|(name, _)| name.clone());
+    let total_proxy_refs: usize = ranked.iter().map(|(_, c)| c.total()).sum();
+    let multi_group = ranked.len() > 1;
+    let active_group = match mode.as_str() {
+        "global" => global_target.clone(),
+        "rule" => rule_primary.clone(),
+        _ => None,
+    };
+    let mut direct_count = 0usize;
+    let mut block_count = 0usize;
+    for binding in &doc.bindings {
+        if !binding.enabled {
+            continue;
+        }
+        if binding.outbound == "direct" {
+            direct_count += 1;
+        } else if binding.outbound == "block" {
+            block_count += 1;
+        }
+    }
+    for rule in &config.rules {
+        if rule.line > 0 && !rule.is_mode_rule {
+            if rule.outbound == "direct" {
+                direct_count += 1;
+            } else if rule.outbound == "block" {
+                block_count += 1;
+            }
+        }
+    }
+    let dns_proxy_outbound = doc
+        .resolvers
+        .iter()
+        .find(|r| r.outbound != "direct" && !r.outbound.is_empty())
+        .map(|r| r.outbound.clone())
+        .unwrap_or_else(|| "direct".to_owned());
+
+    let user_rules: Vec<Value> = config
+        .rules
+        .iter()
+        .filter(|r| r.line > 0 && !r.is_mode_rule && r.condition.is_some())
+        .map(|r| {
+            let condition = r
+                .expression
+                .split_once("->")
+                .map(|(lhs, _)| lhs.trim())
+                .unwrap_or(r.expression.as_str());
+            json!({
+                "id": r.id,
+                "index": r.index,
+                "line": r.line,
+                "source_id": r.source_id,
+                "expression": r.expression,
+                "condition": condition,
+                "outbound": r.outbound,
+            })
+        })
+        .collect();
+
+    let rule_groups: Vec<Value> = ranked
+        .into_iter()
+        .map(|(name, c)| {
+            json!({
+                "name": name,
+                "count": c.total(),
+                "bindings": c.bindings,
+                "resolvers": c.resolvers,
+                "routing": c.routing,
+                "downloads": c.downloads,
+            })
+        })
+        .collect();
+    json!({
+        "mode": mode,
+        "global_target": global_target,
+        "rule_primary": rule_primary,
+        "active_group": active_group,
+        "total_proxy_refs": total_proxy_refs,
+        "multi_group": multi_group,
+        "fallback_outbound": config.fallback.outbound,
+        "dns_proxy_outbound": dns_proxy_outbound,
+        "direct_count": direct_count,
+        "block_count": block_count,
+        "rule_groups": rule_groups,
+        "user_rules": user_rules,
+    })
+}
+
+pub(crate) fn active_outbound_json() -> String {
+    refresh();
+    let config = current();
+    let doc = crate::rules_runtime::current().document.clone();
+    active_outbound_value(&config, &doc).to_string()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct SwitchActiveOutboundRequest {
+    action: Option<String>,
+    scope: Option<String>,
+    target_group: String,
+    from_group: Option<String>,
+    rule_id: Option<String>,
+}
+
+fn rewrite_routing_outbounds_in_source(
+    content: &str,
+    from_groups: &HashSet<String>,
+    quoted_target: &str,
+) -> (String, usize) {
+    let mut out_lines = Vec::new();
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut count = 0usize;
+
+    for raw in content.lines() {
+        let (code, comment) = memberships::uncomment(raw);
+        let trimmed = code.trim();
+        let indent = &raw[..raw.len() - raw.trim_start().len()];
+        let comment_suffix = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", comment.trim_start())
+        };
+
+        if let Some(open) = trimmed.strip_suffix('{') {
+            let next = match (stack.last(), open.trim()) {
+                (None, "routing") => Ctx::Routing,
+                _ => Ctx::Ignored,
+            };
+            stack.push(next);
+            out_lines.push(raw.to_owned());
+            continue;
+        }
+        if trimmed == "}" {
+            stack.pop();
+            out_lines.push(raw.to_owned());
+            continue;
+        }
+
+        if stack.last() == Some(&Ctx::Routing) && !is_mode_comment(comment) {
+            if let Some(rest) = trimmed.strip_prefix("fallback:") {
+                if outbound_name(rest.trim()).is_some_and(|n| from_groups.contains(&n)) {
+                    out_lines.push(format!("{indent}fallback: {quoted_target}{comment_suffix}"));
+                    count += 1;
+                    continue;
+                }
+            }
+            if let Some((lhs, rhs)) = trimmed.split_once("->") {
+                if outbound_name(rhs.trim()).is_some_and(|n| from_groups.contains(&n)) {
+                    out_lines.push(format!(
+                        "{indent}{} -> {quoted_target}{comment_suffix}",
+                        lhs.trim()
+                    ));
+                    count += 1;
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw.to_owned());
+    }
+
+    let mut out = out_lines.join("\n");
+    if content.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    (out, count)
+}
+
+fn rewrite_fallback_in_source(content: &str, quoted_target: &str) -> (String, bool) {
+    let mut out_lines = Vec::new();
+    let mut stack: Vec<Ctx> = Vec::new();
+    let mut updated = false;
+
+    for raw in content.lines() {
+        let (code, comment) = memberships::uncomment(raw);
+        let trimmed = code.trim();
+        let indent = &raw[..raw.len() - raw.trim_start().len()];
+        let comment_suffix = if comment.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", comment.trim_start())
+        };
+
+        if let Some(open) = trimmed.strip_suffix('{') {
+            let next = match (stack.last(), open.trim()) {
+                (None, "routing") => Ctx::Routing,
+                _ => Ctx::Ignored,
+            };
+            stack.push(next);
+            out_lines.push(raw.to_owned());
+            continue;
+        }
+        if trimmed == "}" {
+            if stack.last() == Some(&Ctx::Routing) && !updated {
+                out_lines.push(format!("{indent}  fallback: {quoted_target}"));
+                updated = true;
+            }
+            stack.pop();
+            out_lines.push(raw.to_owned());
+            continue;
+        }
+
+        if stack.last() == Some(&Ctx::Routing) {
+            if let Some(rest) = trimmed.strip_prefix("fallback:") {
+                if outbound_name(rest.trim()).as_deref() != outbound_name(quoted_target).as_deref() {
+                    out_lines.push(format!("{indent}fallback: {quoted_target}{comment_suffix}"));
+                    updated = true;
+                    continue;
+                } else {
+                    updated = true;
+                }
+            }
+        }
+        out_lines.push(raw.to_owned());
+    }
+
+    let mut out = out_lines.join("\n");
+    if content.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    (out, updated)
+}
+
+fn rewrite_single_rule_line(content: &str, line_1_based: u32, quoted_target: &str) -> Result<(String, bool), String> {
+    if line_1_based == 0 {
+        return Err("无效的规则行号".into());
+    }
+    let idx = (line_1_based as usize) - 1;
+    let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
+    let Some(raw) = lines.get(idx).cloned() else {
+        return Err("未找到目标规则行".into());
+    };
+    let (code, comment) = memberships::uncomment(&raw);
+    let trimmed = code.trim();
+    if is_mode_comment(comment) {
+        return Err("出站模式托管规则不可在此直接修改".into());
+    }
+    let Some((lhs, rhs)) = trimmed.split_once("->") else {
+        return Err("目标行不是有效的路由规则表达式".into());
+    };
+    if outbound_name(rhs.trim()) == outbound_name(quoted_target) {
+        return Ok((content.to_owned(), false));
+    }
+    let indent = &raw[..raw.len() - raw.trim_start().len()];
+    let comment_suffix = if comment.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", comment.trim_start())
+    };
+    lines[idx] = format!("{indent}{} -> {quoted_target}{comment_suffix}", lhs.trim());
+    let mut out = lines.join("\n");
+    if content.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    Ok((out, true))
+}
+
+fn is_valid_dispatch_outbound(
+    config: &Config,
+    target: &str,
+    allow_direct: bool,
+    allow_block: bool,
+) -> bool {
+    (allow_direct && target == "direct")
+        || (allow_block && target == "block")
+        || config.groups.iter().any(|g| g.name == target)
+        || config.nodes.iter().any(|n| n.name == target)
+}
+
+pub(crate) fn switch_active_outbound(body: &str) -> Result<String, SourceWriteError> {
+    let req: SwitchActiveOutboundRequest =
+        serde_json::from_str(body).map_err(|_| write_error(400, "invalid_request", "请求 JSON 格式无效"))?;
+    let target = req.target_group.trim();
+    if target.is_empty() {
+        return Err(write_error(422, "invalid_target", "请指定目标出站"));
+    }
+    let action = req.action.as_deref().unwrap_or("switch").trim();
+
+    let _geodata = crate::geodata_updates::WRITE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _serial = crate::rules_runtime::APPLY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    refresh();
+    let config = current();
+
+    let mut doc = crate::rules_runtime::current().document.clone();
+    let (mode, global_target) = detect_outbound_mode(&config.content);
+    let ranked = collect_rule_outbound_counts(&config, &doc);
+    let rule_primary = ranked.first().map(|(name, _)| name.clone());
+
+    let mut originals = vec![(SOURCE_PATH.to_owned(), config.content.clone())];
+    originals.extend(config.include_contents.iter().cloned());
+    let mut sources = originals.clone();
+    let quoted_target = if matches!(target, "direct" | "block") {
+        target.to_owned()
+    } else {
+        quote_dae_name(target)
+    };
+
+    let mut updated_count = 0usize;
+    let mut retarget_geodata_from: Vec<String> = Vec::new();
+    let mut previous_group: Option<String> = None;
+
+    match action {
+        "set_fallback" => {
+            if !is_valid_dispatch_outbound(&config, target, true, true) {
+                return Err(write_error(422, "invalid_target", format!("目标出站“{target}”不存在")));
+            }
+            previous_group = Some(config.fallback.outbound.clone());
+            if config.fallback.outbound != target {
+                let fb_path = config.fallback.source_id.as_deref().unwrap_or(SOURCE_PATH);
+                if let Some((_, content)) = sources.iter_mut().find(|(p, _)| p == fb_path) {
+                    let (rewritten, changed) = rewrite_fallback_in_source(content, &quoted_target);
+                    if changed && rewritten != *content {
+                        *content = rewritten;
+                        updated_count += 1;
+                    }
+                }
+            }
+        }
+        "set_rule_outbound" => {
+            if !is_valid_dispatch_outbound(&config, target, true, true) {
+                return Err(write_error(422, "invalid_target", format!("目标出站“{target}”不存在")));
+            }
+            let rule_id = req
+                .rule_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| write_error(422, "invalid_rule", "请指定要修改的路由规则 ID"))?;
+            let rule = config
+                .rules
+                .iter()
+                .find(|r| r.id == rule_id && r.line > 0 && !r.is_mode_rule)
+                .ok_or_else(|| write_error(404, "rule_not_found", "未找到对应的用户路由规则"))?;
+            previous_group = Some(rule.outbound.clone());
+            let src_path = rule.source_id.as_deref().unwrap_or(SOURCE_PATH);
+            let (_, content) = sources
+                .iter_mut()
+                .find(|(p, _)| p == src_path)
+                .ok_or_else(|| write_error(404, "source_not_found", "未找到规则所在配置文件"))?;
+            let (rewritten, changed) = rewrite_single_rule_line(content, rule.line, &quoted_target)
+                .map_err(|e| write_error(422, "invalid_rule", e))?;
+            if changed {
+                *content = rewritten;
+                updated_count += 1;
+            }
+        }
+        "set_dns_outbound" => {
+            if !is_valid_dispatch_outbound(&config, target, true, false) {
+                return Err(write_error(422, "invalid_target", format!("目标 DNS 出站“{target}”无效")));
+            }
+            let has_non_direct = doc.resolvers.iter().any(|r| r.outbound != "direct" && !r.outbound.is_empty());
+            for resolver in &mut doc.resolvers {
+                let is_remote_candidate = if has_non_direct {
+                    resolver.outbound != "direct" && !resolver.outbound.is_empty()
+                } else {
+                    let lower = resolver.url.to_ascii_lowercase();
+                    !lower.contains("alidns")
+                        && !lower.contains("223.5.5.5")
+                        && !lower.contains("223.6.6.6")
+                        && !lower.contains("doh.pub")
+                        && !lower.contains("119.29.29.29")
+                };
+                if is_remote_candidate && resolver.outbound != target {
+                    if previous_group.is_none() {
+                        previous_group = Some(resolver.outbound.clone());
+                    }
+                    resolver.outbound = target.to_owned();
+                    updated_count += 1;
+                }
+            }
+        }
+        _ => {
+            if !config.groups.iter().any(|g| g.name == target) {
+                return Err(write_error(
+                    422,
+                    "invalid_target",
+                    format!("目标策略组“{target}”不存在"),
+                ));
+            }
+            let scope = req.scope.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let force_global = scope == Some("global") || (scope.is_none() && mode == "global");
+            if force_global {
+                previous_group = global_target.clone();
+                if mode != "global" || global_target.as_deref() != Some(target) {
+                    sources[0].1 = rewrite_outbound_mode(&sources[0].1, "global", Some(target))
+                        .map_err(|e| write_error(422, "invalid_config", e))?;
+                    updated_count += 1;
+                }
+            } else {
+                let from_groups: HashSet<String> = if scope == Some("all_proxy") {
+                    previous_group = rule_primary.clone();
+                    config
+                        .groups
+                        .iter()
+                        .map(|g| g.name.clone())
+                        .filter(|name| name != target)
+                        .collect()
+                } else {
+                    let source_group = req
+                        .from_group
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or(rule_primary.clone());
+                    previous_group = source_group.clone();
+                    source_group
+                        .into_iter()
+                        .filter(|name| name != target)
+                        .collect()
+                };
+
+                if !from_groups.is_empty() {
+                    for binding in &mut doc.bindings {
+                        if from_groups.contains(&binding.outbound) {
+                            binding.outbound = target.to_owned();
+                            updated_count += 1;
+                        }
+                    }
+                    for resolver in &mut doc.resolvers {
+                        if from_groups.contains(&resolver.outbound) {
+                            resolver.outbound = target.to_owned();
+                            updated_count += 1;
+                        }
+                    }
+                    for provider in &mut doc.providers {
+                        if from_groups.contains(&provider.outbound) {
+                            provider.outbound = target.to_owned();
+                            updated_count += 1;
+                        }
+                    }
+                    for (_, content) in &mut sources {
+                        let (rewritten, n) =
+                            rewrite_routing_outbounds_in_source(content, &from_groups, &quoted_target);
+                        if n > 0 {
+                            *content = rewritten;
+                            updated_count += n;
+                        }
+                    }
+                    for src in &from_groups {
+                        if crate::geodata_updates::uses_download_group(src) {
+                            retarget_geodata_from.push(src.clone());
+                        }
+                    }
+                } else if rule_primary.is_none() && req.from_group.is_none() {
+                    // Fresh setup with no proxy group bound yet: bind proxy-oriented presets or fallback.
+                    const PROXY_PRESETS: &[&str] = &[
+                        "preset_foreign_domains",
+                        "preset_telegram_ip",
+                        "preset_telegram",
+                        "preset_ai",
+                        "preset_google",
+                        "preset_youtube",
+                        "preset_github",
+                        "preset_netflix",
+                    ];
+                    for binding in &mut doc.bindings {
+                        if binding.outbound == "direct"
+                            && PROXY_PRESETS.iter().any(|pid| {
+                                crate::rules_runtime::references_provider_id(&binding.condition, pid)
+                            })
+                        {
+                            binding.outbound = target.to_owned();
+                            updated_count += 1;
+                        }
+                    }
+                    if updated_count == 0 && config.fallback.outbound == "direct" {
+                        let (rewritten, changed) =
+                            rewrite_fallback_in_source(&sources[0].1, &quoted_target);
+                        if changed && rewritten != sources[0].1 {
+                            sources[0].1 = rewritten;
+                            updated_count += 1;
+                        }
+                    }
+                }
+
+                if mode == "direct" {
+                    sources[0].1 = rewrite_outbound_mode(&sources[0].1, "rule", None)
+                        .map_err(|e| write_error(422, "invalid_config", e))?;
+                    if updated_count == 0 {
+                        updated_count = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let snapshot = Arc::new(
+        crate::rules_runtime::compile(doc)
+            .map_err(|e| write_error(422, "invalid_rules_document", e))?,
+    );
+    let mut geodata = None;
+    for src in &retarget_geodata_from {
+        if let Some(change) = crate::geodata_updates::retarget_download_group(src, Some(target))
+            .map_err(|e| write_error(422, "resource_reference", e))?
+        {
+            updated_count += 1;
+            geodata = Some(change);
+        }
+    }
+
+    let changed_sources: HashMap<String, String> = sources
+        .into_iter()
+        .zip(&originals)
+        .filter(|(new, old)| new.1 != old.1)
+        .map(|(new, _)| new)
+        .collect();
+    let expected_gen = config.generation.clone();
+    drop(config);
+
+    let generation = apply_resources_impl(
+        snapshot,
+        &changed_sources,
+        Some(&expected_gen),
+        geodata.as_ref().map(|g| g.contents.as_str()),
+        false,
+        || Ok(()),
+    )
+    .map_err(|e| write_error(422, "active_outbound_switch_failed", e))?;
+
+    if let Some(geodata) = geodata {
+        geodata.publish();
+    }
+
+    let updated_config = current();
+    let updated_doc = crate::rules_runtime::current().document.clone();
+    let active_outbound = active_outbound_value(&updated_config, &updated_doc);
+    let (effective_mode, _) = detect_outbound_mode(&updated_config.content);
+    Ok(json!({
+        "generation_id": generation,
+        "mode": effective_mode,
+        "previous_group": previous_group,
+        "target_group": target,
+        "updated_count": updated_count,
+        "active_outbound": active_outbound,
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

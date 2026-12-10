@@ -140,6 +140,20 @@ pub fn handle(
                 Err(failure) => error(&mut client, failure.status, failure.code, &failure.message, cors),
             };
         }
+        ("GET", "/api/v1/routing/active-outbound") | ("GET", "/api/v1/rules/runtime/active-outbound") => {
+            return http::respond_with(
+                &mut client,
+                200,
+                &config::routing_handoff::active_outbound_json(),
+                &format!("{CACHE_HEADERS}{cors}"),
+            );
+        }
+        ("POST", "/api/v1/routing/active-outbound") | ("POST", "/api/v1/rules/runtime/active-outbound") => {
+            return match config::routing_handoff::switch_active_outbound(&body) {
+                Ok(body) => http::respond_with(&mut client, 200, &body, &format!("{CACHE_HEADERS}{cors}")),
+                Err(failure) => error(&mut client, failure.status, failure.code, &failure.message, cors),
+            };
+        }
         ("GET", "/api/v1/geodata/categories") => {
             let search=url::form_urlencoded::parse(query.as_bytes()).find(|(k,_)|k=="q").map(|(_,v)|v.into_owned()).unwrap_or_default();
             return match crate::geodata::categories(param(query,"kind").unwrap_or("geosite"),&search,number(query,"offset").ok().flatten().unwrap_or(0).min(10000) as usize){Ok(value)=>http::respond_with(&mut client,200,&value.to_string(),&format!("{CACHE_HEADERS}{cors}")),Err(e)=>error(&mut client,422,"geodata_unavailable",&e,cors)};

@@ -1054,6 +1054,69 @@ pub fn retarget_outbound(old: &str, replacement: Option<&str>) -> Result<Arc<Sna
     }
     Ok(Arc::new(compile(document)?))
 }
+pub(crate) fn references_provider_id(condition: &str, provider_id: &str) -> bool {
+    let mut rest = condition;
+    while let Some(pos) = rest.find("ruleset(") {
+        let after = &rest[pos + "ruleset(".len()..];
+        let Some(end) = after.find(')') else {
+            break;
+        };
+        let arg = after[..end].trim().trim_matches('"').trim_matches('\'').trim();
+        if arg == provider_id {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+pub(crate) fn upsert_provider_binding(
+    doc: &mut Document,
+    provider_id: &str,
+    provider_name: &str,
+    outbound: &str,
+) {
+    let outbound = outbound.trim();
+    if outbound.is_empty() {
+        return;
+    }
+    if let Some(existing) = doc
+        .bindings
+        .iter_mut()
+        .find(|b| references_provider_id(&b.condition, provider_id))
+    {
+        existing.outbound = outbound.to_owned();
+        existing.enabled = true;
+        return;
+    }
+    let binding = Binding {
+        id: format!("route_{provider_id}"),
+        name: if provider_name.trim().is_empty() {
+            provider_id.to_owned()
+        } else {
+            provider_name.to_owned()
+        },
+        enabled: true,
+        condition: format!("ruleset({provider_id:?})"),
+        outbound: outbound.to_owned(),
+    };
+    if provider_id == "preset_ads" {
+        doc.bindings.insert(0, binding);
+    } else if provider_id != "preset_foreign_domains" {
+        if let Some(idx) = doc
+            .bindings
+            .iter()
+            .position(|b| references_provider_id(&b.condition, "preset_foreign_domains"))
+        {
+            doc.bindings.insert(idx, binding);
+        } else {
+            doc.bindings.push(binding);
+        }
+    } else {
+        doc.bindings.push(binding);
+    }
+}
+
 pub fn import(body: &str) -> Result<Value, String> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
@@ -1061,6 +1124,8 @@ pub fn import(body: &str) -> Result<Value, String> {
         revision: String,
         provider: Provider,
         base64: Option<String>,
+        #[serde(default)]
+        route_outbound: Option<String>,
     }
     let mut req: Request = serde_json::from_str(body).map_err(|e| e.to_string())?;
     if req.provider.source == "http" {
@@ -1108,11 +1173,16 @@ pub fn import(body: &str) -> Result<Value, String> {
     if active.revision != req.revision {
         return Err("配置已更新，请重新加载".into());
     }
+    let provider_id = req.provider.id.clone();
+    let provider_name = req.provider.name.clone();
     let mut doc = active.document.clone();
     if let Some(slot) = doc.providers.iter_mut().find(|p| p.id == req.provider.id) {
         *slot = req.provider
     } else {
         doc.providers.push(req.provider)
+    }
+    if let Some(route_outbound) = req.route_outbound.as_deref() {
+        upsert_provider_binding(&mut doc, &provider_id, &provider_name, route_outbound);
     }
     apply(doc)?;
     Ok(status())
