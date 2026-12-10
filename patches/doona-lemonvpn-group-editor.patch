@@ -694,10 +694,10 @@ index 0dcd172f..07b6d9b2 100644
    const drawn = useMemo(() => new Set(geometry.placed.map(tile => tile.view.id)), [geometry.placed]);
    const known = useMemo(() => new Set([...tree.leaves, ...tree.outbounds, ...tree.nodes].map(item => item.id)), [tree]);
 diff --git a/src/features/flows/view.ts b/src/features/flows/view.ts
-index e55fa7e7..f7fa8482 100644
+index e55fa7e7..5cdfe3d2 100644
 --- a/src/features/flows/view.ts
 +++ b/src/features/flows/view.ts
-@@ -323,7 +323,14 @@ export function treeWindow(tree: RoutingTree, limit: number): RoutingTree {
+@@ -323,15 +323,23 @@ export function treeWindow(tree: RoutingTree, limit: number): RoutingTree {
    return tree.leaves.length <= limit ? tree : {...tree, leaves: tree.leaves.slice(0, limit)};
  }
  
@@ -711,10 +711,13 @@ index e55fa7e7..f7fa8482 100644
 +  tileHeight = TILE
 +) {
    const width = measured === null ? undefined : Math.max(measured, MIN_WIDTH);
-   const unit = ((width ?? 0) - 2 * GAP) / shares.reduce((sum, share) => sum + share);
+-  const unit = ((width ?? 0) - 2 * GAP) / shares.reduce((sum, share) => sum + share);
++  const gap = width !== undefined && width > 960 ? Math.round(Math.min(180, Math.max(GAP, width * 0.085))) : GAP;
++  const unit = ((width ?? 0) - 2 * gap) / shares.reduce((sum, share) => sum + share);
    const column = (stage: TreeStage) => {
-@@ -331,7 +338,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
-     return {left: shares.slice(0, index).reduce((sum, share) => sum + share * unit + GAP, 0), width: shares[index] * unit};
+     const index = columns[stage];
+-    return {left: shares.slice(0, index).reduce((sum, share) => sum + share * unit + GAP, 0), width: shares[index] * unit};
++    return {left: shares.slice(0, index).reduce((sum, share) => sum + share * unit + gap, 0), width: shares[index] * unit};
    };
    const layout = treeRows(tree);
 -  const placed = tileViews(tree, t, lang).map(view => ({view, style: {top: layout.at.get(view.id)! * PITCH, ...column(view.stage)}}));
@@ -722,7 +725,7 @@ index e55fa7e7..f7fa8482 100644
    const outbounds = new Map(tree.outbounds.map(outbound => [outbound.id, outbound]));
    const geometry = tree.links.flatMap(link => {
      if (!layout.at.has(link.source) || !layout.at.has(link.target)) return [];
-@@ -339,13 +346,17 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
+@@ -339,13 +347,17 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
      const start = column(from);
      const x1 = start.left + start.width;
      const x2 = column(from === 'outbound' ? 'node' : 'outbound').left;
@@ -742,7 +745,7 @@ index e55fa7e7..f7fa8482 100644
          path: `M${x1},${y1} C${xm},${y1} ${xm},${y2} ${x2},${y2}`,
          width: Math.min(8, 1.5 + Math.log2(1 + link.count) * 1.25),
          dash: link.count ? undefined : '4 4',
-@@ -355,7 +366,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
+@@ -355,7 +367,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
    });
    return {
      width,
@@ -751,6 +754,40 @@ index e55fa7e7..f7fa8482 100644
      captions: [
        {stage: tree.by, label: t(tree.by === 'rule' ? 'ui.rule' : 'ui.device'), style: column(tree.by)},
        {stage: 'outbound', label: t('ui.outbound'), style: column('outbound')},
+diff --git a/src/features/policies/NodeGrid.tsx b/src/features/policies/NodeGrid.tsx
+index 7cb80f58..b3c416ee 100644
+--- a/src/features/policies/NodeGrid.tsx
++++ b/src/features/policies/NodeGrid.tsx
+@@ -11,9 +11,10 @@ const panelHeight = 376;
+ // Columns as `.rp-nodes` lays them out, kept for a short filter result too, so its tiles line up with every other
+ // group's; the panel keeps its scroll height only when the rows overflow it.
+ export function nodeGridSize(width: number, gap: number, count: number) {
+-  const columns = Math.max(1, Math.floor((width - gap) / (228 + gap)));
++  const minTile = width >= 1200 ? 272 : 228;
++  const columns = Math.max(1, Math.floor((width - gap) / (minTile + gap)));
+   const rows = Math.ceil(count / columns);
+-  return {columns, width: Math.max(228, (width - gap * (columns + 1)) / columns), overflows: gap + rows * (56 + gap) > panelHeight};
++  return {columns, width: Math.max(minTile, (width - gap * (columns + 1)) / columns), overflows: gap + rows * (56 + gap) > panelHeight};
+ }
+ 
+ type GridNode = {id: string; name: string; nodeName: boolean; status: NodeStatus; description: string};
+@@ -98,6 +99,7 @@ function VirtualNodeGrid({
+ }: Omit<NodeGridProps, 'virtual'> & {renderTile: (node: GridNode) => ReactNode}) {
+   const [gap] = useState(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--rp-space-2')));
+   const [gridRef, width] = useContentWidth<HTMLDivElement>();
++  const minTile = (width ?? 0) >= 1200 ? 272 : 228;
+   const size = nodeGridSize(width ?? 228 + gap * 2, gap, nodes.length);
+   // Every tile is 56px tall, as `.rp-node` sets it, so rows keep that height (`preserveAspectRatio`) instead of the
+   // virtualizer measuring each visible tile on every render.
+@@ -105,7 +107,7 @@ function VirtualNodeGrid({
+     <Virtualizer
+       layout={GridLayout}
+       layoutOptions={{
+-        minItemSize: new Size(228, 56),
++        minItemSize: new Size(minTile, 56),
+         maxItemSize: new Size(size.width, 56),
+         minSpace: new Size(gap, gap),
+         maxColumns: size.columns,
 diff --git a/src/features/policies/Policies.tsx b/src/features/policies/Policies.tsx
 index abd9de4e..b0872aa5 100644
 --- a/src/features/policies/Policies.tsx
@@ -3956,7 +3993,7 @@ index 9bed8206..772da463 100644
    text
      .split(/[\r\n,]+/)
 diff --git a/src/features/shared/resources/resources.css b/src/features/shared/resources/resources.css
-index 414a552a..b478e22d 100644
+index 414a552a..b7ab291a 100644
 --- a/src/features/shared/resources/resources.css
 +++ b/src/features/shared/resources/resources.css
 @@ -1,77 +1,70 @@
@@ -4091,7 +4128,8 @@ index 414a552a..b478e22d 100644
  }
 +
  .rr-version {
-   max-width: 380px;
+-  max-width: 380px;
++  max-width: min(560px, 100%);
    overflow: hidden;
    text-overflow: ellipsis;
    white-space: nowrap;
@@ -4343,7 +4381,7 @@ index 414a552a..b478e22d 100644
 +  min-width: 0;
 +}
 +.rp-outbound-pill-text {
-+  max-width: 140px;
++  max-width: 190px;
 +  overflow: hidden;
 +  text-overflow: ellipsis;
 +  white-space: nowrap;
@@ -5595,6 +5633,109 @@ index 657e180f..81a40cd4 100644
      </button>
    );
  }
+diff --git a/src/ui/styles/cards-dashboard.css b/src/ui/styles/cards-dashboard.css
+index 284ca5d5..3474baef 100644
+--- a/src/ui/styles/cards-dashboard.css
++++ b/src/ui/styles/cards-dashboard.css
+@@ -595,7 +595,7 @@
+ .rp-spark {
+   flex: 1 1 64px;
+   min-width: 48px;
+-  max-width: 120px;
++  max-width: 180px;
+ }
+ /* A tile measures its own width, so every narrow placement stacks, whatever the viewport. Fact tiles already stack. */
+ .rp-strip:not(.rp-facts) > *,
+@@ -686,7 +686,7 @@
+ .rp-cardview,
+ .rp-skeleton-cards.grid {
+   display: grid;
+-  grid-template-columns: repeat(auto-fill, minmax(min(100%, 256px), 256px));
++  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
+   gap: var(--rp-space-4);
+   outline: none;
+ }
+diff --git a/src/ui/styles/charts.css b/src/ui/styles/charts.css
+index f3934899..ed55b3f9 100644
+--- a/src/ui/styles/charts.css
++++ b/src/ui/styles/charts.css
+@@ -198,7 +198,7 @@
+ .rp-markerplot .axis,
+ .rp-markerplot .row {
+   display: grid;
+-  grid-template-columns: minmax(96px, 180px) minmax(0, 1fr) 72px;
++  grid-template-columns: minmax(120px, clamp(180px, 24%, 340px)) minmax(0, 1fr) 76px;
+   align-items: center;
+   gap: var(--rp-space-3);
+ }
+@@ -337,7 +337,7 @@
+ }
+ .rp-heatmap .row {
+   display: grid;
+-  grid-template-columns: minmax(96px, 180px) minmax(0, 1fr);
++  grid-template-columns: minmax(110px, clamp(180px, 18%, 260px)) minmax(0, 1fr);
+   align-items: center;
+   gap: var(--rp-space-3);
+ }
+diff --git a/src/ui/styles/dashboard.css b/src/ui/styles/dashboard.css
+index 235b62c0..d7c41c55 100644
+--- a/src/ui/styles/dashboard.css
++++ b/src/ui/styles/dashboard.css
+@@ -92,6 +92,9 @@
+   .rp-dash-section[data-profile='quick'] {
+     grid-template-columns: minmax(0, 1.5fr) repeat(2, minmax(0, 1fr));
+   }
++  .rp-dash-section[data-profile='quick']:has(> :nth-child(2):last-child) {
++    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr);
++  }
+   .rp-dash-section[data-profile='quick'] > [data-foot='lead'] {
+     grid-column: auto;
+   }
+@@ -232,6 +235,12 @@
+   .rp-dash-section[data-profile='quick'] > :nth-child(3n of .rp-dashboard-cell) {
+     --rp-shift: 1 / 7;
+   }
++  /* With two cards (mode 2/3 + status), align the second card to the remaining 1/3 so the row meets the right edge. */
++  .rp-dash-section[data-profile='quick']:has(> :nth-child(2):last-child) > :nth-child(2) {
++    --rp-span: 140;
++    --rp-shift: 0;
++    --rp-trim: 0;
++  }
+   .rp-dash-section[data-profile='metrics'] > * {
+     --rp-span: 140;
+   }
+diff --git a/src/ui/styles/desktop-sidebar.css b/src/ui/styles/desktop-sidebar.css
+index bcca7e3b..d45b8dc3 100644
+--- a/src/ui/styles/desktop-sidebar.css
++++ b/src/ui/styles/desktop-sidebar.css
+@@ -267,15 +267,25 @@
+ .rp-desktop-footer {
+   display: flex;
+   align-items: center;
++  justify-content: space-between;
+   gap: 6px;
++  inline-size: 100%;
+   min-inline-size: 0;
+   flex: none;
+ }
+-.rp-desktop-side .rp-desktop-footer > .rp-version {
+-  flex: 1;
++.rp-desktop-side .rp-desktop-footer > :first-child {
++  flex: 1 1 auto;
+   min-inline-size: 0;
+ }
++.rp-desktop-side .rp-desktop-footer .rp-version {
++  flex: 1 1 auto;
++  min-inline-size: 0;
++  inline-size: 100%;
++  justify-content: flex-start;
++}
++.rp-desktop-footer > :last-child,
+ .rp-desktop-footer > .rp-btn {
++  margin-inline-start: auto;
+   flex: none;
+ }
+ .rp-sidebar-chart-tip {
 diff --git a/src/ui/styles/feature-details.css b/src/ui/styles/feature-details.css
 index 2a83cad0..aa215d22 100644
 --- a/src/ui/styles/feature-details.css
@@ -5702,6 +5843,75 @@ index 2a83cad0..aa215d22 100644
 +  font-weight: 600;
 +  color: var(--rp-text);
 +}
+diff --git a/src/ui/styles/glass.css b/src/ui/styles/glass.css
+index 068dbafe..0b88d648 100644
+--- a/src/ui/styles/glass.css
++++ b/src/ui/styles/glass.css
+@@ -87,7 +87,7 @@
+    Percentages here are of the viewport, which the layer covers. */
+ @media (min-width: 1024px) {
+   :root[data-family='glass']:not([data-flavour='glass'], [data-flavour='clear']) .rp-shell::after {
+-    --rp-shell-inset: max(0px, (100% - 1600px) / 2);
++    --rp-shell-inset: 0px;
+     --rp-sheet-left: calc(var(--rp-shell-inset) + var(--rp-sidebar-width));
+     --rp-sheet-right: calc(var(--rp-shell-inset) + var(--rp-space-4));
+   }
+@@ -176,7 +176,7 @@
+     );
+     top: calc(var(--rp-topbar) + var(--rp-space-3));
+     bottom: var(--rp-space-3);
+-    inset-inline-start: calc(max(0px, (100% - 1600px) / 2) + var(--rp-space-3));
++    inset-inline-start: var(--rp-space-3);
+     width: calc(var(--rp-sidebar-width) - 2 * var(--rp-space-3));
+     border-radius: var(--rp-r-2xl);
+     box-shadow: var(--rp-shadow);
+diff --git a/src/ui/styles/indicators-charts.css b/src/ui/styles/indicators-charts.css
+index acb03f32..6b4ce530 100644
+--- a/src/ui/styles/indicators-charts.css
++++ b/src/ui/styles/indicators-charts.css
+@@ -316,7 +316,7 @@
+   flex: 1 1 calc(160px + 2 * var(--rp-space-1h));
+   min-width: 0;
+   /* Past a readable width a legend's values drift away from their names. */
+-  max-width: min(calc(100% + 2 * var(--rp-space-1h)), 360px);
++  max-width: min(calc(100% + 2 * var(--rp-space-1h)), 440px);
+   display: flex;
+   flex-direction: column;
+   gap: 4px;
+@@ -349,8 +349,16 @@
+   white-space: nowrap;
+   color: var(--rp-text);
+ }
++.rp-donut .r .n:not(:has(> .rp-link)) {
++  overflow: hidden;
++}
++.rp-donut .r > span:not(.n) {
++  flex-shrink: 0;
++  white-space: nowrap;
++  font-variant-numeric: tabular-nums;
++}
+ .rp-donut .r .p {
+-  width: 36px;
++  width: 40px;
+   text-align: end;
+   font-size: var(--rp-text-xs);
+ }
+diff --git a/src/ui/styles/page-layout.css b/src/ui/styles/page-layout.css
+index 04b4541e..147b84ff 100644
+--- a/src/ui/styles/page-layout.css
++++ b/src/ui/styles/page-layout.css
+@@ -300,6 +300,11 @@
+   gap: var(--rp-space-2);
+   padding-inline: var(--rp-space-2);
+ }
++@media (min-width: 1400px) {
++  .rp-nodes {
++    grid-template-columns: repeat(auto-fill, minmax(min(100%, 272px), 1fr));
++  }
++}
+ .rp-grow {
+   flex: 1;
+ }
 diff --git a/src/ui/styles/routing.css b/src/ui/styles/routing.css
 index ca2b8620..2e0f1b75 100644
 --- a/src/ui/styles/routing.css
@@ -6058,3 +6268,90 @@ index ca2b8620..2e0f1b75 100644
  /* A record's rule wraps in its cell, its badge on the next line when the expression leaves no room. */
  .rp-cell-wrap > .rp-rule {
    flex-wrap: wrap;
+diff --git a/src/ui/styles/select-box.css b/src/ui/styles/select-box.css
+index 5e8b8ddc..a230a624 100644
+--- a/src/ui/styles/select-box.css
++++ b/src/ui/styles/select-box.css
+@@ -5,7 +5,7 @@
+ }
+ .rp-select-grid {
+   display: grid;
+-  grid-template-columns: repeat(auto-fill, 170px);
++  grid-template-columns: repeat(auto-fill, minmax(min(100%, 170px), 1fr));
+   gap: var(--rp-space-4);
+ }
+ /* Each section only groups its boxes; they and the headings lay out on the one grid. */
+diff --git a/src/ui/styles/shell-search.css b/src/ui/styles/shell-search.css
+index 27aad33d..5d3888a7 100644
+--- a/src/ui/styles/shell-search.css
++++ b/src/ui/styles/shell-search.css
+@@ -3,7 +3,7 @@
+   grid-template-columns: 1fr;
+   grid-template-rows: auto 1fr;
+   min-height: 100vh;
+-  max-width: 1600px;
++  max-width: none;
+   margin: 0 auto;
+ }
+ /* With the side nav, the top bar and the sidebar are fixed to the viewport and the first row holds the bar's place.
+@@ -44,7 +44,7 @@
+   .rp-top {
+     position: fixed;
+     inset-inline: 0;
+-    max-width: 1600px;
++    max-width: none;
+     margin-inline: auto;
+     grid-template-columns: calc(var(--rp-sidebar-width) - var(--rp-space-6)) minmax(0, 1fr) auto;
+   }
+@@ -236,7 +236,7 @@
+   align-items: center;
+   gap: var(--rp-space-2);
+   width: 100%;
+-  max-width: 500px;
++  max-width: min(640px, 100%);
+   height: var(--rp-control);
+   padding-block: 0;
+   padding-inline: var(--rp-space-3);
+@@ -338,7 +338,7 @@
+     position: fixed;
+     top: var(--rp-topbar);
+     bottom: 0;
+-    inset-inline-start: max(0px, (100% - 1600px) / 2);
++    inset-inline-start: 0;
+     width: var(--rp-sidebar-width);
+   }
+ }
+@@ -438,7 +438,7 @@
+ }
+ .rp-main {
+   margin-inline-end: 0;
+-  padding: var(--rp-space-8) var(--rp-space-10) calc(var(--rp-space-12) + var(--rp-dock));
++  padding: var(--rp-space-8) clamp(var(--rp-space-5), 2.5vw, var(--rp-space-10)) calc(var(--rp-space-12) + var(--rp-dock));
+   background: var(--rp-surface);
+   border-radius: var(--rp-r-xl) var(--rp-r-xl) 0 0;
+   min-width: 0;
+@@ -455,7 +455,7 @@
+ }
+ .rp-content {
+   width: 100%;
+-  max-width: 1120px;
++  max-width: none;
+   margin: 0 auto;
+   display: flex;
+   flex-direction: column;
+diff --git a/src/ui/styles/tabs-panels.css b/src/ui/styles/tabs-panels.css
+index e6eab8e0..8c7358eb 100644
+--- a/src/ui/styles/tabs-panels.css
++++ b/src/ui/styles/tabs-panels.css
+@@ -106,6 +106,11 @@
+     grid-template-columns: minmax(0, 1fr) 360px;
+   }
+ }
++@media (min-width: 1400px) {
++  .rp-with-panel[data-open] {
++    grid-template-columns: minmax(0, 1fr) clamp(380px, 28%, 480px);
++  }
++}
+ .rp-panel {
+   scrollbar-gutter: stable;
+   position: sticky;

@@ -12,6 +12,7 @@ export function groupEditorApplied(directory) {
   const includesEditorPath = join(directory, 'src/features/policies/group/IncludesEditor.tsx');
   const policiesPath = join(directory, 'src/features/policies/Policies.tsx');
   const dispatchPath = join(directory, 'src/features/rules/RuleDispatch.tsx');
+  const shellCssPath = join(directory, 'src/ui/styles/shell-search.css');
   if (
     existsSync(groupIncludesPath) &&
     readFileSync(groupIncludesPath, 'utf8').includes('export function switchToEveryNode') &&
@@ -19,7 +20,9 @@ export function groupEditorApplied(directory) {
     readFileSync(includesEditorPath, 'utf8').includes('rp-group-preview') &&
     existsSync(policiesPath) &&
     readFileSync(policiesPath, 'utf8').includes('rp-active-outbound-bar') &&
-    existsSync(dispatchPath)
+    existsSync(dispatchPath) &&
+    existsSync(shellCssPath) &&
+    !readFileSync(shellCssPath, 'utf8').includes('max-width: 1120px')
   ) {
     return true;
   }

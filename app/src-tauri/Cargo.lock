@@ -1692,7 +1692,7 @@ dependencies = [
 
 [[package]]
 name = "lemonvpn"
-version = "0.1.57"
+version = "0.1.58"
 dependencies = [
  "lemonvpn-engine-platform",
  "serde",
