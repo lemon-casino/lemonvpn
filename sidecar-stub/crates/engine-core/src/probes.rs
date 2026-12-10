@@ -381,6 +381,53 @@ fn start_group(
 ) -> Result<Accepted, (u16, &'static str, String)> {
     let group_id = field(target, "group_id")
         .ok_or_else(|| (400, "invalid_request", "target.group_id 缺失".to_owned()))?;
+    if config::is_chain_group(&group_id) {
+        let nodes = config::chain_probe_nodes(&group_id, "tcp")?;
+        let selection = udp::selection(&group_id);
+        let escaped_group = json::escape(&group_id);
+        let kind = kind.to_owned();
+        return run_probe_job(
+            format!(
+                "group:{}",
+                group_id.strip_prefix("group-").unwrap_or(&group_id)
+            ),
+            move |budget| {
+                let outcome = probe_chain_tcp(&nodes, kind.as_str());
+                if budget.remaining().is_err() {
+                    return String::new();
+                }
+                let observed_at = state::iso8601(SystemTime::now());
+                let exit_id = nodes
+                    .last()
+                    .map(|n| format!("node-{}", n.name))
+                    .unwrap_or_else(|| group_id.clone());
+                let row = row_json(
+                    &group_id,
+                    &exit_id,
+                    &kind,
+                    outcome.purpose,
+                    warmth,
+                    &outcome,
+                    &observed_at,
+                );
+                let after = udp::selection(&group_id);
+                format!(
+                    concat!(
+                        r#"{{"target":{{"type":"group","group_id":"{}"}},"#,
+                        r#""selection_changed":{{"tcp":{},"udp":{}}},"#,
+                        r#""selection_before":{},"selection_after":{},"#,
+                        r#""results":[{}]}}"#
+                    ),
+                    escaped_group,
+                    selection["tcp"] != after["tcp"],
+                    selection["udp"] != after["udp"],
+                    selection,
+                    after,
+                    row
+                )
+            },
+        );
+    }
     let selected = group_nodes(&group_id, members_spec(body)?)?;
     if selected.is_empty() {
         return Err((422, "unsupported_value", "分组没有可探测的成员".to_owned()));
@@ -515,6 +562,122 @@ fn probe(node: &config::Node, kind: &str, version: &'static str) -> Outcome {
         crate::group_policy::probe_result(node, "tcp", outcome.state == "healthy", outcome.latency);
     }
     outcome
+}
+
+fn probe_chain_tcp(nodes: &[config::Node], kind: &str) -> Outcome {
+    let outcome = match kind {
+        "dns" => probe_chain_dns_tcp(nodes),
+        _ => probe_chain_http(nodes),
+    };
+    if crate::io_budget::remaining(JOB_TIMEOUT).is_ok() && outcome.state != "unknown" {
+        crate::group_policy::chain_probe_result(
+            nodes,
+            "tcp",
+            outcome.state == "healthy",
+            outcome.latency,
+            outcome.error.as_deref(),
+        );
+    }
+    outcome
+}
+
+fn probe_chain_http(nodes: &[config::Node]) -> Outcome {
+    let started = Instant::now();
+    let attempt = crate::compat::connect_chain(nodes, HTTP_HOST, HTTP_PORT).and_then(|stream| {
+        let budget = crate::io_budget::Budget::new(CONNECT_TIMEOUT);
+        let _scope = budget.enter();
+        let server_name = rustls::pki_types::ServerName::try_from(HTTP_HOST)
+            .map_err(|_| io::Error::other("代理探测主机名无效"))?;
+        let connection =
+            rustls::ClientConnection::new(crate::fetch::tls_config().clone(), server_name)
+                .map_err(|_| io::Error::other("代理探测 TLS 初始化失败"))?;
+        let mut stream = rustls::StreamOwned::new(connection, crate::io_budget::Stream(stream));
+        let request = format!(
+            "GET {HTTP_PATH} HTTP/1.1\r\nHost: {HTTP_HOST}\r\nUser-Agent: lemonvpn-probe\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes())?;
+        stream.flush()?;
+        let mut status = [0u8; 13];
+        stream.read_exact(&mut status)?;
+        validate_http_probe_status(&status)
+    });
+    match attempt {
+        Ok(()) => Outcome {
+            state: "healthy",
+            latency: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+            ip_version: "any",
+            error: None,
+            purpose: "data",
+        },
+        Err(error) => {
+            if crate::proxy::is_local_network_transient(&error) {
+                return unresolved("any", "data", error.to_string());
+            }
+            Outcome {
+                state: "unavailable",
+                latency: None,
+                ip_version: "any",
+                error: Some(format!("链式 HTTPS 探测失败：{error}")),
+                purpose: "data",
+            }
+        }
+    }
+}
+
+fn probe_chain_dns_tcp(nodes: &[config::Node]) -> Outcome {
+    let (upstream_host, upstream_port) = dns_probe_target("tcp");
+    let started = Instant::now();
+    let attempt =
+        crate::compat::connect_chain(nodes, &upstream_host, upstream_port).and_then(|stream| {
+            let budget = crate::io_budget::Budget::new(CONNECT_TIMEOUT);
+            let _scope = budget.enter();
+            let mut stream = crate::io_budget::Stream(stream);
+            let query = dns_query(DNS_NAME);
+            let mut framed = Vec::with_capacity(query.len() + 2);
+            framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+            framed.extend_from_slice(&query);
+            stream.write_all(&framed)?;
+            stream.flush()?;
+            let mut length = [0u8; 2];
+            stream.read_exact(&mut length)?;
+            let length = u16::from_be_bytes(length) as usize;
+            if !(12..=4096).contains(&length) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "DNS 响应长度不合理",
+                ));
+            }
+            let mut response = vec![0u8; length];
+            stream.read_exact(&mut response)?;
+            if response[3] & 0x0f != 0 {
+                return Err(io::Error::other(format!(
+                    "DNS 响应码 {}",
+                    response[3] & 0x0f
+                )));
+            }
+            Ok(())
+        });
+    match attempt {
+        Ok(()) => Outcome {
+            state: "healthy",
+            latency: Some(started.elapsed().as_millis().min(u32::MAX as u128) as u32),
+            ip_version: "any",
+            error: None,
+            purpose: "dns",
+        },
+        Err(error) => {
+            if crate::proxy::is_local_network_transient(&error) {
+                return unresolved("any", "dns", error.to_string());
+            }
+            Outcome {
+                state: "unavailable",
+                latency: None,
+                ip_version: "any",
+                error: Some(format!("链式 TCP DNS 探测失败：{error}")),
+                purpose: "dns",
+            }
+        }
+    }
 }
 
 pub(crate) fn check_policy_node(node: &config::Node) {

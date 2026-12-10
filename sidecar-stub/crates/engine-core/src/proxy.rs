@@ -323,7 +323,9 @@ pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result
         }
     }
     if result.is_err() && !local_transient && !crate::io_budget::cancelled() {
-        if let config::Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_result(nodes,"tcp",false);}
+        if let config::Target::Chain{nodes,..}=&decision.target{
+            crate::group_policy::chain_dial_failure(nodes,"tcp",Some(host));
+        }
         outbounds::record_error(decision);
     }
     result
@@ -428,8 +430,9 @@ pub fn tunnel(
         config::Target::Chain{nodes,..}=>Some(Feedback::Chain(nodes.clone())),
         _ => None,
     };
-    let degraded_node = match &decision.target {
-        config::Target::Node(node) => Some(node.as_ref().clone()),
+    let degraded_target = match &decision.target {
+        config::Target::Node(node) => Some(DegradedTarget::Node(node.as_ref().clone())),
+        config::Target::Chain { nodes, .. } => Some(DegradedTarget::Chain(nodes.clone())),
         _ => None,
     };
     let outbound = meter.handle();
@@ -447,9 +450,9 @@ pub fn tunnel(
         inner: upstream.try_clone()?,
         relay: Arc::clone(&relay),
         stage: RelayStage::UpstreamWrite,
-        stall: degraded_node.clone().map(|node| {
+        stall: degraded_target.clone().map(|target_entity| {
             WriteStallMonitor::new(
-                node,
+                target_entity,
                 decision.outbound.clone(),
                 connections::target_address(target.0, target.1),
             )
@@ -542,11 +545,8 @@ pub fn tunnel(
             // An established transfer dropped by the upstream relay (e.g.
             // ConnectionReset / BrokenPipe during a large upload) still signals
             // relay degradation even though handshake bytes already arrived.
-            if let Some(node) = &degraded_node {
-                crate::group_policy::relay_degraded(
-                    node,
-                    crate::group_policy::DegradationKind::MidstreamReset,
-                );
+            if let Some(target_entity) = &degraded_target {
+                target_entity.record(crate::group_policy::DegradationKind::MidstreamReset);
             }
         }
     }
@@ -663,8 +663,34 @@ const STALL_BLOCKED_MIN: Duration = Duration::from_secs(6);
 const STALL_THROUGHPUT_MAX_BPS: u64 = 128 * 1024;
 const STALL_REPORT_COOLDOWN: Duration = Duration::from_secs(30);
 
+#[derive(Clone)]
+enum DegradedTarget {
+    Node(config::Node),
+    Chain(Vec<config::Node>),
+}
+
+impl DegradedTarget {
+    fn record(&self, kind: crate::group_policy::DegradationKind) {
+        match self {
+            Self::Node(node) => crate::group_policy::relay_degraded(node, kind),
+            Self::Chain(nodes) => crate::group_policy::chain_degraded(nodes, kind),
+        }
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Node(node) => node.name.clone(),
+            Self::Chain(nodes) => nodes
+                .iter()
+                .map(|n| n.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" -> "),
+        }
+    }
+}
+
 struct WriteStallMonitor {
-    node: config::Node,
+    target_entity: DegradedTarget,
     outbound: String,
     target: String,
     window_start: Instant,
@@ -675,10 +701,10 @@ struct WriteStallMonitor {
 }
 
 impl WriteStallMonitor {
-    fn new(node: config::Node, outbound: String, target: String) -> Self {
+    fn new(target_entity: DegradedTarget, outbound: String, target: String) -> Self {
         let now = Instant::now();
         Self {
-            node,
+            target_entity,
             outbound,
             target,
             window_start: now,
@@ -725,16 +751,15 @@ impl WriteStallMonitor {
                 .is_none_or(|prev| now.saturating_duration_since(prev) >= STALL_REPORT_COOLDOWN);
             if can_report {
                 self.last_report = Some(now);
-                crate::group_policy::relay_degraded(
-                    &self.node,
-                    crate::group_policy::DegradationKind::WriteStall,
-                );
+                self.target_entity
+                    .record(crate::group_policy::DegradationKind::WriteStall);
+                let entity_label = self.target_entity.label();
                 crate::logs::warn(
                     "engine::tunnel",
                     "上游写入持续拥塞，已自动降权节点。",
                     Some(crate::logs::fields(&[
                         ("outbound", &self.outbound),
-                        ("node", &self.node.name),
+                        ("node", &entity_label),
                         ("target", &self.target),
                         ("window_bytes", &self.window_bytes.to_string()),
                         ("blocked_ms", &self.window_blocked.as_millis().to_string()),
@@ -838,8 +863,20 @@ struct Counted {
     feedback: Option<Feedback>,
 }
 #[derive(Clone)]
-enum Feedback {Node(config::Node),Chain(Vec<config::Node>)}
-impl Feedback{fn record(&self,good:bool,target_host:Option<&str>){match self{Self::Node(node)=>crate::group_policy::relay_result_for_target(node,target_host,good),Self::Chain(nodes)=>crate::group_policy::chain_result(nodes,"tcp",good)}}}
+enum Feedback {
+    Node(config::Node),
+    Chain(Vec<config::Node>),
+}
+impl Feedback {
+    fn record(&self, good: bool, target_host: Option<&str>) {
+        match self {
+            Self::Node(node) => crate::group_policy::relay_result_for_target(node, target_host, good),
+            Self::Chain(nodes) => {
+                crate::group_policy::chain_result_for_target(nodes, "tcp", target_host, good)
+            }
+        }
+    }
+}
 
 impl Read for Counted {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {

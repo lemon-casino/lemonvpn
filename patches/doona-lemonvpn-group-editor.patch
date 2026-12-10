@@ -40,6 +40,37 @@ index 31e4e581..df90ef5f 100644
      ]
    }
  };
+diff --git a/src/api/model.ts b/src/api/model.ts
+index 16958ce3..09a826ef 100644
+--- a/src/api/model.ts
++++ b/src/api/model.ts
+@@ -31,6 +31,18 @@ export type HealthObservation = Schema['HealthObservation'];
+ // GroupConfig's x-<engine> members generate an index signature that every declared option fails; retain the declared options.
+ type GroupConfig = {[K in keyof Schema['GroupConfig'] as string extends K ? never : K]: Schema['GroupConfig'][K]};
+ export type ProxyChainHop = {id: string; name: string; protocol: string; role: 'front' | 'exit'};
++export type ProxyChainHealth = {
++  retry_after_ms: number;
++  consecutive_failures: number;
++  successes: number;
++  failures: number;
++  degradations: number;
++  last_degradation: string | null;
++  probe_state: 'healthy' | 'unavailable' | null;
++  probe_latency_ms: number | null;
++  probe_error: string | null;
++  probe_age_ms: number | null;
++};
+ export type ProxyChainPath = {
+   front_hops?: ProxyChainHop[];
+   exit_hops?: ProxyChainHop[];
+@@ -38,6 +50,7 @@ export type ProxyChainPath = {
+   groups: string[];
+   ready: boolean;
+   error: string | null;
++  health?: ProxyChainHealth | null;
+ };
+ export type ProxyChain = {
+   via: string;
 diff --git a/src/dae/ruleProviderPresets.ts b/src/dae/ruleProviderPresets.ts
 index eda97fb9..63417da7 100644
 --- a/src/dae/ruleProviderPresets.ts
@@ -496,6 +527,54 @@ index d8f4d78f..a777e0e2 100644
                style={style}
                dim={!!model.active && !model.active.items.has(view.id)}
                selected={model.pinned === view.id}
+diff --git a/src/features/flows/map.ts b/src/features/flows/map.ts
+index 61234be2..99733975 100644
+--- a/src/features/flows/map.ts
++++ b/src/features/flows/map.ts
+@@ -6,7 +6,7 @@ import {healthMillis, preferredHealth, resolveSelectedLeaf, sourceIp} from '../.
+ export type TreeBy = 'rule' | 'client';
+ export type TreeItem = {id: string; label: string; count: number; unknown?: boolean};
+ type TreeLeaf = TreeItem & {outbound: string | null; must: boolean};
+-type TreeGroup = {name: string; kind: GroupSummary['policy']['kind']; policy: string};
++type TreeGroup = {name: string; kind: GroupSummary['policy']['kind']; policy: string; isChain?: boolean};
+ // A group's selection may be another group; `groups` is the whole chain, the first entry being the outbound itself.
+ type TreeOutbound = TreeItem & {kind: 'direct' | 'block' | 'group' | 'unknown'; groups: TreeGroup[]; node: string | null};
+ type TreeNode = TreeItem & {latency?: number; unavailable: boolean};
+@@ -38,6 +38,11 @@ function stagePart(flow: FlowSummary, stage: Stage, names: NodeNames, generation
+       return flow.outbound ? {label: flow.outbound, unknown: false} : {label: 'unknown', unknown: true};
+     case 'node': {
+       if (isBuiltinOutbound(flow.outbound)) return null;
++      if (flow.chain.length > 1) {
++        const key = flow.chain.join('>');
++        const label = flow.chain.map(id => names.get(id) ?? id).join(' → ');
++        return {label, unknown: false, key};
++      }
+       const leaf = flow.chain.at(-1) ?? null;
+       return leaf ? {label: names.get(leaf) ?? leaf, unknown: false, key: leaf} : {label: 'unknown', unknown: true};
+     }
+@@ -65,7 +70,7 @@ export function pinnedLabel(id: string, rules: RoutingRule[], names: NodeNames,
+   const {kind: stage, value: key} = tag;
+   if (stage === 'rule')
+     return key.includes(HISTORICAL) ? key.slice(key.indexOf(HISTORICAL) + 1) : (rules.find(rule => rule.rule_id === key)?.expression ?? key);
+-  if (stage === 'node') return names.get(key) ?? key;
++  if (stage === 'node') return key.includes('>') ? key.split('>').map(id => names.get(id) ?? id).join(' → ') : (names.get(key) ?? key);
+   if (stage === 'client') return key;
+   return label(key);
+ }
+@@ -108,7 +113,12 @@ export function routingTree(flows: FlowSummary[], groups: GroupSummary[], nodes:
+     const selected = unknown
+       ? {groups: [], member: null}
+       : resolveSelectedLeaf(name, group?.selection.tcp_member_id ? 'tcp' : 'udp', groupsByName, byId, nodesById);
+-    const chain: TreeGroup[] = selected.groups.map(group => ({name: group.name, kind: group.policy.kind, policy: group.policy.native}));
++    const chain: TreeGroup[] = selected.groups.map(group => ({
++      name: group.name,
++      kind: group.policy.kind,
++      policy: group.policy.native,
++      ...(group['x-lemonvpn-chain'] ? {isChain: true} : {})
++    }));
+     const leaf = selected.member;
+     const kind = unknown ? 'unknown' : isBuiltinOutbound(name) ? name : chain.length ? 'group' : 'unknown';
+     entry = {id, label: name, count: 0, unknown: unknown || undefined, kind, groups: chain, node: leaf && nodeItem(leaf, names.get(leaf) ?? leaf).id};
 diff --git a/src/features/flows/nav.ts b/src/features/flows/nav.ts
 index a0444901..939b310b 100644
 --- a/src/features/flows/nav.ts
@@ -694,10 +773,21 @@ index 0dcd172f..07b6d9b2 100644
    const drawn = useMemo(() => new Set(geometry.placed.map(tile => tile.view.id)), [geometry.placed]);
    const known = useMemo(() => new Set([...tree.leaves, ...tree.outbounds, ...tree.nodes].map(item => item.id)), [tree]);
 diff --git a/src/features/flows/view.ts b/src/features/flows/view.ts
-index e55fa7e7..5cdfe3d2 100644
+index e55fa7e7..a77b874f 100644
 --- a/src/features/flows/view.ts
 +++ b/src/features/flows/view.ts
-@@ -323,15 +323,23 @@ export function treeWindow(tree: RoutingTree, limit: number): RoutingTree {
+@@ -143,7 +143,9 @@ export function tileViews(tree: RoutingTree, t: Translator, lang: Lang): TileVie
+       name: unknown(outbound, outboundLabel(outbound.label, t)),
+       notes: [
+         ...outbound.groups.slice(1).map(group => ({text: '› ' + group.name})),
+-        ...outbound.groups.slice(-1).map(group => ({text: groupPolicyText({kind: group.kind, native: group.policy}, t).label})),
++        ...outbound.groups.slice(-1).map(group => ({
++          text: group.isChain ? t('chain.title') : groupPolicyText({kind: group.kind, native: group.policy}, t).label
++        })),
+         ...(outbound.kind === 'group' && !outbound.node ? [{text: t('flow.treeNoNode')}] : [])
+       ],
+       count: outbound.count
+@@ -323,15 +325,23 @@ export function treeWindow(tree: RoutingTree, limit: number): RoutingTree {
    return tree.leaves.length <= limit ? tree : {...tree, leaves: tree.leaves.slice(0, limit)};
  }
  
@@ -725,7 +815,7 @@ index e55fa7e7..5cdfe3d2 100644
    const outbounds = new Map(tree.outbounds.map(outbound => [outbound.id, outbound]));
    const geometry = tree.links.flatMap(link => {
      if (!layout.at.has(link.source) || !layout.at.has(link.target)) return [];
-@@ -339,13 +347,17 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
+@@ -339,13 +349,17 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
      const start = column(from);
      const x1 = start.left + start.width;
      const x2 = column(from === 'outbound' ? 'node' : 'outbound').left;
@@ -745,7 +835,7 @@ index e55fa7e7..5cdfe3d2 100644
          path: `M${x1},${y1} C${xm},${y1} ${xm},${y2} ${x2},${y2}`,
          width: Math.min(8, 1.5 + Math.log2(1 + link.count) * 1.25),
          dash: link.count ? undefined : '4 4',
-@@ -355,7 +367,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
+@@ -355,7 +369,7 @@ export function treeGeometry(tree: RoutingTree, measured: number | null, t: Tran
    });
    return {
      width,
@@ -789,7 +879,7 @@ index 7cb80f58..b3c416ee 100644
          minSpace: new Size(gap, gap),
          maxColumns: size.columns,
 diff --git a/src/features/policies/Policies.tsx b/src/features/policies/Policies.tsx
-index abd9de4e..b0872aa5 100644
+index abd9de4e..3e775e8b 100644
 --- a/src/features/policies/Policies.tsx
 +++ b/src/features/policies/Policies.tsx
 @@ -24,6 +24,7 @@ import {
@@ -800,7 +890,7 @@ index abd9de4e..b0872aa5 100644
    HelpRow,
    Disclosure,
    ErrorMessage,
-@@ -37,6 +38,7 @@ import {
+@@ -37,18 +38,22 @@ import {
    Tag,
    Tags,
    LinkTag,
@@ -808,7 +898,14 @@ index abd9de4e..b0872aa5 100644
    TextTooltip,
    MoreMenu,
    Toolbar,
-@@ -49,6 +51,7 @@ import {NodeText} from './group/NodeText';
+   Tabs,
++  latencyTone,
+   type PageShape
+ } from '../../ui/ui';
++import {formatLatency} from '../../i18n/format';
+ import Lock from '../../ui/icons/Lock';
+ import {NodeName} from '../../ui/NodeName';
+ import {NodeText} from './group/NodeText';
  import {NodeGrid} from './Nodes';
  import {GroupDialog} from './group/GroupDialog';
  import {CheckEdit} from './CheckEdit';
@@ -816,7 +913,7 @@ index abd9de4e..b0872aa5 100644
  import type {PageProps} from '../../shell/routes';
  import {usePolicies, usePolicyVisibility} from './usePolicies';
  import {usePolicyGroup, type PolicyGroupInput} from './usePolicyGroup';
-@@ -137,7 +140,17 @@ function PolicyList({loading, children}: {loading: boolean; children: ReactNode}
+@@ -137,7 +142,17 @@ function PolicyList({loading, children}: {loading: boolean; children: ReactNode}
      </FirstShow>
    );
  }
@@ -835,7 +932,7 @@ index abd9de4e..b0872aa5 100644
    const t = useT();
    const m = usePolicyGroup(props);
    const [removing, setRemoving] = useState(false);
-@@ -211,6 +224,21 @@ function PolicyDetail(props: PolicyGroupInput) {
+@@ -211,6 +226,64 @@ function PolicyDetail(props: PolicyGroupInput) {
                    </IconTip>
                  )}
                  <Badge tip={m.chain ? undefined : g.policy.id}>{m.chain ? t('chain.title') : g.policy.label}</Badge>
@@ -854,10 +951,53 @@ index abd9de4e..b0872aa5 100644
 +                    {t('policy.active.badgeRuleUsed', {n: props.ruleRefCount ?? 0})}
 +                  </Light>
 +                )}
++                {m.chain &&
++                  (() => {
++                    const tcpHealth = m.chain.tcp.health;
++                    const udpHealth = m.chain.udp.health;
++                    const tcpRetrySec = tcpHealth && tcpHealth.retry_after_ms > 0 ? Math.max(1, Math.ceil(tcpHealth.retry_after_ms / 1000)) : 0;
++                    const udpRetrySec = udpHealth && udpHealth.retry_after_ms > 0 ? Math.max(1, Math.ceil(udpHealth.retry_after_ms / 1000)) : 0;
++                    const tcpLatency = tcpHealth?.probe_state === 'healthy' ? tcpHealth.probe_latency_ms : null;
++                    return (
++                      <>
++                        {!m.chain.tcp.ready ? (
++                          <Light small tone="err">
++                            {t('chain.incomplete')}
++                          </Light>
++                        ) : tcpRetrySec > 0 ? (
++                          <Light small tone="warn">
++                            {t('chain.backoff', {n: tcpRetrySec})}
++                          </Light>
++                        ) : tcpLatency != null ? (
++                          <Light small tone={latencyTone(tcpLatency)}>
++                            {formatLatency(tcpLatency, t)}
++                          </Light>
++                        ) : tcpHealth?.probe_state === 'unavailable' ? (
++                          <Light small tone="err">
++                            {t('chain.probeFailed')}
++                          </Light>
++                        ) : (
++                          <Light small tone="ok">
++                            {t('chain.configReady')}
++                          </Light>
++                        )}
++                        {!m.chain.udp.ready && (
++                          <Light small tone="warn">
++                            {t('chain.udpUnavailable')}
++                          </Light>
++                        )}
++                        {udpRetrySec > 0 && (
++                          <Light small tone="warn">
++                            UDP {t('chain.backoff', {n: udpRetrySec})}
++                          </Light>
++                        )}
++                      </>
++                    );
++                  })()}
                  {!m.chain && (
                    <Light small tone="ok">
                      {g.healthy}
-@@ -234,6 +262,23 @@ function PolicyDetail(props: PolicyGroupInput) {
+@@ -234,10 +307,32 @@ function PolicyDetail(props: PolicyGroupInput) {
                    </HelpRow>
                  )}
                </span>
@@ -881,7 +1021,62 @@ index abd9de4e..b0872aa5 100644
                <Button quiet icon small label={t('policy.edit')} isDisabled={!m.edit.editable || m.edit.disabled} onPress={() => m.edit.show()}>
                  <Edit />
                </Button>
-@@ -312,7 +357,7 @@ function PolicyDetail(props: PolicyGroupInput) {
+               <GroupRemoveDialog name={props.name} open={removing} close={() => setRemoving(false)} source={props.source} declaration={props.declaration} />
++              {m.chain && m.canProbe && (
++                <Button quiet small isPending={m.probing} isDisabled={m.probeDisabled} onPress={() => m.probe()}>
++                  {m.probeText}
++                </Button>
++              )}
+               {m.chain && <ChainInspector groupId={id} name={g.name} chain={m.chain} refresh={m.retry} />}
+               <CheckEdit model={m.check} />
+               {m.probeOptions && <ProbeOptionsDialog model={m.probeOptions} />}
+@@ -245,10 +340,10 @@ function PolicyDetail(props: PolicyGroupInput) {
+                 actions={[
+                   ...(!m.edit.editable ? [{id: 'config', label: t('policy.viewConfig'), onAction: m.edit.view}] : []),
+                   ...(m.check.available ? [{id: 'check', label: t('policy.checkEdit'), isDisabled: m.check.busy, onAction: m.check.show}] : []),
+-                  ...(!m.chain
++                  ...(m.canProbe || !m.chain
+                     ? [{id: 'probe', label: m.probeText, isPending: m.probing, isDisabled: m.probeDisabled, reason: m.probeTip, onAction: m.probe}]
+                     : []),
+-                  ...(!m.chain && m.canProbeOptions
++                  ...(m.canProbeOptions
+                     ? [{id: 'probe-options', label: t('probe.options'), isDisabled: m.probeDisabled, onAction: m.openProbeOptions}]
+                     : []),
+                   ...(g.pinned ? [{id: 'release', label: t('policy.releaseOverride'), isPending: m.releasing, isDisabled: m.busy, onAction: m.release}] : []),
+@@ -260,9 +355,29 @@ function PolicyDetail(props: PolicyGroupInput) {
+           {/* Members and what the group includes fold under a one-line summary of the current one; a pinned member keeps
+               its light beside the summary while they are folded. */}
+           {m.chain ? (
+-            <p className="rp-chain-config-summary">
+-              {m.chain.via} → {m.chain.exit ?? m.chain.tcp.hops.at(-1)?.name ?? '—'}
+-            </p>
++            <div className="rp-chain-summary-box">
++              <p className="rp-chain-config-summary">
++                {m.chain.via} → {m.chain.exit ?? m.chain.tcp.hops.at(-1)?.name ?? '—'}
++              </p>
++              {m.chain.tcp.hops.length > 0 && (
++                <div className="rp-chain-resolved-line">
++                  <span>{t('chain.resolvedPath')}</span>
++                  {m.chain.tcp.hops.map((hop, idx) => (
++                    <Fragment key={`${hop.id}-${idx}`}>
++                      {idx > 0 && <span aria-hidden="true">→</span>}
++                      <strong>
++                        <NodeName name={hop.name} />
++                      </strong>
++                    </Fragment>
++                  ))}
++                </div>
++              )}
++              {(m.chain.tcp.error || m.chain.tcp.health?.probe_error || (!m.chain.udp.ready && m.chain.udp.error)) && (
++                <p className="rp-chain-error-note">
++                  {m.chain.tcp.error ?? m.chain.tcp.health?.probe_error ?? `UDP: ${m.chain.udp.error}`}
++                </p>
++              )}
++            </div>
+           ) : (
+             <Disclosure
+               flush
+@@ -312,7 +427,7 @@ function PolicyDetail(props: PolicyGroupInput) {
      </>
    );
  }
@@ -890,7 +1085,7 @@ index abd9de4e..b0872aa5 100644
  const PolicyCard = memo(function PolicyCard({domId, ...props}: PolicyCardProps) {
    const gate = use(FirstShow);
    const {id} = props;
-@@ -411,6 +456,14 @@ export function Policies(props: PageProps) {
+@@ -411,6 +526,14 @@ export function Policies(props: PageProps) {
                refreshGroups={m.refreshGroups}
                refreshNodes={m.refreshNodes}
                onEditing={m.onEditing}
@@ -905,7 +1100,7 @@ index abd9de4e..b0872aa5 100644
              />
            ))}
            {m.declarations.map(group => (
-@@ -428,6 +481,80 @@ export function Policies(props: PageProps) {
+@@ -428,6 +551,80 @@ export function Policies(props: PageProps) {
        </PolicyList>
      </>
    );
@@ -986,7 +1181,7 @@ index abd9de4e..b0872aa5 100644
    const panel = (
      <>
        <RoutingHandoffBanner
-@@ -435,6 +562,7 @@ export function Policies(props: PageProps) {
+@@ -435,6 +632,7 @@ export function Policies(props: PageProps) {
          handoff={m.handoff}
          onCreateGroup={!m.createDisabled ? () => m.create.show([], false) : undefined}
        />
@@ -995,7 +1190,7 @@ index abd9de4e..b0872aa5 100644
          <Toolbar page>
            {m.showKinds && <Segmented label={m.kindLabel} value={m.kind} onChange={m.setKind} items={m.kindItems} />}
 diff --git a/src/features/policies/group/GroupDialog.tsx b/src/features/policies/group/GroupDialog.tsx
-index d6fef4a2..ccaa534e 100644
+index d6fef4a2..441d4b36 100644
 --- a/src/features/policies/group/GroupDialog.tsx
 +++ b/src/features/policies/group/GroupDialog.tsx
 @@ -49,13 +49,18 @@ export function GroupDialog({model: m, details}: {model: GroupDialogView; detail
@@ -1018,7 +1213,7 @@ index d6fef4a2..ccaa534e 100644
          scrollBody
          isOpen={m.open}
          onOpenChange={open => {
-@@ -90,76 +95,110 @@ export function GroupDialog({model: m, details}: {model: GroupDialogView; detail
+@@ -90,76 +95,111 @@ export function GroupDialog({model: m, details}: {model: GroupDialogView; detail
              }}
            >
              <DialogSection>
@@ -1117,6 +1312,7 @@ index d6fef4a2..ccaa534e 100644
 +                      description={t('chain.exitHelp')}
 +                    />
 +                    {m.chain.error && <InlineAlert tone="negative">{m.chain.error}</InlineAlert>}
++                    {!m.chain.error && m.chain.notice && <InlineAlert tone="notice">{m.chain.notice}</InlineAlert>}
 +                    <p className="rp-note">{t('chain.hotHelp')}</p>
 +                  </div>
 +                </div>
@@ -1189,6 +1385,47 @@ index d6fef4a2..ccaa534e 100644
            </DialogForm>
          )}
        </ModalDialog>
+diff --git a/src/features/policies/group/GroupRemoveDialog.tsx b/src/features/policies/group/GroupRemoveDialog.tsx
+index efb9c7e7..04389eca 100644
+--- a/src/features/policies/group/GroupRemoveDialog.tsx
++++ b/src/features/policies/group/GroupRemoveDialog.tsx
+@@ -8,7 +8,8 @@ import {editProblem, type MainSourceEdit} from '../../../store/mainSource';
+ import {ConfirmDialog, ErrorMessage, Switch, toast, type Problem} from '../../../ui/ui';
+ import {SearchSelect} from '../../../ui/SearchSelect';
+ import {groupReferenceDetails, planGroupRemoval, removeGroupEntry, excludedReplacements} from '../../../dae/groupRemoval';
+-import {isWritableName} from '../../../dae/groups';
++import {isWritableName, readGroupEntries} from '../../../dae/groups';
++import {unquote} from '../../../dae/text';
+ import type {PolicyDeclaration} from './useGroupDialog';
+ import {failureNotice, noticeText} from '../../../api/error';
+ import {ruleOutbounds} from '../../shared/rule';
+@@ -50,7 +51,25 @@ function Removal({name, close, source, declaration}: Props) {
+   const complete = useCompleteness(sources);
+   const refs = useMemo(() => groupReferenceDetails(sources, name), [sources, name]);
+   const hasRefs = refs.length + resourceRefs.length > 0;
+-  const excluded = useMemo(() => excludedReplacements(sources, name), [sources, name]);
++  const excluded = useMemo(() => {
++    const base = excludedReplacements(sources, name);
++    // When deleting a hop of a proxy chain (e.g. front A in `C(A -> B)`),
++    // also exclude the opposite hop B so the user cannot pick B and trigger a
++    // self-collision validation error on submit.
++    const chainOwners = new Set(refs.filter(ref => ref.kind === 'chain' && ref.owner).map(ref => ref.owner!));
++    if (chainOwners.size) {
++      for (const src of sources) {
++        for (const entry of readGroupEntries(src.content)) {
++          if (!chainOwners.has(entry.name)) continue;
++          const dialer = entry.dialer ? unquote(entry.dialer) : null;
++          const landing = entry.landing ? unquote(entry.landing) : null;
++          if (dialer === name && landing) base.add(landing);
++          if (landing === name && dialer) base.add(dialer);
++        }
++      }
++    }
++    return base;
++  }, [sources, name, refs]);
+   const needsGroup = refs.some(ref => ref.kind === 'group-filter');
+   const needsProxy = refs.some(ref => ref.kind === 'chain');
+   const [replacement, setReplacement] = useState('');
 diff --git a/src/features/policies/group/IncludesEditor.tsx b/src/features/policies/group/IncludesEditor.tsx
 index 984c1cca..fbb3074c 100644
 --- a/src/features/policies/group/IncludesEditor.tsx
@@ -1835,7 +2072,7 @@ index a2c72250..5772c689 100644
  vi.mock('../../../shell/draft', () => ({useDraftGuard: () => ({clear: vi.fn()}), useDialogSession: () => ({next: vi.fn(), start: () => () => true})}));
  vi.mock('../../../i18n', async original => ({
 diff --git a/src/features/policies/group/useGroupDialog.ts b/src/features/policies/group/useGroupDialog.ts
-index e3e35757..91f602e5 100644
+index e3e35757..37f90ecc 100644
 --- a/src/features/policies/group/useGroupDialog.ts
 +++ b/src/features/policies/group/useGroupDialog.ts
 @@ -21,6 +21,7 @@ import {
@@ -1846,7 +2083,15 @@ index e3e35757..91f602e5 100644
    retainedIncludes,
    advancedFilter,
    editMembership,
-@@ -136,7 +137,10 @@ export type GroupDialogView = {
+@@ -105,6 +106,7 @@ export type GroupDialogView = {
+     setVia: (id: string) => void;
+     setExit: (id: string) => void;
+     error: string | null;
++    notice: string | null;
+   } | null;
+   invalid: boolean;
+   filters: Array<{
+@@ -136,7 +138,10 @@ export type GroupDialogView = {
      addRow: () => void;
    }>;
    includes: {
@@ -1858,7 +2103,7 @@ index e3e35757..91f602e5 100644
      nodeSummary: string;
      groupSummary: string;
      selected: Record<IncludeKind, string[]>;
-@@ -150,7 +154,8 @@ export type GroupDialogView = {
+@@ -150,7 +155,8 @@ export type GroupDialogView = {
      showScopeRegionToSub: boolean;
      changeScopeRegionToSub: (value: boolean) => void;
      advanced: boolean;
@@ -1868,7 +2113,122 @@ index e3e35757..91f602e5 100644
      stillIn: string;
    };
    // The default member and final outbound pickers under the filters, each only when the group offers it.
-@@ -526,89 +531,125 @@ export function useGroupDialog(input: Input): GroupDialogView {
+@@ -271,15 +277,77 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const members = draft && manualPolicy(draft.policy) ? draftMembers(filters, nodes, t) : creating ? [] : context.members;
+   const groupName = creating ? (draft?.name.trim() ?? '') : (draft?.name ?? '');
+   const excluded = finalExcluded(groupName, context.outbounds.links);
++  const groupEntriesByName = useMemo(() => {
++    const map = new Map<string, GroupEntry>();
++    for (const src of config.data?.sources ?? []) {
++      for (const item of readGroupEntries(src.content)) {
++        if (!map.has(item.name)) map.set(item.name, item);
++      }
++    }
++    return map;
++  }, [config.data]);
++  const candidateNodesOf = useMemo(() => {
++    return (target: string | null): Set<string> => {
++      const result = new Set<string>();
++      if (!target) return result;
++      const visited = new Set<string>();
++      const walk = (item: string) => {
++        if (visited.has(item)) return;
++        visited.add(item);
++        if (nodes.some(n => n.name === item)) {
++          result.add(item);
++          return;
++        }
++        const gEntry = groupEntriesByName.get(item);
++        if (!gEntry) return;
++        const d = routeValue(gEntry.dialer ?? null);
++        const l = routeValue(gEntry.landing ?? null);
++        if (d) walk(d);
++        if (l) {
++          walk(l);
++        } else {
++          for (const member of draftMembers(gEntry.filters, nodes, t)) result.add(member.name);
++        }
++      };
++      walk(target);
++      return result;
++    };
++  }, [groupEntriesByName, nodes, t]);
++  const legacyChain = !creating && !!entry?.dialer && !entry?.landing && entry.filters.length > 0;
++  const chainOverlap = useMemo(() => {
++    if (!draft?.chainEnabled || !draft.dialer || !draft.landing) return {impossible: false, partial: false};
++    const front = candidateNodesOf(draft.dialer);
++    const exit = candidateNodesOf(draft.landing);
++    if (!front.size || !exit.size) return {impossible: false, partial: false};
++    let hasDistinct = false;
++    let hasOverlap = false;
++    for (const f of front) {
++      if (exit.has(f)) hasOverlap = true;
++      for (const e of exit) {
++        if (f !== e) {
++          hasDistinct = true;
++          break;
++        }
++      }
++    }
++    return {impossible: !hasDistinct, partial: hasDistinct && hasOverlap};
++  }, [draft?.chainEnabled, draft?.dialer, draft?.landing, candidateNodesOf]);
+   const chainError = draft?.chainEnabled
+     ? !draft.dialer || !draft.landing
+       ? t('chain.chooseBoth')
+-      : draft.dialer === draft.landing || excluded.has(draft.dialer) || excluded.has(draft.landing)
++      : draft.dialer === draft.landing || excluded.has(draft.dialer) || excluded.has(draft.landing) || chainOverlap.impossible
+         ? t('chain.cycle')
+         : !nodes.some(node => node.name === draft.landing) && !context.outbounds.groups.includes(draft.landing)
+           ? t('chain.exitMissing')
+           : null
+     : null;
++  const chainNotice = draft?.chainEnabled
++    ? legacyChain && !draft.landing
++      ? t('chain.legacyNotice')
++      : chainOverlap.partial
++        ? t('chain.overlapNotice')
++        : null
++    : null;
+   const isFixedPolicy = !!draft && !draft.chainEnabled && fixedPolicyIndex(draft.policy) !== null;
+   const fixedIndexTrimmed = draft?.fixedIndex.trim() ?? '';
+   const fixedIndexValid = /^\d+$/.test(fixedIndexTrimmed) && Number.isSafeInteger(Number(fixedIndexTrimmed));
+@@ -473,8 +541,11 @@ export function useGroupDialog(input: Input): GroupDialogView {
+                 ...section,
+                 items: section.items.filter(
+                   item =>
+-                    item.id === 'none' ||
+-                    (section.id !== 'builtin' && routeChoiceValue(item.id) !== draft.landing && !excluded.has(routeChoiceValue(item.id) ?? ''))
++                    (item.id === 'none' && draft.dialer === null) ||
++                    (item.id !== 'none' &&
++                      section.id !== 'builtin' &&
++                      routeChoiceValue(item.id) !== draft.landing &&
++                      !excluded.has(routeChoiceValue(item.id) ?? ''))
+                 )
+               }))
+               .filter(section => section.items.length > 0),
+@@ -483,14 +554,18 @@ export function useGroupDialog(input: Input): GroupDialogView {
+                 ...section,
+                 items: section.items.filter(
+                   item =>
+-                    item.id === 'none' ||
+-                    (section.id !== 'builtin' && routeChoiceValue(item.id) !== draft.dialer && !excluded.has(routeChoiceValue(item.id) ?? ''))
++                    (item.id === 'none' && draft.landing === null) ||
++                    (item.id !== 'none' &&
++                      section.id !== 'builtin' &&
++                      routeChoiceValue(item.id) !== draft.dialer &&
++                      !excluded.has(routeChoiceValue(item.id) ?? ''))
+                 )
+               }))
+               .filter(section => section.items.length > 0),
+             setVia: id => edit(prev => ({...prev, dialer: routeChoiceValue(id)})),
+             setExit: id => edit(prev => ({...prev, landing: routeChoiceValue(id)})),
+-            error: tried || draft.dialer || draft.landing ? chainError : null
++            error: tried || draft.dialer || draft.landing ? chainError : null,
++            notice: chainNotice
+           }
+         : null,
+     invalid,
+@@ -526,89 +601,125 @@ export function useGroupDialog(input: Input): GroupDialogView {
          addRow: () => update(item => ({...item, rows: [...item.rows!, newGroupCondition()]}))
        };
      }),
@@ -2142,6 +2502,40 @@ index 89b627ec..14b07f33 100644
      handoff,
      handoffPromptGroup,
      closeHandoffPrompt: () => setHandoffPromptGroup(null)
+diff --git a/src/features/policies/usePolicyGroup.ts b/src/features/policies/usePolicyGroup.ts
+index 3b620dfb..c76d1478 100644
+--- a/src/features/policies/usePolicyGroup.ts
++++ b/src/features/policies/usePolicyGroup.ts
+@@ -165,6 +165,17 @@ export function usePolicyGroup(input: PolicyGroupInput) {
+   const probe = (options?: ProbeOptions) =>
+     void control.probe(options).then(result => {
+       if (result && g) {
++        if (g['x-lemonvpn-chain']) {
++          const first = foldFamilies(result.results);
++          const text =
++            first?.state === 'healthy' && first.latency_ms != null
++              ? `${Math.round(first.latency_ms)} ms`
++              : first?.state === 'healthy'
++                ? t('chain.configReady')
++                : first?.error || t('chain.probeFailed');
++          toast(probeLevel(first), t('ui.valuePair', {label: g.name, value: text}));
++          return;
++        }
+         const summary = probeSummary(result);
+         toast(
+           probeLevel(foldFamilies(result.results)),
+@@ -265,7 +276,10 @@ export function usePolicyGroup(input: PolicyGroupInput) {
+     // A blocked edit links the requirements for editing groups.
+     actionsLink: source.writable && !source.busy && edit.tip ? featureLink(t, lang, 'group_edit') : undefined,
+     untestedHelp: untestedHelp(card?.untested ?? null, !!control.canProbe, t),
+-    probeText: t(control.busy === 'probe' ? 'policy.probing' : 'policy.probeAll'),
++    probeText: g?.['x-lemonvpn-chain']
++      ? t(control.busy === 'probe' ? 'chain.probing' : 'chain.probe')
++      : t(control.busy === 'probe' ? 'policy.probing' : 'policy.probeAll'),
++    canProbe: !!control.canProbe,
+     probe,
+     canProbeOptions: control.probeChoices.length > 0,
+     openProbeOptions: () => setProbeOptionsOpen(true),
 diff --git a/src/features/rules/RuleDispatch.tsx b/src/features/rules/RuleDispatch.tsx
 new file mode 100644
 index 00000000..2e455c3b
@@ -2983,6 +3377,39 @@ index e4cbbea8..58e4e789 100644
        ? t('rule.ipAutoDetected')
        : ['domain', 'qnameFull'].includes(kind)
        ? t('rule.fullDomainScope')
+diff --git a/src/features/shared/ChainFlowPanel.tsx b/src/features/shared/ChainFlowPanel.tsx
+index 842d3820..9d4afc19 100644
+--- a/src/features/shared/ChainFlowPanel.tsx
++++ b/src/features/shared/ChainFlowPanel.tsx
+@@ -216,8 +216,11 @@ export function ChainFlowPanel({
+   const hops = view?.[1].hops ?? path.hops;
+   const rows = useMemo(() => view?.[1].rows.slice(0, compact ? 1 : 3) ?? [], [view, compact]);
+   const ready = live.fresh && live.measured;
+-  const moving = active && ready && path.ready && rows.some(row => row.upload + row.download > 0n);
+   const different = !!view && view[0] !== currentWire;
++  const moving = active && ready && (different || path.ready) && rows.some(row => row.upload + row.download > 0n);
++  const shownRows = view?.[1].rows ?? [];
++  const health = path.health;
++  const retrySec = health && health.retry_after_ms > 0 ? Math.max(1, Math.ceil(health.retry_after_ms / 1000)) : 0;
+   const endpoint = (reference: string | null | undefined, current: ProxyChainHop | undefined, label: string) => {
+     const group = groups.data?.find(group => group.name === reference);
+     return group ? (
+@@ -263,11 +266,13 @@ export function ChainFlowPanel({
+       </Toolbar>
+       {!compact && (
+         <div className="rp-chain-flow-stats">
+-          <span className="upload">↑ {formatRate(ready ? String(live.targets.reduce((total, row) => total + BigInt(row.uploadRate), 0n)) : null, locale)}</span>
++          <span className="upload">↑ {formatRate(ready ? String(shownRows.reduce((total, row) => total + BigInt(row.uploadRate), 0n)) : null, locale)}</span>
+           <span className="download">
+-            ↓ {formatRate(ready ? String(live.targets.reduce((total, row) => total + BigInt(row.downloadRate), 0n)) : null, locale)}
++            ↓ {formatRate(ready ? String(shownRows.reduce((total, row) => total + BigInt(row.downloadRate), 0n)) : null, locale)}
+           </span>
+           <Badge>{t('chain.connectionCount', {n: (network === 'tcp' ? live.data?.total_tcp : live.data?.total_udp) ?? 0})}</Badge>
++          {retrySec > 0 && <Badge>{t('chain.backoff', {n: retrySec})}</Badge>}
++          {health?.probe_state === 'healthy' && health.probe_latency_ms != null && <Badge>{Math.round(health.probe_latency_ms)} ms</Badge>}
+         </div>
+       )}
+       {(different || !hops.length) && (
 diff --git a/src/features/shared/modeView.ts b/src/features/shared/modeView.ts
 index 159559a2..97972545 100644
 --- a/src/features/shared/modeView.ts
@@ -4664,10 +5091,32 @@ index 608d7d51..05cae003 100644
      action.run('apply', async () => {
        if (!submitted || (submitted.mode === 'global' && !submitted.target)) return;
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
-index f56939d9..d59bf05c 100644
+index f56939d9..bd60391c 100644
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
-@@ -1055,6 +1055,35 @@
+@@ -174,6 +174,7 @@
+   "act.viewDetails": "View details",
+   "activity.dashboardTab": "Overview",
+   "chain.activityUnavailable": "Traffic data unavailable",
++  "chain.backoff": "Backoff {n}s",
+   "chain.chooseBoth": "Choose a front proxy and an exit proxy.",
+   "chain.chooseExit": "Choose an exit proxy",
+   "chain.chooseFront": "Choose a front proxy",
+@@ -231,6 +232,13 @@
+   "chain.trafficSampling": "Connection traffic · 1 s samples",
+   "chain.transferring": "Transferring",
+   "chain.unsupported": "This backend does not offer proxy chains.",
++  "chain.udpUnavailable": "UDP unavailable",
++  "chain.probe": "Test chain",
++  "chain.probing": "Testing…",
++  "chain.probeFailed": "Probe failed",
++  "chain.resolvedPath": "Active hops",
++  "chain.overlapNotice": "Front and exit share candidate nodes. Automatic groups avoid selecting the same node at runtime; avoid picking the same node manually.",
++  "chain.legacyNotice": "This legacy chain uses member filters for its exit. Pick an explicit exit proxy to migrate it.",
+   "chain.waitForTraffic": "Destinations appear when connections open.",
+   "cm.all": "All",
+   "cm.byWord": "By word",
+@@ -1055,6 +1063,35 @@
    "group.create": "Create",
    "group.customExpression": "Custom expression",
    "group.everyNode": "Includes every node",
@@ -4703,7 +5152,7 @@ index f56939d9..d59bf05c 100644
    "group.filterAnd": "AND",
    "group.filterKind.nameExact": "Exact names",
    "group.filterKind.nameKeyword": "Name keyword",
-@@ -1067,12 +1096,12 @@
+@@ -1067,12 +1104,12 @@
    "group.filterValuesInvalid": "Enter valid values; quote commas and escape backslashes inside quotes.",
    "group.groupName": "Group name",
    "group.groupNameHint": "Letters (including Chinese), digits, underscores, periods and hyphens.",
@@ -4718,7 +5167,7 @@ index f56939d9..d59bf05c 100644
    "group.newGroup": "New group",
    "group.policy": "Selection policy",
    "group.policy.fallbackHint": "Uses the first healthy node in order, fails over on stalls or errors, and fails back when recovered",
-@@ -1120,12 +1149,12 @@
+@@ -1120,12 +1157,12 @@
    "hint.connections": "Live connections, grouped by device",
    "hint.dns": "Name resolution and cache contents",
    "hint.events": "Backend state changes",
@@ -4733,7 +5182,7 @@ index f56939d9..d59bf05c 100644
    "hub.routing": "Routing",
    "hub.traffic": "Monitor",
    "ip.lookupNote": "Opens the site you pick in a new tab and sends it this address.",
-@@ -1728,8 +1757,8 @@
+@@ -1728,8 +1765,8 @@
    "policy.byName": "By name",
    "policy.cfg.checkInterval": "Check interval",
    "policy.cfg.checkUrl": "Check URL",
@@ -4744,7 +5193,7 @@ index f56939d9..d59bf05c 100644
    "policy.cfg.idleTimeout": "Idle timeout",
    "policy.cfg.interruptConnections": "Interrupt connections on switch",
    "policy.cfg.tolerance": "Tolerance",
-@@ -1741,7 +1770,7 @@
+@@ -1741,7 +1778,7 @@
    "policy.checkUrlHelp": "An http or https URL the backend requests through each member. Leave empty to use the global check URL.",
    "policy.checkUrlInvalid": "Enter an http or https URL with a host, up to 2048 bytes, without a user name, whitespace or commas.",
    "policy.current": "Current",
@@ -4753,7 +5202,7 @@ index f56939d9..d59bf05c 100644
    "policy.down": "{n} unavailable",
    "policy.edit": "Edit group",
    "policy.editAmbiguous": "This group is defined more than once in the configuration, so it cannot be edited here",
-@@ -1756,7 +1785,7 @@
+@@ -1756,7 +1793,7 @@
    "policy.empty": "No groups",
    "policy.filter": "Filter nodes",
    "policy.filterN": "Filter {n}",
@@ -4762,7 +5211,7 @@ index f56939d9..d59bf05c 100644
    "policy.groupRemoved": "This group was removed. The changes were not saved.",
    "policy.healthy": "{n} available",
    "policy.idleTimeoutHelp": "Seconds of inactivity before the group becomes idle. Leave empty to use the default.",
-@@ -3023,5 +3052,112 @@
+@@ -3023,5 +3060,112 @@
    "rr.poolFailover": "Failover pool",
    "rr.poolFailoverNone": "No failover",
    "rr.poolFailoverHint": "Use this pool if every upstream fails. NXDOMAIN does not trigger failover.",
@@ -4877,10 +5326,32 @@ index f56939d9..d59bf05c 100644
 +  "dispatch.noFilterMatch": "No matching dispatch items."
  }
 diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
-index 65189582..0e2c9005 100644
+index 65189582..8d134501 100644
 --- a/src/i18n/locales/zh-CN.json
 +++ b/src/i18n/locales/zh-CN.json
-@@ -947,6 +947,35 @@
+@@ -168,6 +168,7 @@
+   "act.viewDetails": "查看详情",
+   "activity.dashboardTab": "概览",
+   "chain.activityUnavailable": "流量数据不可用",
++  "chain.backoff": "退避 {n}s",
+   "chain.chooseBoth": "请选择前置代理和落地代理。",
+   "chain.chooseExit": "请选择落地代理",
+   "chain.chooseFront": "请选择前置代理",
+@@ -225,6 +226,13 @@
+   "chain.trafficSampling": "连接流量采样 · 1 秒",
+   "chain.transferring": "传输中",
+   "chain.unsupported": "当前后端未提供链式代理能力。",
++  "chain.udpUnavailable": "UDP 受限",
++  "chain.probe": "测试链路",
++  "chain.probing": "测试中…",
++  "chain.probeFailed": "探测失败",
++  "chain.resolvedPath": "当前节点",
++  "chain.overlapNotice": "前置与落地包含重叠节点；自动组会在运行时自动避开相同节点，手动组请注意不要选择同一节点。",
++  "chain.legacyNotice": "该链路沿用旧版成员筛选作为落地，未单独指定落地出站；请选择落地代理完成迁移。",
+   "chain.waitForTraffic": "有流量时显示访问目标。",
+   "cm.all": "全部",
+   "cm.byWord": "整词",
+@@ -947,6 +955,35 @@
    "group.create": "创建",
    "group.customExpression": "自定义表达式",
    "group.everyNode": "包含所有节点",
@@ -4916,7 +5387,7 @@ index 65189582..0e2c9005 100644
    "group.filterAnd": "AND",
    "group.filterKind.nameExact": "完整名称",
    "group.filterKind.nameKeyword": "名称关键字",
-@@ -959,11 +988,11 @@
+@@ -959,11 +996,11 @@
    "group.filterValuesInvalid": "请输入有效值；引号内的反斜线须转义。",
    "group.groupName": "组名称",
    "group.groupNameHint": "支持中文、英文字母、数字、下划线、句点和连字符。",
@@ -4931,7 +5402,7 @@ index 65189582..0e2c9005 100644
    "group.policy.fallbackHint": "按成员顺序使用首个健康节点，卡顿或失效时顺延，恢复后自动回切",
    "group.policy.fastestHint": "优先选择近期平均延迟最低的节点，卡顿或断流时自动避让（推荐）",
    "group.policy.manualHint": "在策略页选择节点",
-@@ -1003,12 +1032,12 @@
+@@ -1003,12 +1040,12 @@
    "hint.connections": "当前的连接，按设备分组",
    "hint.dns": "域名解析与缓存内容",
    "hint.events": "后端状态变更记录",
@@ -4946,7 +5417,7 @@ index 65189582..0e2c9005 100644
    "hub.routing": "路由",
    "hub.traffic": "观测",
    "ip.lookupNote": "所选网站会在新标签页打开，此地址会发送给该网站。",
-@@ -1560,8 +1589,8 @@
+@@ -1560,8 +1597,8 @@
    "policy.byName": "按名称",
    "policy.cfg.checkInterval": "检测间隔",
    "policy.cfg.checkUrl": "检测网址",
@@ -4957,7 +5428,7 @@ index 65189582..0e2c9005 100644
    "policy.cfg.idleTimeout": "空闲超时",
    "policy.cfg.interruptConnections": "切换时中断连接",
    "policy.cfg.tolerance": "容忍差值",
-@@ -1573,7 +1602,7 @@
+@@ -1573,7 +1610,7 @@
    "policy.checkUrlHelp": "后端经由各成员请求的 http 或 https 网址。留空则使用全局检测网址。",
    "policy.checkUrlInvalid": "请输入含主机名的 http 或 https 网址，长度不超过 2048 字节，且不含用户名、空白或逗号。",
    "policy.current": "当前",
@@ -4966,7 +5437,7 @@ index 65189582..0e2c9005 100644
    "policy.down": "{n} 个不可用",
    "policy.edit": "编辑组",
    "policy.editAmbiguous": "此组在配置中有多处定义，无法在此编辑",
-@@ -1588,7 +1617,7 @@
+@@ -1588,7 +1625,7 @@
    "policy.empty": "暂无组",
    "policy.filter": "筛选节点",
    "policy.filterN": "筛选 {n}",
@@ -4975,7 +5446,7 @@ index 65189582..0e2c9005 100644
    "policy.groupRemoved": "此组已被移除，修改未保存。",
    "policy.healthy": "{n} 个可用",
    "policy.idleTimeoutHelp": "组连续无活动达到此秒数后视为空闲。留空使用默认值。",
-@@ -2804,5 +2833,112 @@
+@@ -2804,5 +2841,112 @@
    "rr.poolFailover": "故障回退",
    "rr.poolFailoverNone": "不使用备用池",
    "rr.poolFailoverHint": "全部上游失败时转到备用池；NXDOMAIN 不回退。",
@@ -5090,10 +5561,32 @@ index 65189582..0e2c9005 100644
 +  "dispatch.noFilterMatch": "没有匹配当前筛选条件的分流项。"
  }
 diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
-index 95f1ea49..977a3155 100644
+index 95f1ea49..ae685a83 100644
 --- a/src/i18n/locales/zh-TW.json
 +++ b/src/i18n/locales/zh-TW.json
-@@ -856,6 +856,35 @@
+@@ -77,6 +77,7 @@
+   "act.viewDetails": "檢視詳情",
+   "activity.dashboardTab": "概覽",
+   "chain.activityUnavailable": "流量資料無法取得",
++  "chain.backoff": "退避 {n}s",
+   "chain.chooseBoth": "請選擇前置代理和落地代理。",
+   "chain.chooseExit": "請選擇落地代理",
+   "chain.chooseFront": "請選擇前置代理",
+@@ -134,6 +135,13 @@
+   "chain.trafficSampling": "連線流量採樣 · 1 秒",
+   "chain.transferring": "傳輸中",
+   "chain.unsupported": "目前後端未提供鏈式代理功能。",
++  "chain.udpUnavailable": "UDP 受限",
++  "chain.probe": "測試鏈路",
++  "chain.probing": "測試中…",
++  "chain.probeFailed": "探測失敗",
++  "chain.resolvedPath": "目前節點",
++  "chain.overlapNotice": "前置與落地包含重疊節點；自動組會在執行時自動避開相同節點，手動組請注意不要選擇同一節點。",
++  "chain.legacyNotice": "該鏈路沿用舊版成員篩選作為落地，未單獨指定落地出站；請選擇落地代理完成遷移。",
+   "chain.waitForTraffic": "有流量時顯示存取目標。",
+   "cm.all": "全部",
+   "cm.byWord": "整字",
+@@ -856,6 +864,35 @@
    "group.create": "建立",
    "group.customExpression": "自訂運算式",
    "group.everyNode": "包含所有節點",
@@ -5129,7 +5622,7 @@ index 95f1ea49..977a3155 100644
    "group.filterAnd": "AND",
    "group.filterKind.nameExact": "完整名稱",
    "group.filterKind.nameKeyword": "名稱關鍵字",
-@@ -868,11 +897,11 @@
+@@ -868,11 +905,11 @@
    "group.filterValuesInvalid": "請輸入有效值；引號內的反斜線須跳脫。",
    "group.groupName": "群組名稱",
    "group.groupNameHint": "只能使用英文字母、數字、底線、句點與連字號。",
@@ -5144,7 +5637,7 @@ index 95f1ea49..977a3155 100644
    "group.policy.fallbackHint": "依成員順序使用首個健康節點，卡頓或失效時順延，恢復後自動回切",
    "group.policy.fastestHint": "優先選用近期平均延遲最低的節點，卡頓或斷流時自動避讓（建議）",
    "group.policy.fixedHint": "一律使用成員清單中指定序號的節點（從 0 開始，預設第 0 個）",
-@@ -952,12 +981,12 @@
+@@ -952,12 +989,12 @@
    "hint.connections": "目前的連線，依裝置分組",
    "hint.dns": "網域解析與快取內容",
    "hint.events": "後端狀態變更記錄",
@@ -5159,7 +5652,7 @@ index 95f1ea49..977a3155 100644
    "hub.routing": "路由",
    "hub.traffic": "觀測",
    "ip.lookupNote": "所選網站會在新分頁開啟，這個位址會送給該網站。",
-@@ -1541,8 +1570,8 @@
+@@ -1541,8 +1578,8 @@
    "policy.byName": "依名稱",
    "policy.cfg.checkInterval": "檢測間隔",
    "policy.cfg.checkUrl": "檢測網址",
@@ -5170,7 +5663,7 @@ index 95f1ea49..977a3155 100644
    "policy.cfg.idleTimeout": "閒置逾時",
    "policy.cfg.interruptConnections": "切換時中斷連線",
    "policy.cfg.tolerance": "容忍差值",
-@@ -1554,7 +1583,7 @@
+@@ -1554,7 +1591,7 @@
    "policy.checkUrlHelp": "後端經由各成員請求的 http 或 https 網址。留空則使用全域檢測網址。",
    "policy.checkUrlInvalid": "請輸入含主機名稱的 http 或 https 網址，長度不超過 2048 位元組，且不含使用者名稱、空白或逗號。",
    "policy.current": "目前",
@@ -5179,7 +5672,7 @@ index 95f1ea49..977a3155 100644
    "policy.degraded.badge": "降權",
    "policy.degraded.cooldown": "{reason} · 冷卻 {n}s",
    "policy.degraded.dialFailed": "撥號失敗",
-@@ -1579,7 +1608,7 @@
+@@ -1579,7 +1616,7 @@
    "policy.empty": "沒有群組",
    "policy.filter": "篩選節點",
    "policy.filterN": "篩選 {n}",
@@ -5188,7 +5681,7 @@ index 95f1ea49..977a3155 100644
    "policy.groupRemoved": "此群組已被移除，修改未儲存。",
    "policy.healthy": "{n} 個可用",
    "policy.idleTimeoutHelp": "群組連續無活動達此秒數後視為閒置。留空使用預設值。",
-@@ -2771,5 +2800,112 @@
+@@ -2771,5 +2808,112 @@
    "widgets.up": "上移",
    "wordmark.gradient": "漸層",
    "wordmark.plain": "純色",
@@ -5377,6 +5870,59 @@ index adbdb0e7..bf5310c4 100644
              </div>
            }
          />
+diff --git a/src/store/groups.ts b/src/store/groups.ts
+index b42d652a..9660ad82 100644
+--- a/src/store/groups.ts
++++ b/src/store/groups.ts
+@@ -22,11 +22,12 @@ export async function probeGroup(
+   const limits = capabilities.resources.probes.limits;
+   if (!request || !limits || request.transport.some(transport => !group.capabilities.probe_transports.includes(transport)))
+     throw new LocalError('ui.probeUnsupported');
++  const isChain = !!group['x-lemonvpn-chain'];
+   const dimensions = request.transport.length * (request.ip_version === 'any' ? 2 : 1);
+   const size = Math.min(limits.max_members_per_job, Math.floor(limits.max_results_per_job / dimensions));
+-  if (size < 1 || !group.members.length) throw new LocalError('ui.probeUnsupported');
++  if (size < 1 || (!isChain && !group.members.length)) throw new LocalError('ui.probeUnsupported');
+   // honk cannot filter descendant IDs; flat groups can use direct IDs for the same leaves.
+-  if (request.members === 'leaves' && (group.members.length <= size || group.members.some(member => member.kind === 'group')))
++  if (isChain || (request.members === 'leaves' && (group.members.length <= size || group.members.some(member => member.kind === 'group'))))
+     return finished(await settle(api, await api.startProbe(request, signal), signal), 'probe');
+   let result: ProbeResult | undefined;
+   try {
+@@ -137,14 +138,18 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
+     },
+     {enabled: nested, paused}
+   );
++  const isChain = !!resource.data?.['x-lemonvpn-chain'];
++  const chainProbeOffered = (capabilities?.extensions?.['x-proxy-chain'] as {probe?: boolean} | undefined)?.probe === true;
+   const protocols = useMemo(
+     () =>
+-      resource.data && nodes
+-        ? ((nested && leaves) || resource.data.members.filter(member => member.kind === 'node').map(member => member.id)).map(
+-            id => nodeIndex(nodes).get(id)?.protocol ?? null
+-          )
+-        : [null],
+-    [resource.data, nodes, nested, leaves]
++      isChain
++        ? undefined
++        : resource.data && nodes
++          ? ((nested && leaves) || resource.data.members.filter(member => member.kind === 'node').map(member => member.id)).map(
++              id => nodeIndex(nodes).get(id)?.protocol ?? null
++            )
++          : [null],
++    [isChain, resource.data, nodes, nested, leaves]
+   );
+   const request = optionsProbe(capabilities, {type: 'group', group_id: id}, stored, resource.data, protocols, network);
+   const limits = capabilities?.resources.probes.limits;
+@@ -153,7 +158,7 @@ export function useGroupControl(id: string, refetchGroups: () => unknown, refetc
+     !!limits &&
+     limits.max_members_per_job > 0 &&
+     limits.max_results_per_job >= request.transport.length * (request.ip_version === 'any' ? 2 : 1) &&
+-    !!resource.data?.members.length &&
++    (isChain ? chainProbeOffered : !!resource.data?.members.length) &&
+     request.transport.every(transport => resource.data!.capabilities.probe_transports.includes(transport));
+   const patch = useCallback(
+     (ops: JsonPatch) =>
 diff --git a/src/ui/ResourceFields.tsx b/src/ui/ResourceFields.tsx
 index 657e180f..81a40cd4 100644
 --- a/src/ui/ResourceFields.tsx
@@ -5654,6 +6200,41 @@ index 284ca5d5..3474baef 100644
 +  grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
    gap: var(--rp-space-4);
    outline: none;
+ }
+diff --git a/src/ui/styles/chain-activity.css b/src/ui/styles/chain-activity.css
+index 2b6a612f..7554b080 100644
+--- a/src/ui/styles/chain-activity.css
++++ b/src/ui/styles/chain-activity.css
+@@ -248,6 +248,30 @@
+   color: var(--rp-subtle-text);
+   overflow-wrap: anywhere;
+ }
++.rp-chain-summary-box {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++.rp-chain-resolved-line {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 6px;
++  font-size: var(--rp-text-xs);
++  color: var(--rp-muted-text);
++  overflow-wrap: anywhere;
++}
++.rp-chain-resolved-line strong {
++  color: var(--rp-text);
++  font-weight: 500;
++}
++.rp-chain-error-note {
++  margin: 0;
++  font-size: var(--rp-text-xs);
++  color: var(--rp-negative);
++  overflow-wrap: anywhere;
++}
+ .rp-chain-flow-panel[data-compact] {
+   gap: 8px;
  }
 diff --git a/src/ui/styles/charts.css b/src/ui/styles/charts.css
 index f3934899..ed55b3f9 100644

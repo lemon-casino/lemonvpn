@@ -1281,15 +1281,59 @@ fn recheck_connection(config: &Config, input: RoutingInput<'_>) -> Option<Decisi
     Some(decision_for_rule(config, &config.fallback, &input, false))
 }
 
+fn warn_chain_resolution_failed(group_name: &str, network: &str) {
+    static LAST_WARN: OnceLock<Mutex<std::collections::HashMap<(String, String), std::time::Instant>>> =
+        OnceLock::new();
+    let now = std::time::Instant::now();
+    let key = (group_name.to_owned(), network.to_owned());
+    let should_log = {
+        let mut map = LAST_WARN
+            .get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ok = map
+            .get(&key)
+            .is_none_or(|prev| now.saturating_duration_since(*prev) >= std::time::Duration::from_secs(30));
+        if ok {
+            map.insert(key, now);
+            if map.len() > 128 {
+                map.retain(|_, ts| now.saturating_duration_since(*ts) < std::time::Duration::from_secs(300));
+            }
+        }
+        ok
+    };
+    if should_log {
+        crate::logs::warn(
+            "engine::proxy_chain",
+            "链式代理未能解析出可用节点，已阻断本次连接（不会回退直连）。",
+            Some(crate::logs::fields(&[
+                ("group", group_name),
+                ("network", network),
+            ])),
+        );
+    }
+}
+
 fn decision_for_rule(config:&Config,rule:&Rule,input:&RoutingInput<'_>,advance:bool)->Decision {
-    let (target, chain, dependencies) = resolve_outbound_for(
+    let (target, chain, dependencies) = match resolve_outbound_for(
         config,
         &rule.outbound,
         &mut Vec::new(),
         input.network,
         advance,
-    )
-    .unwrap_or((Target::Block, Vec::new(), vec![rule.outbound.clone()]));
+    ) {
+        Some(resolved) => resolved,
+        None => {
+            if config
+                .groups
+                .iter()
+                .any(|g| g.name == rule.outbound && g.dialer.is_some())
+            {
+                warn_chain_resolution_failed(&rule.outbound, input.network);
+            }
+            (Target::Block, Vec::new(), vec![rule.outbound.clone()])
+        }
+    };
     Decision {
         epoch: crate::connections::route_epoch_for(&dependencies, input.network),
         answer_ips: input.answer_ips.into(),
@@ -1304,6 +1348,15 @@ fn decision_for_rule(config:&Config,rule:&Rule,input:&RoutingInput<'_>,advance:b
     }
 }
 
+fn group_is_auto_failover(config: &Config, name: &str, network: &str) -> bool {
+    let Some(group) = config.groups.iter().find(|g| g.name == name) else {
+        return false;
+    };
+    group.dialer.is_none()
+        && group.policy.automatic()
+        && crate::control::selection_override_for(&group.name, network).is_none()
+}
+
 fn resolve_outbound_for(
     config: &Config,
     name: &str,
@@ -1311,12 +1364,26 @@ fn resolve_outbound_for(
     network: &str,
     advance: bool,
 ) -> Option<(Target, Vec<String>, Vec<String>)> {
+    resolve_outbound_inner(config, name, visiting, network, advance, &HashSet::new())
+}
+
+fn resolve_outbound_inner(
+    config: &Config,
+    name: &str,
+    visiting: &mut Vec<String>,
+    network: &str,
+    advance: bool,
+    excluded: &HashSet<String>,
+) -> Option<(Target, Vec<String>, Vec<String>)> {
     match name {
         "direct" => return Some((Target::Direct, Vec::new(), Vec::new())),
         "block" => return Some((Target::Block, Vec::new(), Vec::new())),
         _ => {}
     }
     if let Some(node) = config.nodes.iter().find(|node| node.name == name) {
+        if excluded.contains(&node.name) {
+            return None;
+        }
         return Some((
             Target::Node(Box::new(node.clone())),
             vec![node.name.clone()],
@@ -1328,51 +1395,170 @@ fn resolve_outbound_for(
         return None;
     }
     visiting.push(name.to_owned());
-    let selected = select_member_for(group, config, network, advance);
-    let result = if group.dialer.is_some() && group.landing.is_some() {
-        resolve_outbound_for(
-            config,
-            group.landing.as_deref()?,
-            visiting,
-            network,
-            advance,
-        )
+    let result = if let Some(via) = &group.dialer {
+        resolve_chain_group(config, group, via, visiting, network, advance, excluded)
     } else {
-        match selected {
-            Some(member) => resolve_outbound_for(config, &member, visiting, network, advance),
+        let selected = select_member_for_excluding(group, config, network, advance, excluded);
+        let resolved = match selected {
+            Some(member) => {
+                resolve_outbound_inner(config, &member, visiting, network, advance, excluded)
+            }
             None => group.final_outbound.as_deref().and_then(|fallback| {
-                resolve_outbound_for(config, fallback, visiting, network, advance)
+                resolve_outbound_inner(config, fallback, visiting, network, advance, excluded)
             }),
-        }
-    };
-    let result = result.and_then(|(target, path, mut dependencies)| {
-        dependencies.insert(0, group.name.clone());
-        let Some(via) = &group.dialer else {
-            return Some((target, path, dependencies));
         };
-        let (front, _, front_dependencies) =
-            resolve_outbound_for(config, via, visiting, network, advance)?;
-        let mut nodes = target_nodes(front)?;
-        let front_len = nodes.len();
-        nodes.extend(target_nodes(target)?);
-        if nodes.len() > 8
-            || nodes
-                .iter()
-                .enumerate()
-                .any(|(i, node)| nodes[..i].iter().any(|seen| seen.name == node.name))
-        {
-            return None;
-        }
-        let exit_dependencies = dependencies.split_off(1);
-        dependencies.extend(front_dependencies);
-        dependencies.extend(exit_dependencies);
-        let mut seen = HashSet::new();
-        dependencies.retain(|name| seen.insert(name.clone()));
-        let path = nodes.iter().map(|node| node.name.clone()).collect();
-        Some((Target::Chain { nodes, front_len }, path, dependencies))
-    });
+        resolved.map(|(target, path, mut dependencies)| {
+            dependencies.insert(0, group.name.clone());
+            (target, path, dependencies)
+        })
+    };
     visiting.pop();
     result
+}
+
+fn resolve_chain_group(
+    config: &Config,
+    group: &Group,
+    via: &str,
+    visiting: &mut Vec<String>,
+    network: &str,
+    advance: bool,
+    outer_excluded: &HashSet<String>,
+) -> Option<(Target, Vec<String>, Vec<String>)> {
+    const MAX_EXIT_ATTEMPTS: usize = 4;
+    const MAX_FRONT_ATTEMPTS: usize = 8;
+
+    let mut excluded_exit = outer_excluded.clone();
+    let mut best_backed_off: Option<(Target, Vec<String>, Vec<String>)> = None;
+    let mut best_any: Option<(Target, Vec<String>, Vec<String>)> = None;
+
+    for _ in 0..MAX_EXIT_ATTEMPTS {
+        let exit_resolved = if let Some(landing) = group.landing.as_deref() {
+            resolve_outbound_inner(config, landing, visiting, network, advance, &excluded_exit)
+        } else {
+            let selected =
+                select_member_for_excluding(group, config, network, advance, &excluded_exit);
+            match selected {
+                Some(member) => resolve_outbound_inner(
+                    config,
+                    &member,
+                    visiting,
+                    network,
+                    advance,
+                    &excluded_exit,
+                ),
+                None => group.final_outbound.as_deref().and_then(|fallback| {
+                    resolve_outbound_inner(
+                        config,
+                        fallback,
+                        visiting,
+                        network,
+                        advance,
+                        &excluded_exit,
+                    )
+                }),
+            }
+        };
+        let Some((exit_target, _, exit_dependencies)) = exit_resolved else {
+            break;
+        };
+        let Some(exit_nodes) = target_nodes(exit_target) else {
+            break;
+        };
+        if exit_nodes.is_empty() || exit_nodes.len() >= 8 {
+            break;
+        }
+
+        // Choose front hop on the transport actually required by the exit hop(s)
+        // (e.g. UDP for Hysteria2/TUIC/WireGuard exit even on TCP traffic, or TCP
+        // for VLESS/VMess/Trojan exit even on UDP traffic).
+        let front_network = crate::compat::front_network_for_exit(&exit_nodes, network);
+        let mut excluded_front = outer_excluded.clone();
+        for node in &exit_nodes {
+            excluded_front.insert(node.name.clone());
+        }
+        let front_auto = group_is_auto_failover(config, via, front_network);
+
+        for _ in 0..MAX_FRONT_ATTEMPTS {
+            let Some((front_target, _, front_dependencies)) = resolve_outbound_inner(
+                config,
+                via,
+                visiting,
+                front_network,
+                advance,
+                &excluded_front,
+            ) else {
+                break;
+            };
+            let Some(mut nodes) = target_nodes(front_target) else {
+                break;
+            };
+            let front_len = nodes.len();
+            nodes.extend(exit_nodes.iter().cloned());
+            let has_dup = nodes.len() > 8
+                || nodes
+                    .iter()
+                    .enumerate()
+                    .any(|(i, node)| nodes[..i].iter().any(|seen| seen.name == node.name));
+            if has_dup {
+                if front_auto {
+                    if let Some(first_front) = nodes.first().map(|n| n.name.clone()) {
+                        if excluded_front.insert(first_front) {
+                            continue;
+                        }
+                    }
+                }
+                break;
+            }
+
+            let mut dependencies = Vec::with_capacity(
+                1 + front_dependencies.len() + exit_dependencies.len(),
+            );
+            dependencies.push(group.name.clone());
+            dependencies.extend(front_dependencies);
+            dependencies.extend(exit_dependencies.iter().cloned());
+            let mut seen = HashSet::new();
+            dependencies.retain(|name| seen.insert(name.clone()));
+            let path: Vec<String> = nodes.iter().map(|node| node.name.clone()).collect();
+
+            let transport_ok =
+                !crate::compat::available() || crate::compat::chain_error(&nodes, network).is_none();
+            let backed_off = crate::group_policy::is_chain_in_backoff(&nodes, network);
+            let front_leaf_name = nodes[front_len - 1].name.clone();
+            let candidate = (Target::Chain { nodes, front_len }, path, dependencies);
+
+            if transport_ok && !backed_off {
+                return Some(candidate);
+            }
+            if transport_ok {
+                if best_backed_off.is_none() {
+                    best_backed_off = Some(candidate);
+                }
+            } else if best_any.is_none() {
+                best_any = Some(candidate);
+            }
+
+            if front_auto && excluded_front.insert(front_leaf_name) {
+                continue;
+            }
+            break;
+        }
+
+        let exit_auto = group
+            .landing
+            .as_deref()
+            .map(|landing| group_is_auto_failover(config, landing, network))
+            .unwrap_or_else(|| {
+                group.policy.automatic()
+                    && crate::control::selection_override_for(&group.name, network).is_none()
+            });
+        if exit_auto && excluded_exit.insert(exit_nodes[0].name.clone()) {
+            continue;
+        }
+        break;
+    }
+
+    best_backed_off.or(best_any)
 }
 
 fn target_nodes(target: Target) -> Option<Vec<Node>> {
@@ -1392,6 +1578,15 @@ fn select_member_for(
     network: &str,
     advance: bool,
 ) -> Option<String> {
+    select_member_for_excluding(group, config, network, advance, &HashSet::new())
+}
+fn select_member_for_excluding(
+    group: &Group,
+    config: &Config,
+    network: &str,
+    advance: bool,
+    excluded: &HashSet<String>,
+) -> Option<String> {
     let members = &group.members;
     if members.is_empty() {
         return None;
@@ -1399,6 +1594,9 @@ fn select_member_for(
     // A pinned selection or manual choice from the API beats the policy.
     if let Some(name) = crate::control::selection_override_for(&group.name, network) {
         if members.contains(&name) {
+            if excluded.contains(&name) {
+                return None;
+            }
             return Some(name);
         }
     }
@@ -1406,11 +1604,25 @@ fn select_member_for(
         Policy::Selector => group
             .default
             .as_ref()
-            .filter(|name| members.contains(name))
+            .filter(|name| members.contains(name) && !excluded.contains(name.as_str()))
             .cloned()
-            .or_else(|| members.first().cloned()),
-        Policy::Fixed(index) => members.get(index).or_else(|| members.first()).cloned(),
-        _ => crate::group_policy::select(group, &config.nodes, network, advance),
+            .or_else(|| {
+                members
+                    .iter()
+                    .find(|name| !excluded.contains(name.as_str()))
+                    .cloned()
+            }),
+        Policy::Fixed(index) => members
+            .get(index)
+            .filter(|name| !excluded.contains(name.as_str()))
+            .cloned()
+            .or_else(|| {
+                members
+                    .iter()
+                    .find(|name| !excluded.contains(name.as_str()))
+                    .cloned()
+            }),
+        _ => crate::group_policy::select_excluding(group, &config.nodes, network, advance, excluded),
     }
     .filter(|name| matches!(name.as_str(), "direct"|"block") || config.nodes.iter().any(|node| &node.name == name) || config.groups.iter().any(|g| &g.name == name))
 }
@@ -1444,6 +1656,53 @@ pub fn group_snapshot(name: &str) -> Option<GroupSnapshot> {
         selected,
         selected_udp: select_member_for(group, &config, "udp", false),
     })
+}
+
+pub(crate) fn is_chain_group(id: &str) -> bool {
+    refresh();
+    let config = current();
+    let name = id.strip_prefix("group-").unwrap_or(id);
+    config
+        .groups
+        .iter()
+        .any(|group| group.name == name && group.dialer.is_some())
+}
+
+pub(crate) fn chain_probe_nodes(
+    id: &str,
+    network: &str,
+) -> Result<Vec<Node>, (u16, &'static str, String)> {
+    refresh();
+    let config = current();
+    let name = id.strip_prefix("group-").unwrap_or(id);
+    let group = config
+        .groups
+        .iter()
+        .find(|group| group.name == name)
+        .ok_or((404, "resource_not_found", "没有这个组".into()))?;
+    if group.dialer.is_none() {
+        return Err((422, "unsupported_value", "该组不是链式代理".into()));
+    }
+    let Some((Target::Chain { nodes, .. }, _, _)) =
+        resolve_outbound_for(&config, name, &mut Vec::new(), network, false)
+    else {
+        return Err((
+            422,
+            "unsupported_value",
+            proxy_chain::unresolved_reason(&config, group, network),
+        ));
+    };
+    if !crate::compat::available() {
+        return Err((
+            422,
+            "unsupported_value",
+            "缺少协议兼容内核，无法探测链式代理".into(),
+        ));
+    }
+    if let Some(error) = crate::compat::chain_error(&nodes, network) {
+        return Err((422, "unsupported_value", error));
+    }
+    Ok(nodes)
 }
 
 pub(crate) fn probe_group_nodes(
@@ -1555,7 +1814,7 @@ pub(crate) fn infrastructure_failure_for(
             crate::group_policy::relay_result_for_network(node, network, target_host, false);
         }
         if let Target::Chain { nodes, .. } = &decision.target {
-            crate::group_policy::chain_result(nodes, network, false);
+            crate::group_policy::chain_result_for_target(nodes, network, target_host, false);
         }
     }
 }
@@ -3935,6 +4194,84 @@ mod tests {
             true,
         );
         assert_eq!(lo_decision.outbound, "via");
+    }
+
+    #[test]
+    fn proxy_chain_allows_shared_groups_avoids_collision_and_fails_over_on_backoff() {
+        let content = "\
+node {
+  f1: 'vless://11111111-2222-3333-4444-555555555555@198.51.100.31:443?security=tls&type=tcp#f1'
+  f2: 'vless://11111111-2222-3333-4444-555555555555@198.51.100.32:443?security=tls&type=tcp#f2'
+  hy: 'hysteria2://secret@198.51.100.33:443/?sni=hy.example#hy'
+}
+group {
+  SharedA {
+    filter: name('f1', 'f2')
+    policy: min_moving_avg
+  }
+  SharedB {
+    filter: name('f1', 'f2')
+    policy: min_moving_avg
+  }
+  SameSingle {
+    filter: name('f1')
+    policy: fixed(0)
+  }
+  SharedChain {
+    dialer: SharedA
+    landing: SharedB
+    policy: fixed(0)
+  }
+  HyChain {
+    dialer: SharedA
+    landing: hy
+    policy: fixed(0)
+  }
+  ImpossibleChain {
+    dialer: SameSingle
+    landing: f1
+    policy: fixed(0)
+  }
+}
+routing {
+  fallback: HyChain
+}
+";
+        let cfg = super::build_with_providers(content.to_owned(), None, &[]);
+        // SharedChain (2 overlapping nodes) must validate cleanly; ImpossibleChain (only f1 on both sides) must error.
+        let chain_errors: Vec<&str> = cfg
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == "proxy_chain")
+            .map(|d| d.message.as_str())
+            .collect();
+        assert_eq!(chain_errors.len(), 1, "unexpected diagnostics: {chain_errors:?}");
+        assert!(chain_errors[0].contains("ImpossibleChain"));
+
+        // SharedChain resolves two distinct nodes (never f1 -> f1).
+        let (_, path, _) =
+            super::resolve_outbound_for(&cfg, "SharedChain", &mut Vec::new(), "tcp", false)
+                .expect("SharedChain must resolve");
+        assert_eq!(path.len(), 2);
+        assert_ne!(path[0], path[1]);
+
+        // HyChain failover: when first chosen (front, hy) enters backoff, next resolution automatically switches front!
+        let (first_target, first_path, _) =
+            super::resolve_outbound_for(&cfg, "HyChain", &mut Vec::new(), "tcp", false)
+                .expect("HyChain first resolve");
+        let super::Target::Chain { nodes: first_nodes, .. } = first_target else {
+            panic!("expected Target::Chain");
+        };
+        crate::group_policy::chain_dial_failure(&first_nodes, "tcp", Some("example.com"));
+        let (_, second_path, _) =
+            super::resolve_outbound_for(&cfg, "HyChain", &mut Vec::new(), "tcp", false)
+                .expect("HyChain failover resolve");
+        assert_eq!(second_path.len(), 2);
+        assert_eq!(second_path[1], "hy");
+        assert_ne!(
+            second_path[0], first_path[0],
+            "failover should switch away from backed-off front hop: first={first_path:?} second={second_path:?}"
+        );
     }
 }
 

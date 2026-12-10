@@ -20,6 +20,7 @@ export function groupEditorApplied(directory) {
     readFileSync(includesEditorPath, 'utf8').includes('rp-group-preview') &&
     existsSync(policiesPath) &&
     readFileSync(policiesPath, 'utf8').includes('rp-active-outbound-bar') &&
+    readFileSync(policiesPath, 'utf8').includes('rp-chain-summary-box') &&
     existsSync(dispatchPath) &&
     existsSync(shellCssPath) &&
     !readFileSync(shellCssPath, 'utf8').includes('max-width: 1120px')

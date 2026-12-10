@@ -323,25 +323,301 @@ struct State {
     checks: HashMap<String, Instant>,
     chains: HashMap<String, ChainHealth>,
 }
-struct ChainHealth {nodes:Vec<String>,network:String,successes:u64,failures:u64,consecutive_failures:u32,last_success:Option<Instant>,last_failure:Option<Instant>,retry:Instant,touched:Instant}
-fn chain_key(nodes:&[Node],network:&str)->String {crate::sha256::hex(format!("{network}:{:?}",nodes.iter().map(identity).collect::<Vec<_>>()).as_bytes())}
-pub(crate) fn chain_result(nodes:&[Node],network:&str,good:bool){
-    let mut state=state();let now=Instant::now();
-    state.chains.retain(|_,v|v.touched.elapsed()<Duration::from_secs(3600));
-    if state.chains.len()>=512 && !state.chains.contains_key(&chain_key(nodes,network)){if let Some(key)=state.chains.iter().min_by_key(|(_,v)|v.touched).map(|(k,_)|k.clone()){state.chains.remove(&key);}}
-    let health=state.chains.entry(chain_key(nodes,network)).or_insert_with(||ChainHealth{nodes:nodes.iter().map(|n|n.name.clone()).collect(),network:network.into(),successes:0,failures:0,consecutive_failures:0,last_success:None,last_failure:None,retry:now,touched:now});
-    health.touched=now;
-    if good{health.successes+=1;health.consecutive_failures=0;health.last_success=Some(now);health.retry=now;}else{health.failures+=1;health.consecutive_failures=health.consecutive_failures.saturating_add(1);health.last_failure=Some(now);health.retry=now+backoff_duration(BASE_FAILURE_COOLDOWN,health.consecutive_failures);}
+struct ChainHealth {
+    nodes: Vec<String>,
+    network: String,
+    successes: u64,
+    failures: u64,
+    consecutive_failures: u32,
+    last_success: Option<Instant>,
+    last_failure: Option<Instant>,
+    last_failure_tick: Option<Instant>,
+    retry: Instant,
+    touched: Instant,
+    degradations: u32,
+    last_degradation: Option<&'static str>,
+    recent_failed_targets: VecDeque<(String, Instant)>,
+    probe_ok: Option<bool>,
+    probe_latency_ms: Option<u32>,
+    probe_at: Option<Instant>,
+    probe_error: Option<String>,
 }
-pub(crate) fn chain_ready(nodes:&[Node],network:&str,reserve:bool)->bool {
-    let mut state=state();let Some(health)=state.chains.get_mut(&chain_key(nodes,network))else{return true};
-    if health.last_failure.is_some_and(|failure|health.last_success.is_none_or(|success|success<failure)){
-        if Instant::now()<health.retry{return false}
-        if reserve{health.retry=Instant::now()+BASE_FAILURE_COOLDOWN;}
+
+impl ChainHealth {
+    fn new(nodes: &[Node], network: &str, now: Instant) -> Self {
+        Self {
+            nodes: nodes.iter().map(|n| n.name.clone()).collect(),
+            network: network.into(),
+            successes: 0,
+            failures: 0,
+            consecutive_failures: 0,
+            last_success: None,
+            last_failure: None,
+            last_failure_tick: None,
+            retry: now,
+            touched: now,
+            degradations: 0,
+            last_degradation: None,
+            recent_failed_targets: VecDeque::new(),
+            probe_ok: None,
+            probe_latency_ms: None,
+            probe_at: None,
+            probe_error: None,
+        }
+    }
+
+    fn in_backoff(&self, now: Instant) -> bool {
+        self.last_failure
+            .is_some_and(|failure| self.last_success.is_none_or(|success| success < failure))
+            && now < self.retry
+    }
+
+    fn within_coalesce_window(&self, now: Instant) -> bool {
+        self.last_failure_tick
+            .is_some_and(|at| now.saturating_duration_since(at) < FAILURE_COALESCE_WINDOW)
+    }
+
+    fn is_isolated_target_failure(&mut self, target_host: Option<&str>, now: Instant) -> bool {
+        let Some(raw) = target_host else {
+            return false;
+        };
+        let normalized = raw.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        if normalized.is_empty() {
+            return false;
+        }
+        while let Some((_, at)) = self.recent_failed_targets.front() {
+            if now.saturating_duration_since(*at) > SINGLE_TARGET_WINDOW {
+                self.recent_failed_targets.pop_front();
+            } else {
+                break;
+            }
+        }
+        self.recent_failed_targets.push_back((normalized, now));
+        while self.recent_failed_targets.len() > 16 {
+            self.recent_failed_targets.pop_front();
+        }
+        let distinct: HashSet<&str> = self
+            .recent_failed_targets
+            .iter()
+            .map(|(host, _)| host.as_str())
+            .collect();
+        let active_healthy = self
+            .last_success
+            .is_some_and(|ok| now.saturating_duration_since(ok) <= RECENT_TRAFFIC_GRACE);
+        distinct.len() < 2 && active_healthy
+    }
+
+    fn record_coalesced_failure(&mut self, base: Duration, now: Instant) {
+        self.failures += 1;
+        self.last_failure = Some(now);
+        if self.within_coalesce_window(now) {
+            return;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_failure_tick = Some(now);
+        let until = now + backoff_duration(base, self.consecutive_failures);
+        self.retry = self.retry.max(until);
+    }
+
+    fn record_success(&mut self, now: Instant) {
+        self.successes += 1;
+        self.consecutive_failures = 0;
+        self.last_success = Some(now);
+        self.retry = now;
+    }
+}
+
+fn chain_key(nodes: &[Node], network: &str) -> String {
+    crate::sha256::hex(
+        format!(
+            "{network}:{:?}",
+            nodes.iter().map(identity).collect::<Vec<_>>()
+        )
+        .as_bytes(),
+    )
+}
+
+fn ensure_chain_entry<'a>(
+    state: &'a mut State,
+    nodes: &[Node],
+    network: &str,
+    now: Instant,
+) -> &'a mut ChainHealth {
+    state
+        .chains
+        .retain(|_, v| v.touched.elapsed() < Duration::from_secs(3600));
+    let key = chain_key(nodes, network);
+    if state.chains.len() >= 512 && !state.chains.contains_key(&key) {
+        if let Some(oldest) = state
+            .chains
+            .iter()
+            .min_by_key(|(_, v)| v.touched)
+            .map(|(k, _)| k.clone())
+        {
+            state.chains.remove(&oldest);
+        }
+    }
+    let health = state
+        .chains
+        .entry(key)
+        .or_insert_with(|| ChainHealth::new(nodes, network, now));
+    health.touched = now;
+    health
+}
+
+pub(crate) fn chain_result(nodes: &[Node], network: &str, good: bool) {
+    chain_result_for_target(nodes, network, None, good);
+}
+
+pub(crate) fn chain_dial_failure(nodes: &[Node], network: &str, target_host: Option<&str>) {
+    if target_host.is_some_and(|host| is_ipv6_only_target(host) || is_non_public_target(host)) {
+        return;
+    }
+    let mut state = state();
+    let now = Instant::now();
+    let health = ensure_chain_entry(&mut state, nodes, network, now);
+    health.last_degradation = Some("dial_failed");
+    health.record_coalesced_failure(BASE_FAILURE_COOLDOWN, now);
+}
+
+pub(crate) fn chain_result_for_target(
+    nodes: &[Node],
+    network: &str,
+    target_host: Option<&str>,
+    good: bool,
+) {
+    if !good
+        && target_host.is_some_and(|host| is_ipv6_only_target(host) || is_non_public_target(host))
+    {
+        return;
+    }
+    let mut state = state();
+    let now = Instant::now();
+    let health = ensure_chain_entry(&mut state, nodes, network, now);
+    if good {
+        health.record_success(now);
+    } else if !health.is_isolated_target_failure(target_host, now) {
+        health.last_degradation = Some("relay_failed");
+        health.record_coalesced_failure(BASE_FAILURE_COOLDOWN, now);
+    }
+}
+
+pub(crate) fn chain_degraded(nodes: &[Node], kind: DegradationKind) {
+    let mut state = state();
+    let now = Instant::now();
+    let health = ensure_chain_entry(&mut state, nodes, "tcp", now);
+    health.last_degradation = Some(kind.label());
+    if health.within_coalesce_window(now) {
+        return;
+    }
+    health.degradations = health.degradations.saturating_add(1);
+    health.last_failure_tick = Some(now);
+    if matches!(kind, DegradationKind::WriteStall) || health.degradations >= 2 {
+        health.failures += 1;
+        health.last_failure = Some(now);
+        health.consecutive_failures = health.consecutive_failures.saturating_add(1);
+        let until = now + backoff_duration(MIDSTREAM_COOLDOWN, health.consecutive_failures);
+        health.retry = health.retry.max(until);
+    }
+}
+
+pub(crate) fn chain_probe_result(
+    nodes: &[Node],
+    network: &str,
+    good: bool,
+    latency_ms: Option<u32>,
+    error: Option<&str>,
+) {
+    let mut state = state();
+    let now = Instant::now();
+    let health = ensure_chain_entry(&mut state, nodes, network, now);
+    health.probe_ok = Some(good);
+    health.probe_latency_ms = latency_ms;
+    health.probe_at = Some(now);
+    health.probe_error = error.map(str::to_owned);
+    if good {
+        health.record_success(now);
+    } else {
+        health.last_degradation = Some("probe_failed");
+        health.record_coalesced_failure(BASE_FAILURE_COOLDOWN, now);
+    }
+}
+
+pub(crate) fn is_chain_in_backoff(nodes: &[Node], network: &str) -> bool {
+    let state = state();
+    let Some(health) = state.chains.get(&chain_key(nodes, network)) else {
+        return false;
+    };
+    health.in_backoff(Instant::now())
+}
+
+pub(crate) fn chain_ready(nodes: &[Node], network: &str, reserve: bool) -> bool {
+    let mut state = state();
+    let Some(health) = state.chains.get_mut(&chain_key(nodes, network)) else {
+        return true;
+    };
+    let now = Instant::now();
+    if health
+        .last_failure
+        .is_some_and(|failure| health.last_success.is_none_or(|success| success < failure))
+    {
+        if now < health.retry {
+            return false;
+        }
+        if reserve {
+            health.retry = now + BASE_FAILURE_COOLDOWN;
+        }
     }
     true
 }
-pub(crate) fn chain_statistics()->serde_json::Value{let state=state();serde_json::json!({"scope":"whole chain; failing hop unknown","chains":state.chains.values().map(|v|serde_json::json!({"nodes":v.nodes,"network":v.network,"successes":v.successes,"failures":v.failures,"retry_after_ms":v.retry.saturating_duration_since(Instant::now()).as_millis()})).collect::<Vec<_>>()})}
+
+pub(crate) fn chain_health_snapshot(nodes: &[Node], network: &str) -> serde_json::Value {
+    let state = state();
+    let now = Instant::now();
+    let Some(v) = state.chains.get(&chain_key(nodes, network)) else {
+        return serde_json::Value::Null;
+    };
+    let retry_after_ms = if v.in_backoff(now) {
+        v.retry.saturating_duration_since(now).as_millis() as u64
+    } else {
+        0
+    };
+    let probe_state = v.probe_ok.map(|ok| if ok { "healthy" } else { "unavailable" });
+    let probe_age_ms = v
+        .probe_at
+        .map(|at| now.saturating_duration_since(at).as_millis() as u64);
+    serde_json::json!({
+        "retry_after_ms": retry_after_ms,
+        "consecutive_failures": v.consecutive_failures,
+        "successes": v.successes,
+        "failures": v.failures,
+        "degradations": v.degradations,
+        "last_degradation": v.last_degradation,
+        "probe_state": probe_state,
+        "probe_latency_ms": v.probe_latency_ms,
+        "probe_error": v.probe_error,
+        "probe_age_ms": probe_age_ms,
+    })
+}
+
+pub(crate) fn chain_statistics() -> serde_json::Value {
+    let state = state();
+    let now = Instant::now();
+    serde_json::json!({
+        "scope": "whole chain; failing hop unknown",
+        "chains": state.chains.values().map(|v| serde_json::json!({
+            "nodes": v.nodes,
+            "network": v.network,
+            "successes": v.successes,
+            "failures": v.failures,
+            "consecutive_failures": v.consecutive_failures,
+            "degradations": v.degradations,
+            "last_degradation": v.last_degradation,
+            "probe_latency_ms": v.probe_latency_ms,
+            "retry_after_ms": if v.in_backoff(now) { v.retry.saturating_duration_since(now).as_millis() as u64 } else { 0 },
+        })).collect::<Vec<_>>()
+    })
+}
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 fn state() -> MutexGuard<'static, State> {
@@ -670,11 +946,22 @@ pub(crate) fn select(
     network: &str,
     advance: bool,
 ) -> Option<String> {
+    select_excluding(group, nodes, network, advance, &HashSet::new())
+}
+
+pub(crate) fn select_excluding(
+    group: &Group,
+    nodes: &[Node],
+    network: &str,
+    advance: bool,
+    excluded: &HashSet<String>,
+) -> Option<String> {
     let mut state = state();
     let now = Instant::now();
     let mut candidates: Vec<(&Node, Quality)> = group
         .members
         .iter()
+        .filter(|name| !excluded.contains(name.as_str()))
         .filter_map(|name| {
             let node = nodes.iter().find(|node| &node.name == name)?;
             let hp = host_penalty(&state, node, network, now);
@@ -775,7 +1062,7 @@ pub(crate) fn select(
         }
     };
     let name = candidates[index].0.name.clone();
-    if advance {
+    if advance && excluded.is_empty() {
         cursor.next = match group.policy {
             Policy::RoundRobin => cursor.next.wrapping_add(1),
             _ => (index + 1) % candidates.len(),
@@ -1501,5 +1788,68 @@ mod tests {
         assert!(crate::proxy::is_local_network_transient(&offline2));
         assert!(crate::proxy::is_local_network_transient(&offline3));
         assert!(!crate::proxy::is_local_network_transient(&remote_timeout));
+    }
+
+    #[test]
+    fn chain_failure_burst_coalesces_isolated_targets_and_probe_clears_backoff() {
+        let a = Node {
+            name: "chain-test-front".into(),
+            protocol: "vless".into(),
+            host: "198.51.100.21".into(),
+            port: 443,
+            username: None,
+            password: None,
+            link: None,
+            provider: None,
+            subscription_tag: None,
+        };
+        let b = Node {
+            name: "chain-test-exit".into(),
+            protocol: "trojan".into(),
+            host: "198.51.100.22".into(),
+            port: 443,
+            username: None,
+            password: None,
+            link: None,
+            provider: None,
+            subscription_tag: None,
+        };
+        let pair = vec![a, b];
+
+        // 1. Burst of 6 concurrent dial failures within 5s must coalesce into 1 strike (<= 15s, NOT 300s).
+        for _ in 0..6 {
+            chain_dial_failure(&pair, "tcp", Some("example.com"));
+        }
+        assert!(is_chain_in_backoff(&pair, "tcp"));
+        let snap = chain_health_snapshot(&pair, "tcp");
+        assert_eq!(snap["consecutive_failures"], 1);
+        assert_eq!(snap["failures"], 6);
+        assert!(snap["retry_after_ms"].as_u64().unwrap() <= 16_000);
+
+        // 2. End-to-end probe success clears backoff and records measured latency.
+        chain_probe_result(&pair, "tcp", true, Some(142), None);
+        assert!(!is_chain_in_backoff(&pair, "tcp"));
+        let snap_ok = chain_health_snapshot(&pair, "tcp");
+        assert_eq!(snap_ok["retry_after_ms"], 0);
+        assert_eq!(snap_ok["probe_state"], "healthy");
+        assert_eq!(snap_ok["probe_latency_ms"], 142);
+
+        // 3. Isolated single-target NoResponse on an otherwise healthy chain must not arm backoff.
+        chain_result_for_target(&pair, "tcp", Some("blocked.single.example"), false);
+        assert!(!is_chain_in_backoff(&pair, "tcp"));
+
+        // 4. WriteStall on a chain immediately arms midstream backoff for failover.
+        // Push last_failure_tick outside the coalesce window first.
+        {
+            let mut st = state();
+            if let Some(entry) = st.chains.get_mut(&chain_key(&pair, "tcp")) {
+                entry.last_failure_tick = Some(Instant::now() - Duration::from_secs(10));
+            }
+        }
+        chain_degraded(&pair, DegradationKind::WriteStall);
+        assert!(is_chain_in_backoff(&pair, "tcp"));
+        let snap_stall = chain_health_snapshot(&pair, "tcp");
+        assert_eq!(snap_stall["last_degradation"], "write_stall");
+        assert!(snap_stall["degradations"].as_u64().unwrap() >= 1);
     }
 }

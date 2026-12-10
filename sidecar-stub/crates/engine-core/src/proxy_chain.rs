@@ -133,8 +133,11 @@ fn possible(
         }
         if let Some(via) = &group.dialer {
             let (front, count) = possible(via, groups, nodes, visiting, work)?;
-            if !front.is_disjoint(&exits) {
-                return Err(format!("链路“{name}”的前置与落地不能包含相同节点"));
+            let has_distinct_pair = front
+                .iter()
+                .any(|f| exits.iter().any(|e| f != e));
+            if !has_distinct_pair {
+                return Err(format!("链路“{name}”的前置与落地没有可区分的物理节点"));
             }
             exits.extend(front);
             depth += count;
@@ -169,6 +172,43 @@ pub(super) fn validate(
     }
 }
 
+pub(super) fn unresolved_reason(config: &Config, group: &Group, network: &str) -> String {
+    if let Some(via) = &group.dialer {
+        let exit_res = if let Some(landing) = group.landing.as_deref() {
+            resolve_outbound_for(config, landing, &mut vec![group.name.clone()], network, false)
+        } else {
+            select_member_for(group, config, network, false).and_then(|member| {
+                resolve_outbound_for(config, &member, &mut vec![group.name.clone()], network, false)
+            })
+        };
+        if let Some((exit_target, _, _)) = exit_res {
+            if let Some(exit_nodes) = target_nodes(exit_target) {
+                let front_net = crate::compat::front_network_for_exit(&exit_nodes, network);
+                if let Some((front_target, _, _)) = resolve_outbound_for(
+                    config,
+                    via,
+                    &mut vec![group.name.clone()],
+                    front_net,
+                    false,
+                ) {
+                    if let Some(front_nodes) = target_nodes(front_target) {
+                        if let Some(dup) = front_nodes
+                            .iter()
+                            .find(|f| exit_nodes.iter().any(|e| e.name == f.name))
+                        {
+                            return format!(
+                                "前置与落地当前选中了相同节点“{}”，请切换其中一个节点",
+                                dup.name
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    "链路尚未选出完整节点，流量不会退回直连".into()
+}
+
 pub(super) fn path(config: &Config, name: &str, network: &str) -> Value {
     match resolve_outbound_for(config, name, &mut Vec::new(), network, false) {
         Some((Target::Chain { nodes, front_len }, _, dependencies)) => {
@@ -177,17 +217,22 @@ pub(super) fn path(config: &Config, name: &str, network: &str) -> Value {
             } else {
                 Some("缺少协议兼容内核，无法建立代理链".into())
             };
+            let health = crate::group_policy::chain_health_snapshot(&nodes, network);
             let hops: Vec<Value> = nodes.iter().enumerate().map(|(index,node)| json!({"id":format!("node-{}",node.name),"name":node.name,"protocol":node.protocol,"role":if index < front_len {"front"} else {"exit"}})).collect();
-            json!({"hops":hops,"front_hops":&hops[..front_len],"exit_hops":&hops[front_len..],"groups":dependencies,"ready":problem.is_none(),"error":problem})
+            json!({"hops":hops,"front_hops":&hops[..front_len],"exit_hops":&hops[front_len..],"groups":dependencies,"ready":problem.is_none(),"error":problem,"health":health})
         }
-        _ if config
-            .groups
-            .iter()
-            .any(|group| group.name == name && group.dialer.is_some()) =>
-        {
-            json!({"hops":[],"groups":[name],"ready":false,"error":"链路尚未选出完整节点，流量不会退回直连"})
+        _ => {
+            if let Some(group) = config
+                .groups
+                .iter()
+                .find(|group| group.name == name && group.dialer.is_some())
+            {
+                let reason = unresolved_reason(config, group, network);
+                json!({"hops":[],"groups":[name],"ready":false,"error":reason,"health":Value::Null})
+            } else {
+                Value::Null
+            }
         }
-        _ => Value::Null,
     }
 }
 

@@ -269,62 +269,79 @@ fn udp_associate(
             if flows.get(&key).is_some_and(|flow| flow.live.closed()) {
                 flows.remove(&key);
             }
-            if !flows.contains_key(&key) {
-                if flows.len() >= 128 {
-                    continue;
-                }
-                let decision = config::decide_connection_for(
-                    &host,
-                    port,
-                    Some(from),
-                    "udp",
-                    process.clone(),
-                    bridged,
-                );
-                if decision.blocked() {
-                    flows::blocked_udp(from, &host, port, &decision);
-                    continue;
-                }
-                let target = if lan {
-                    match crate::proxy::lan_datagram_target(&decision, &host) { Ok(host)=>host, Err(_)=>continue }
-                } else { host.clone() };
-                let relay = match crate::compat::Datagram::open(&decision, &target, port) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        crate::outbounds::record_error(&decision);
-                        continue;
+            let mut sent = false;
+            for attempt in 0..2 {
+                if !flows.contains_key(&key) {
+                    if flows.len() >= 128 {
+                        break;
                     }
-                };
-                let flow = flows::begin_udp(from, &host, port, &decision);
-                let meter = crate::outbounds::Meter::open(&decision);
-                crate::state::connection_opened();
-                let live = crate::connections::Live::udp(from, &host, port);
-                live.set_route(&decision, Some(&flow));
-                flows.insert(
-                    key.clone(),
-                    UdpFlow {
-                        live,
-                        relay,
-                        last: Instant::now(),
-                        meter,
-                        _flow: flow,
-                    },
-                );
+                    let decision = config::decide_connection_for(
+                        &host,
+                        port,
+                        Some(from),
+                        "udp",
+                        process.clone(),
+                        bridged,
+                    );
+                    if decision.blocked() {
+                        flows::blocked_udp(from, &host, port, &decision);
+                        break;
+                    }
+                    let target = if lan {
+                        match crate::proxy::lan_datagram_target(&decision, &host) { Ok(host)=>host, Err(_)=>break }
+                    } else { host.clone() };
+                    let relay = match crate::compat::Datagram::open(&decision, &target, port) {
+                        Ok(r) => r,
+                        Err(_) => {
+                            crate::outbounds::record_error(&decision);
+                            break;
+                        }
+                    };
+                    let flow = flows::begin_udp(from, &host, port, &decision);
+                    let meter = crate::outbounds::Meter::open(&decision);
+                    crate::state::connection_opened();
+                    let live = crate::connections::Live::udp(from, &host, port);
+                    live.set_route(&decision, Some(&flow));
+                    flows.insert(
+                        key.clone(),
+                        UdpFlow {
+                            live,
+                            relay,
+                            last: Instant::now(),
+                            meter,
+                            _flow: flow,
+                        },
+                    );
+                }
+                let flow = flows.get_mut(&key).unwrap();
+                if flow.live.closed() {
+                    flows.remove(&key);
+                    continue;
+                }
+                match flow.relay.send(&bytes[offset..length]) {
+                    Ok(()) => {
+                        let n = (length - offset) as u64;
+                        crate::state::add_upload(n);
+                        flow.live
+                            .counters
+                            .upload
+                            .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+                        flow.meter.handle().upload(n);
+                        flow.last = Instant::now();
+                        sent = true;
+                        break;
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionAborted && attempt == 0 => {
+                        // Normal idle UDP association expiration: reopen transparently once.
+                        flows.remove(&key);
+                    }
+                    Err(_) => {
+                        flows.remove(&key);
+                        break;
+                    }
+                }
             }
-            let flow = flows.get_mut(&key).unwrap();
-            let sent = !flow.live.closed() && flow.relay.send(&bytes[offset..length]).is_ok();
-            if sent {
-                let n = (length - offset) as u64;
-                crate::state::add_upload(n);
-                flow.live
-                    .counters
-                    .upload
-                    .fetch_add(n, std::sync::atomic::Ordering::Relaxed);
-                flow.meter.handle().upload(n);
-                flow.last = Instant::now();
-            } else {
-                flows.remove(&key);
-            }
+            let _ = sent;
         }
         if let Some(recipient) = recipient {
             for flow in flows.values_mut() {

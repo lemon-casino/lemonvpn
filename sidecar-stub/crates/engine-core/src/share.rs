@@ -1606,15 +1606,21 @@ fn parse_clash(body: &str) -> Result<Vec<Share>, String> {
         .get("proxies")
         .and_then(serde_json::Value::as_array)
         .ok_or("Clash 订阅缺少 proxies 列表")?;
-    for item in items {
-        validate_native_dialer(item)?;
-    }
+    let mut dialer_error: Option<String> = None;
     let shares: Vec<_> = items
         .iter()
-        .filter_map(|v| native_share(v.clone()).ok())
+        .filter_map(|v| {
+            if let Err(err) = validate_native_dialer(v) {
+                if dialer_error.is_none() {
+                    dialer_error = Some(err);
+                }
+                return None;
+            }
+            native_share(v.clone()).ok()
+        })
         .collect();
     if shares.is_empty() {
-        return Err("Clash 订阅里没有支持的节点".to_owned());
+        return Err(dialer_error.unwrap_or_else(|| "Clash 订阅里没有支持的节点".to_owned()));
     }
     Ok(shares)
 }
@@ -2257,5 +2263,27 @@ proxies:
         assert_eq!(shares[0].protocol, "ssr");
         assert_eq!(shares[1].protocol, "socks5");
         assert_eq!(shares[2].protocol, "trojan");
+    }
+
+    #[test]
+    fn parse_clash_skips_dialer_proxy_entry_without_failing_whole_subscription() {
+        let yaml = r#"
+proxies:
+  - name: "Normal"
+    type: ss
+    server: 198.51.100.1
+    port: 8388
+    cipher: aes-256-gcm
+    password: pw
+  - name: "ChainedInClash"
+    type: trojan
+    server: 198.51.100.2
+    port: 443
+    password: secret
+    dialer-proxy: "Normal"
+"#;
+        let shares = parse_subscription(yaml).unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].name.as_deref(), Some("Normal"));
     }
 }

@@ -1170,19 +1170,14 @@ fn execute_managed_removal(
                     .map_err(conflict)?;
                 }
                 GroupRemovalAction::Placeholder { keep_empty_group } => {
-                    // If any chain group depends on this emptied group, park the chain group first
-                    // because proxy_chain::validate forbids chains referencing empty/deleted groups.
-                    let dependent_chains: Vec<String> = config
-                        .groups
-                        .iter()
-                        .filter(|g| {
-                            g.dialer.is_some()
-                                && (g.dialer.as_deref() == Some(group_name.as_str())
-                                    || g.landing.as_deref() == Some(group_name.as_str())
-                                    || g.members.iter().any(|m| m == group_name))
-                        })
-                        .map(|g| g.name.clone())
-                        .collect();
+                    // Recursively find all chains depending on this emptied group (including
+                    // multi-level chains like C2 -> C1 -> G) and park them first so
+                    // proxy_chain::validate never sees dangling chain references.
+                    let dependent_chains = collect_dependent_chains_recursive(
+                        &config.groups,
+                        &[group_name.as_str()],
+                        &HashSet::new(),
+                    );
                     for chain_name in dependent_chains {
                         if removed_groups.insert(chain_name.clone()) {
                             if let Some(slot) = routing_handoff::capture_and_park_outbounds(
@@ -1278,20 +1273,11 @@ fn execute_managed_removal(
                 .map_err(unprocessable)?;
             }
             "placeholder" => {
-                // Any chain group whose dialer/landing directly named a removed node cannot
-                // stay in config.dae without a proxy replacement; park and clean it first.
-                let direct_chains: Vec<String> = config
-                    .groups
-                    .iter()
-                    .filter(|g| {
-                        g.dialer.is_some()
-                            && (g.dialer.as_deref().is_some_and(|d| removed_set.contains(d))
-                                || g.landing
-                                    .as_deref()
-                                    .is_some_and(|l| removed_set.contains(l)))
-                    })
-                    .map(|g| g.name.clone())
-                    .collect();
+                // Any chain group whose dialer/landing directly or transitively depended on
+                // a removed node cannot stay in config.dae without a proxy replacement;
+                // park and clean every affected chain recursively.
+                let direct_chains =
+                    collect_dependent_chains_recursive(&config.groups, &[], &removed_set);
                 for chain_name in direct_chains {
                     if removed_groups.insert(chain_name.clone()) {
                         if let Some(slot) = routing_handoff::capture_and_park_outbounds(
@@ -1610,6 +1596,46 @@ fn execute_managed_removal(
     .to_string())
 }
 
+/// Recursively finds every chain group that directly or transitively depends
+/// on any group in `seed_groups` or any node in `removed_nodes` (e.g. `C2 -> C1 -> G`).
+fn collect_dependent_chains_recursive(
+    groups: &[Group],
+    seed_groups: &[&str],
+    removed_nodes: &HashSet<&str>,
+) -> Vec<String> {
+    let mut affected: HashSet<String> = seed_groups.iter().map(|s| (*s).to_owned()).collect();
+    let mut chains = Vec::new();
+    let mut seen_chains = HashSet::new();
+    loop {
+        let mut changed = false;
+        for g in groups {
+            if g.dialer.is_none() || seen_chains.contains(&g.name) {
+                continue;
+            }
+            let depends = g
+                .dialer
+                .as_deref()
+                .is_some_and(|d| removed_nodes.contains(d) || affected.contains(d))
+                || g.landing
+                    .as_deref()
+                    .is_some_and(|l| removed_nodes.contains(l) || affected.contains(l))
+                || g.members
+                    .iter()
+                    .any(|m| removed_nodes.contains(m.as_str()) || affected.contains(m.as_str()));
+            if depends {
+                seen_chains.insert(g.name.clone());
+                affected.insert(g.name.clone());
+                chains.push(g.name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    chains
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1660,5 +1686,27 @@ group {
         assert!(sources[0]
             .1
             .contains("filter: subtag(subB) && name(keyword: 'HK')"));
+    }
+
+    #[test]
+    fn collect_dependent_chains_recursive_finds_nested_multilevel_chains() {
+        let mk_group = |name: &str, dialer: Option<&str>, landing: Option<&str>| Group {
+            name: name.into(),
+            policy: Policy::Fixed(0),
+            default: None,
+            final_outbound: None,
+            dialer: dialer.map(str::to_owned),
+            landing: landing.map(str::to_owned),
+            members: Vec::new(),
+        };
+        let groups = vec![
+            mk_group("BaseG", None, None),
+            mk_group("Chain1", Some("BaseG"), Some("Exit1")),
+            mk_group("Chain2", Some("Chain1"), Some("Exit2")),
+            mk_group("Chain3", Some("Front3"), Some("Chain2")),
+            mk_group("Unrelated", Some("FrontX"), Some("ExitX")),
+        ];
+        let found = collect_dependent_chains_recursive(&groups, &["BaseG"], &HashSet::new());
+        assert_eq!(found, vec!["Chain1", "Chain2", "Chain3"]);
     }
 }

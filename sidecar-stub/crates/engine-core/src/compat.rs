@@ -701,29 +701,87 @@ pub(crate) fn connect(
     control(listener(node, address)?, 1, host, port).map(|(stream, _)| stream)
 }
 
-fn chain_listener(nodes: &[config::Node], network: &str) -> io::Result<LocalListener> {
-    chain_listener_at(nodes,network,None)
+/// Resolves an intermediate/exit hop hostname through bootstrap DNS without
+/// applying the local host's IPv4/IPv6 egress filter (a remote front proxy may
+/// be dual-stack even when the local host is IPv4-only). Orders IPv4 before IPv6.
+fn remote_hop_addresses(host: &str) -> io::Result<Vec<String>> {
+    let mut addresses = if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        vec![ip]
+    } else {
+        crate::dns::bootstrap_resolve(host)?
+    };
+    addresses.sort_by_key(|ip| ip.is_ipv6());
+    let result: Vec<String> = addresses.into_iter().map(|ip| ip.to_string()).collect();
+    if result.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "落地节点没有可用地址",
+        ));
+    }
+    Ok(result)
 }
-fn chain_listener_at(nodes: &[config::Node], network: &str, endpoint:Option<&str>) -> io::Result<LocalListener> {
+
+/// TCP proxy protocols carry hostnames verbatim through Mihomo's `dialer-proxy`
+/// so the preceding hop resolves them remotely (immune to local DNS poisoning,
+/// GeoDNS mismatch, and local address-family limits). UDP/QUIC/WireGuard hops
+/// (or hops dialed over a WireGuard front) require an IP before entering the
+/// dialer and therefore use loop-free bootstrap resolution instead.
+fn hop_needs_local_ip_resolution(
+    prev_node: &config::Node,
+    node: &config::Node,
+    rendered: &Value,
+) -> bool {
+    if node.host.parse::<std::net::IpAddr>().is_ok() || tls_socks(rendered) {
+        return false;
+    }
+    let kind = rendered.get("type").and_then(Value::as_str).unwrap_or("");
+    let prev_kind = prev_node.protocol.trim().to_ascii_lowercase();
+    matches!(kind, "hysteria" | "hysteria2" | "tuic" | "wireguard")
+        || rendered.get("network").and_then(Value::as_str) == Some("quic")
+        || prev_kind == "wireguard"
+}
+
+fn chain_listener_at(
+    nodes: &[config::Node],
+    network: &str,
+    endpoint: Option<&str>,
+    exit_ip_index: usize,
+) -> io::Result<LocalListener> {
     if let Some(error) = chain_error(nodes, network) {
         return Err(io::Error::new(io::ErrorKind::Unsupported, error));
     }
-    let proxies: Vec<_> = nodes.iter().enumerate().map(|(index,node)|{
-        if index > 0 {
+    let proxies: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            if index == 0 {
+                let mut addresses = node_endpoint_addresses(node, None)?;
+                if let Some(endpoint) = endpoint {
+                    addresses.retain(|a| a != endpoint);
+                    addresses.insert(0, endpoint.into());
+                }
+                return render_endpoints(node, addresses);
+            }
             let proxy = render_node(node, None)?;
-            if tls_socks(&proxy) {
-                // The preceding proxy resolves the original name while Mihomo
-                // uses the same name for SNI and certificate verification.
+            if !hop_needs_local_ip_resolution(&nodes[index - 1], node, &proxy) {
                 return Ok(proxy);
             }
-        }
-        let mut addresses=endpoint_addresses(&node.host)?;
-        if index==0 {if let Some(endpoint)=endpoint {addresses.retain(|a|a!=endpoint);addresses.insert(0,endpoint.into());}}
-        // Only the first hop is physically dialed here. Later hops must use a
-        // real address: upstream proxy protocols may resolve their target remotely.
-        if index==0{render_endpoints(node,addresses)}else{render_node(node,Some(&addresses[0]))}
-    }).collect::<io::Result<_>>()?;
+            let addresses = remote_hop_addresses(&node.host)?;
+            let chosen = &addresses[exit_ip_index % addresses.len()];
+            render_node(node, Some(chosen))
+        })
+        .collect::<io::Result<_>>()?;
     listener_rendered(Some(Value::Array(proxies)))
+}
+
+fn chain_has_multi_ip_resolved_exit(nodes: &[config::Node]) -> bool {
+    nodes.iter().enumerate().skip(1).any(|(index, node)| {
+        let Ok(proxy) = render_node(node, None) else {
+            return false;
+        };
+        hop_needs_local_ip_resolution(&nodes[index - 1], node, &proxy)
+            && remote_hop_addresses(&node.host).is_ok_and(|addrs| addrs.len() > 1)
+    })
 }
 
 pub(crate) fn connect_chain(
@@ -731,16 +789,94 @@ pub(crate) fn connect_chain(
     host: &str,
     port: u16,
 ) -> io::Result<TcpStream> {
-    if managed::egress_families().is_some() && !nodes.is_empty() {
-        let mut last=io::Error::other("前置节点没有可用地址");
-        for endpoint in endpoint_addresses(&nodes[0].host)? {
-            match chain_listener_at(nodes,"tcp",Some(&endpoint)).and_then(|p|control(p,1,host,port)) {
-                Ok((stream,_))=>return Ok(stream),Err(e)=>last=e,
+    if nodes.is_empty() {
+        return Err(io::Error::other("代理链为空"));
+    }
+    let front_addresses = node_endpoint_addresses(&nodes[0], None)?;
+    let multi_front = front_addresses.len() > 1;
+    if managed::egress_families().is_some() {
+        let mut last = io::Error::other("前置节点没有可用地址");
+        let mut tried = [0u8; 2];
+        for endpoint in &front_addresses {
+            let family = usize::from(
+                endpoint
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_ipv6()),
+            );
+            if tried[family] >= 2 {
+                continue;
+            }
+            tried[family] += 1;
+            match chain_listener_at(nodes, "tcp", Some(endpoint), 0)
+                .and_then(|p| control(p, 1, host, port))
+            {
+                Ok((stream, _)) => return Ok(stream),
+                Err(error) => {
+                    if multi_front {
+                        invalidate_endpoint_ips(&nodes[0].host, nodes[0].port);
+                    }
+                    last = error;
+                }
             }
         }
         return Err(last);
     }
-    control(chain_listener(nodes, "tcp")?, 1, host, port).map(|(stream, _)| stream)
+    let first = chain_listener_at(nodes, "tcp", None, 0)
+        .and_then(|p| control(p, 1, host, port))
+        .map(|(stream, _)| stream);
+    match first {
+        Ok(stream) => Ok(stream),
+        Err(error) => {
+            if multi_front {
+                invalidate_endpoint_ips(&nodes[0].host, nodes[0].port);
+            }
+            if chain_has_multi_ip_resolved_exit(nodes)
+                && crate::io_budget::remaining(Duration::from_secs(2)).is_ok()
+            {
+                if let Ok((stream, _)) = chain_listener_at(nodes, "tcp", None, 1)
+                    .and_then(|p| control(p, 1, host, port))
+                {
+                    return Ok(stream);
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+fn hop_supports_udp_value(value: &Value) -> bool {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "http" | "ssh" => false,
+        "snell" => {
+            value.get("version").and_then(Value::as_u64).unwrap_or(1) >= 3
+                && value.get("udp").and_then(Value::as_bool) == Some(true)
+        }
+        "hysteria" | "hysteria2" | "tuic" | "wireguard" => true,
+        _ => value.get("udp").and_then(Value::as_bool) == Some(true),
+    }
+}
+
+fn hop_requires_upstream_udp_value(value: &Value, carrying_udp: bool) -> bool {
+    let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+    matches!(kind, "hysteria" | "hysteria2" | "tuic" | "wireguard")
+        || value.get("network").and_then(Value::as_str) == Some("quic")
+        || (carrying_udp
+            && matches!(kind, "ss" | "ssr" | "socks5" | "snell")
+            && value.get("udp-over-tcp").and_then(Value::as_bool) != Some(true))
+}
+
+/// Computes the transport network (`"tcp"` or `"udp"`) that the preceding hop
+/// must carry to reach `exit_nodes` for traffic on `outer_network`.
+pub(crate) fn front_network_for_exit(exit_nodes: &[config::Node], outer_network: &str) -> &'static str {
+    let mut udp = outer_network == "udp";
+    for node in exit_nodes.iter().rev() {
+        let Ok(value) = render_node(node, None) else {
+            continue;
+        };
+        udp = hop_requires_upstream_udp_value(&value, udp);
+    }
+    if udp { "udp" } else { "tcp" }
 }
 
 /// Static transport checks only. This never dials or resolves an endpoint.
@@ -754,27 +890,13 @@ pub(crate) fn chain_error(nodes: &[config::Node], network: &str) -> Option<Strin
             Ok(value) => value,
             Err(error) => return Some(error.to_string()),
         };
-        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
-        let supports_udp = match kind {
-            "http" | "ssh" => false,
-            "snell" => {
-                value.get("version").and_then(Value::as_u64).unwrap_or(1) >= 3
-                    && value.get("udp").and_then(Value::as_bool) == Some(true)
-            }
-            "hysteria" | "hysteria2" | "tuic" | "wireguard" => true,
-            _ => value.get("udp").and_then(Value::as_bool) == Some(true),
-        };
-        if udp && !supports_udp {
+        if udp && !hop_supports_udp_value(&value) {
             return Some(format!(
                 "节点“{}”未支持或未开启 UDP，无法承载此段链路",
                 node.name
             ));
         }
-        udp = matches!(kind, "hysteria" | "hysteria2" | "tuic" | "wireguard")
-            || value.get("network").and_then(Value::as_str) == Some("quic")
-            || (udp
-                && matches!(kind, "ss" | "ssr" | "socks5")
-                && value.get("udp-over-tcp").and_then(Value::as_bool) != Some(true));
+        udp = hop_requires_upstream_udp_value(&value, udp);
     }
     None
 }
@@ -800,12 +922,79 @@ impl Datagram {
             .err()
             .is_some_and(crate::proxy::is_local_network_transient);
         if result.is_err() && !local_transient && !crate::io_budget::cancelled() {
-            if let config::Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_result(nodes,"udp",false);}
+            if let config::Target::Chain{nodes,..}=&decision.target{crate::group_policy::chain_dial_failure(nodes,"udp",Some(host));}
             if let config::Target::Node(node) = &decision.target {
                 crate::group_policy::dial_result(node, "udp", false, started.elapsed());
             }
         }
         result
+    }
+
+    fn open_chain_relay(
+        nodes: &[config::Node],
+        host: &str,
+        port: u16,
+    ) -> io::Result<Self> {
+        if nodes.is_empty() {
+            return Err(io::Error::other("代理链为空"));
+        }
+        let front_addresses = node_endpoint_addresses(&nodes[0], None)?;
+        let multi_front = front_addresses.len() > 1;
+        if managed::egress_families().is_some() {
+            let mut last = io::Error::other("前置节点没有可用地址");
+            let mut tried = [0u8; 2];
+            for endpoint in &front_addresses {
+                let family = usize::from(
+                    endpoint
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_ipv6()),
+                );
+                if tried[family] >= 2 {
+                    continue;
+                }
+                tried[family] += 1;
+                match chain_listener_at(nodes, "udp", Some(endpoint), 0)
+                    .and_then(|l| Self::open_port(l, None, host, port))
+                {
+                    Ok(relay) => return Ok(relay),
+                    Err(error) => {
+                        if multi_front {
+                            invalidate_endpoint_ips(&nodes[0].host, nodes[0].port);
+                        }
+                        last = error;
+                    }
+                }
+            }
+            return Err(last);
+        }
+        match chain_listener_at(nodes, "udp", None, 0)
+            .and_then(|l| Self::open_port(l, None, host, port))
+        {
+            Ok(relay) => Ok(relay),
+            Err(error) => {
+                if multi_front {
+                    invalidate_endpoint_ips(&nodes[0].host, nodes[0].port);
+                }
+                if chain_has_multi_ip_resolved_exit(nodes)
+                    && crate::io_budget::remaining(Duration::from_secs(2)).is_ok()
+                {
+                    if let Ok(relay) = chain_listener_at(nodes, "udp", None, 1)
+                        .and_then(|l| Self::open_port(l, None, host, port))
+                    {
+                        return Ok(relay);
+                    }
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub(crate) fn open_chain_probe(
+        nodes: &[config::Node],
+        host: &str,
+        port: u16,
+    ) -> io::Result<Self> {
+        Self::open_chain_relay(nodes, host, port)
     }
 
     fn open_inner(decision: &config::Decision, host: &str, port: u16) -> io::Result<Self> {
@@ -819,8 +1008,9 @@ impl Datagram {
             config::Target::Direct => None,
             config::Target::Node(node) => Some(node.as_ref()),
             config::Target::Chain { nodes, .. } => {
-                let mut relay=Self::open_port(chain_listener(nodes, "udp")?, None, host, port)?;
-                relay.policy_chain=nodes.clone();return Ok(relay)
+                let mut relay = Self::open_chain_relay(nodes, host, port)?;
+                relay.policy_chain = nodes.clone();
+                return Ok(relay);
             }
         };
         Self::open_target(node, None, host, port)
@@ -887,11 +1077,25 @@ impl Datagram {
         match self.control.peek(&mut byte) {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             _ => {
-                if !self.policy_chain.is_empty()&&!crate::runtime::stopping(){crate::group_policy::chain_result(&self.policy_chain,"udp",false);}
+                // Only penalize the chain when the association died before any
+                // reply arrived; a previously working UDP association closing
+                // later is typically a normal Mihomo idle timeout or hot-apply
+                // listener recycle and must not trigger 15s-300s backoff.
+                if !self.policy_chain.is_empty()
+                    && !self.first_reply.load(Ordering::Relaxed)
+                    && !crate::runtime::stopping()
+                {
+                    crate::group_policy::chain_result_for_target(
+                        &self.policy_chain,
+                        "udp",
+                        Some(&self.host),
+                        false,
+                    );
+                }
                 return Err(io::Error::new(
                     io::ErrorKind::ConnectionAborted,
                     "UDP 中继已关闭",
-                ))
+                ));
             }
         }
         let mut packet = vec![0, 0, 0];
@@ -1867,5 +2071,87 @@ mod health_lock_tests {
         assert_eq!(rendered_vmess_tls["servername"], "sni.example.com");
         assert_eq!(rendered_vmess_tls["alpn"], json!(["h2", "http/1.1"]));
         assert_eq!(rendered_vmess_tls["skip-cert-verify"], true);
+    }
+
+    #[test]
+    fn chain_transport_requirements_and_remote_hop_resolution() {
+        let mk = |name: &str, proto: &str, host: &str, link: &str| config::Node {
+            name: name.into(),
+            protocol: proto.into(),
+            host: host.into(),
+            port: 443,
+            username: None,
+            password: None,
+            link: Some(link.into()),
+            provider: None,
+            subscription_tag: None,
+        };
+        let vless = mk(
+            "vless-front",
+            "vless",
+            "front.example.com",
+            "vless://11111111-2222-3333-4444-555555555555@front.example.com:443?security=tls&type=tcp#vless",
+        );
+        let http_front = mk(
+            "http-front",
+            "http",
+            "http.example.com",
+            &format!(
+                "mihomo://{}",
+                crate::base64::encode(
+                    json!({"type":"http","server":"http.example.com","port":8080}).to_string().as_bytes()
+                )
+            ),
+        );
+        let hy2 = mk(
+            "hy2-exit",
+            "hysteria2",
+            "hy2.example.com",
+            "hysteria2://secret@hy2.example.com:443/?sni=hy2.example.com#hy2",
+        );
+        let snell = mk(
+            "snell-exit",
+            "snell",
+            "snell.example.com",
+            &format!(
+                "mihomo://{}",
+                crate::base64::encode(
+                    json!({"type":"snell","server":"snell.example.com","port":8443,"psk":"secret","version":4,"udp":true})
+                        .to_string()
+                        .as_bytes()
+                )
+            ),
+        );
+        let wg_front = mk(
+            "wg-front",
+            "wireguard",
+            "wg.example.com",
+            &format!(
+                "mihomo://{}",
+                crate::base64::encode(
+                    json!({"type":"wireguard","server":"wg.example.com","port":51820,"ip":"10.0.0.2","private-key":"k","public-key":"p"})
+                        .to_string()
+                        .as_bytes()
+                )
+            ),
+        );
+
+        // TCP traffic through Hysteria2 exit requires UDP on the front hop.
+        assert_eq!(front_network_for_exit(std::slice::from_ref(&hy2), "tcp"), "udp");
+        // UDP traffic through VLESS TCP exit only requires TCP on the front hop.
+        assert_eq!(front_network_for_exit(std::slice::from_ref(&vless), "udp"), "tcp");
+        // UDP traffic through Snell v4 exit requires UDP on the front hop, so HTTP front must fail chain_error.
+        assert_eq!(front_network_for_exit(std::slice::from_ref(&snell), "udp"), "udp");
+        assert!(chain_error(&[http_front.clone(), snell.clone()], "udp").is_some());
+        assert!(chain_error(&[http_front.clone(), hy2.clone()], "tcp").is_some());
+        assert!(chain_error(&[vless.clone(), hy2.clone()], "tcp").is_none());
+
+        // TCP exit hops keep their domain name for remote resolution by the front proxy,
+        // while QUIC/UDP exit hops (or hops over WireGuard) resolve via loop-free bootstrap DNS.
+        let rendered_vless = render_node(&vless, None).unwrap();
+        let rendered_hy2 = render_node(&hy2, None).unwrap();
+        assert!(!hop_needs_local_ip_resolution(&vless, &vless, &rendered_vless));
+        assert!(hop_needs_local_ip_resolution(&vless, &hy2, &rendered_hy2));
+        assert!(hop_needs_local_ip_resolution(&wg_front, &vless, &rendered_vless));
     }
 }
