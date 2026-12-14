@@ -10,11 +10,14 @@ const git = (directory, args) => spawnSync('git', ['apply', ...args, patch], {cw
 export function responsiveShellApplied(directory) {
   const hooksPath = join(directory, 'src/ui/hooks.ts');
   const desktopSidebarPath = join(directory, 'src/ui/styles/desktop-sidebar.css');
+  const viteConfigPath = join(directory, 'vite.config.ts');
   if (
     existsSync(hooksPath) &&
     readFileSync(hooksPath, 'utf8').includes('export const sidebarQuery = `(min-width: ${breakpoints.md}px)`;') &&
     existsSync(desktopSidebarPath) &&
-    readFileSync(desktopSidebarPath, 'utf8').includes('--rp-sidebar-width: 224px;')
+    readFileSync(desktopSidebarPath, 'utf8').includes('--rp-sidebar-width: 224px;') &&
+    existsSync(viteConfigPath) &&
+    readFileSync(viteConfigPath, 'utf8').includes("cssTarget: ['chrome100', 'safari15', 'firefox100', 'edge100']")
   ) {
     return true;
   }

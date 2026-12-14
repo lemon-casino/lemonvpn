@@ -13,7 +13,7 @@ diff --git a/src/ui/hooks.ts b/src/ui/hooks.ts
 diff --git a/src/ui/styles/desktop-sidebar.css b/src/ui/styles/desktop-sidebar.css
 --- a/src/ui/styles/desktop-sidebar.css
 +++ b/src/ui/styles/desktop-sidebar.css
-@@ -1,8 +1,13 @@
+@@ -1,8 +1,8 @@
 -@media (min-width: 1024px) {
 +@media (min-width: 768px) {
    .rp-desktop-shell {
@@ -21,14 +21,21 @@ diff --git a/src/ui/styles/desktop-sidebar.css b/src/ui/styles/desktop-sidebar.c
 +    --rp-sidebar-width: 224px;
      --rp-sidebar-padding: 12px;
    }
-+  @media (min-width: 1024px) {
-+    .rp-desktop-shell {
-+      --rp-sidebar-width: 248px;
-+    }
-+  }
    .rp-desktop-shell .rp-desktop-brand {
      font-size: 23px;
      font-weight: 750;
+@@ -261,6 +261,11 @@
+     padding-block-start: 2px;
+   }
+ }
++@media (min-width: 1024px) {
++  .rp-desktop-shell {
++    --rp-sidebar-width: 248px;
++  }
++}
+ .rp-desktop-footer {
+   display: flex;
+   align-items: center;
 diff --git a/src/ui/styles/feature-details.css b/src/ui/styles/feature-details.css
 --- a/src/ui/styles/feature-details.css
 +++ b/src/ui/styles/feature-details.css
@@ -228,3 +235,15 @@ diff --git a/src/ui/styles/tables-forms.css b/src/ui/styles/tables-forms.css
    .rp-table[data-flow] :is([role='row'][data-key], [role='rowheader'], [role='gridcell']) {
      scroll-margin-block-start: 37px;
    }
+diff --git a/vite.config.ts b/vite.config.ts
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -186,7 +186,7 @@
+     target: ['es2022'],
+     // Terser reduces total gzip size without moving lazy modules into the shell.
+     minify: 'terser',
+-    cssTarget: ['chrome120', 'safari17', 'firefox121', 'edge120'],
++    cssTarget: ['chrome100', 'safari15', 'firefox100', 'edge100'],
+     cssMinify,
+     rollupOptions: {
+       input: {
