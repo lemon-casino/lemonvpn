@@ -1,0 +1,1439 @@
+diff --git a/src/features/nodes/qrDecode.ts b/src/features/nodes/qrDecode.ts
+new file mode 100644
+--- /dev/null
++++ b/src/features/nodes/qrDecode.ts
+@@ -0,0 +1,909 @@
++// Pure-TypeScript QR Code decoder (versions 1–40, L/M/Q/H, Reed-Solomon GF(256))
++// with optional native BarcodeDetector fast path and zero external dependencies.
++
++type Point = {x: number; y: number};
++
++// ---- GF(256) arithmetic (primitive polynomial 0x11D) ----
++const GF_EXP = new Uint8Array(512);
++const GF_LOG = new Uint8Array(256);
++{
++  let x = 1;
++  for (let i = 0; i < 255; i++) {
++    GF_EXP[i] = x;
++    GF_LOG[x] = i;
++    x <<= 1;
++    if (x & 0x100) x ^= 0x11d;
++  }
++  for (let i = 255; i < 512; i++) GF_EXP[i] = GF_EXP[i - 255];
++}
++
++const gfMul = (a: number, b: number) => (a === 0 || b === 0 ? 0 : GF_EXP[GF_LOG[a] + GF_LOG[b]]);
++const gfInv = (a: number) => GF_EXP[255 - GF_LOG[a]];
++
++function rsDecode(codewords: Uint8Array, ecCount: number): boolean {
++  const n = codewords.length;
++  const syndromes = new Uint8Array(ecCount);
++  let hasError = false;
++  for (let i = 0; i < ecCount; i++) {
++    let sum = 0;
++    const alpha = GF_EXP[i];
++    for (let j = 0; j < n; j++) sum = gfMul(sum, alpha) ^ codewords[j];
++    syndromes[i] = sum;
++    if (sum !== 0) hasError = true;
++  }
++  if (!hasError) return true;
++
++  // Berlekamp-Massey algorithm to find error locator polynomial C(x)
++  let C = [1];
++  let B = [1];
++  let L = 0;
++  let m = 1;
++  let b = 1;
++  for (let r = 0; r < ecCount; r++) {
++    let d = syndromes[r];
++    for (let i = 1; i <= L; i++) d ^= gfMul(C[i], syndromes[r - i]);
++    if (d === 0) {
++      m++;
++    } else {
++      const T = C.slice();
++      const coef = gfMul(d, gfInv(b));
++      while (C.length < B.length + m) C.push(0);
++      for (let i = 0; i < B.length; i++) C[i + m] ^= gfMul(coef, B[i]);
++      if (2 * L <= r) {
++        L = r + 1 - L;
++        B = T;
++        b = d;
++        m = 1;
++      } else {
++        m++;
++      }
++    }
++  }
++  if (L > ecCount >> 1) return false;
++
++  // Chien search to locate error positions
++  const errPos: number[] = [];
++  for (let i = 0; i < n; i++) {
++    const xInv = GF_EXP[(255 - i) % 255];
++    let evalC = 0;
++    let xPow = 1;
++    for (let j = 0; j < C.length; j++) {
++      evalC ^= gfMul(C[j], xPow);
++      xPow = gfMul(xPow, xInv);
++    }
++    if (evalC === 0) errPos.push(i);
++  }
++  if (errPos.length !== L) return false;
++
++  // Error evaluator polynomial Omega(x) = S(x) * C(x) mod x^ecCount
++  const omega = new Uint8Array(ecCount);
++  for (let i = 0; i < ecCount; i++) {
++    let sum = 0;
++    for (let j = 0; j <= i && j < C.length; j++) sum ^= gfMul(C[j], syndromes[i - j]);
++    omega[i] = sum;
++  }
++
++  // Forney algorithm to compute error magnitudes
++  for (const pos of errPos) {
++    const xInv = GF_EXP[(255 - pos) % 255];
++    let num = 0;
++    let xPow = 1;
++    for (let j = 0; j < ecCount; j++) {
++      num ^= gfMul(omega[j], xPow);
++      xPow = gfMul(xPow, xInv);
++    }
++    let den = 0;
++    xPow = 1;
++    for (let j = 1; j < C.length; j += 2) {
++      den ^= gfMul(C[j], xPow);
++      xPow = gfMul(xPow, gfMul(xInv, xInv));
++    }
++    if (den === 0) return false;
++    const magnitude = gfMul(num, gfInv(den));
++    codewords[n - 1 - pos] ^= magnitude;
++  }
++  return true;
++}
++
++// ---- QR Version Tables (ISO/IEC 18004) ----
++// Alignment pattern center coordinates per version (1..40)
++const ALIGNMENT_CENTERS: number[][] = [
++  [],
++  [6, 18],
++  [6, 22],
++  [6, 26],
++  [6, 30],
++  [6, 34],
++  [6, 22, 38],
++  [6, 24, 42],
++  [6, 26, 46],
++  [6, 28, 50],
++  [6, 30, 54],
++  [6, 32, 58],
++  [6, 34, 62],
++  [6, 26, 46, 66],
++  [6, 26, 48, 70],
++  [6, 26, 50, 74],
++  [6, 30, 54, 78],
++  [6, 30, 56, 82],
++  [6, 30, 58, 86],
++  [6, 34, 62, 90],
++  [6, 28, 50, 72, 94],
++  [6, 26, 50, 74, 98],
++  [6, 30, 54, 78, 102],
++  [6, 28, 54, 80, 106],
++  [6, 32, 58, 84, 110],
++  [6, 30, 58, 86, 114],
++  [6, 34, 62, 90, 118],
++  [6, 26, 50, 74, 98, 122],
++  [6, 30, 54, 78, 102, 126],
++  [6, 26, 52, 78, 104, 130],
++  [6, 30, 56, 82, 108, 134],
++  [6, 34, 60, 86, 112, 138],
++  [6, 30, 58, 86, 114, 142],
++  [6, 34, 62, 90, 118, 146],
++  [6, 30, 54, 78, 102, 126, 150],
++  [6, 24, 50, 76, 102, 128, 154],
++  [6, 28, 54, 80, 106, 132, 158],
++  [6, 32, 58, 84, 110, 136, 162],
++  [6, 26, 54, 82, 110, 138, 166],
++  [6, 30, 58, 86, 114, 142, 170]
++];
++
++// EC block table: [ecCodewordsPerBlock, group1Blocks, group1Data, group2Blocks, group2Data]
++// Order per version: [L, M, Q, H] (format bits: L=01(1), M=00(0), Q=11(3), H=10(2))
++type EcSpec = [number, number, number, number?, number?];
++const EC_TABLE: [EcSpec, EcSpec, EcSpec, EcSpec][] = [
++  [[7, 1, 19], [10, 1, 16], [13, 1, 13], [17, 1, 9]],
++  [[10, 1, 34], [16, 1, 28], [22, 1, 22], [28, 1, 16]],
++  [[15, 1, 55], [26, 1, 44], [18, 2, 17], [22, 2, 13]],
++  [[20, 1, 80], [18, 2, 32], [26, 2, 24], [16, 4, 9]],
++  [[26, 1, 108], [24, 2, 43], [18, 2, 15, 2, 16], [22, 2, 11, 2, 12]],
++  [[18, 2, 68], [16, 4, 27], [24, 4, 19], [28, 4, 15]],
++  [[20, 2, 78], [18, 4, 31], [18, 2, 14, 4, 15], [26, 4, 13, 1, 14]],
++  [[24, 2, 97], [22, 2, 38, 2, 39], [22, 4, 18, 2, 19], [26, 4, 14, 2, 15]],
++  [[30, 2, 116], [22, 3, 36, 2, 37], [20, 4, 16, 4, 17], [24, 4, 12, 4, 13]],
++  [[18, 2, 68, 2, 69], [26, 4, 43, 1, 44], [24, 6, 19, 2, 20], [28, 6, 15, 2, 16]],
++  [[20, 4, 81], [30, 1, 50, 4, 51], [28, 4, 22, 4, 23], [24, 3, 12, 8, 13]],
++  [[24, 2, 92, 2, 93], [22, 6, 36, 2, 37], [26, 4, 20, 6, 21], [28, 7, 14, 4, 15]],
++  [[26, 4, 107], [22, 8, 37, 1, 38], [24, 8, 20, 4, 21], [22, 12, 11, 4, 12]],
++  [[30, 3, 115, 1, 116], [24, 4, 40, 5, 41], [20, 11, 16, 5, 17], [24, 11, 12, 5, 13]],
++  [[22, 5, 87, 1, 88], [24, 5, 41, 5, 42], [30, 5, 24, 7, 25], [24, 11, 12, 7, 13]],
++  [[24, 5, 98, 1, 99], [28, 7, 45, 3, 46], [24, 15, 19, 2, 20], [30, 3, 15, 13, 16]],
++  [[28, 1, 107, 5, 108], [28, 10, 46, 1, 47], [28, 1, 22, 15, 23], [28, 2, 14, 17, 15]],
++  [[30, 5, 120, 1, 121], [26, 9, 43, 4, 44], [28, 17, 22, 1, 23], [28, 2, 14, 19, 15]],
++  [[28, 3, 113, 4, 114], [26, 3, 44, 11, 45], [26, 17, 21, 4, 22], [26, 9, 13, 16, 14]],
++  [[28, 3, 107, 5, 108], [26, 3, 41, 13, 42], [30, 15, 24, 5, 25], [28, 15, 15, 10, 16]],
++  [[28, 4, 116, 4, 117], [26, 17, 42], [28, 17, 22, 6, 23], [30, 19, 16, 6, 17]],
++  [[28, 2, 111, 7, 112], [28, 17, 46], [30, 7, 24, 16, 25], [24, 34, 13]],
++  [[30, 4, 121, 5, 122], [28, 4, 47, 14, 48], [30, 11, 24, 14, 25], [30, 16, 15, 14, 16]],
++  [[30, 6, 117, 4, 118], [28, 6, 45, 14, 46], [30, 11, 24, 16, 25], [30, 30, 16, 2, 17]],
++  [[26, 8, 106, 4, 107], [28, 8, 47, 13, 48], [30, 7, 24, 22, 25], [30, 22, 15, 13, 16]],
++  [[28, 10, 114, 2, 115], [28, 19, 46, 4, 47], [28, 28, 22, 6, 23], [30, 33, 16, 4, 17]],
++  [[30, 8, 122, 4, 123], [28, 22, 45, 3, 46], [30, 8, 23, 26, 24], [30, 12, 15, 28, 16]],
++  [[30, 3, 117, 10, 118], [28, 3, 45, 23, 46], [30, 4, 24, 31, 25], [30, 11, 15, 31, 16]],
++  [[30, 7, 116, 7, 117], [28, 21, 45, 7, 46], [30, 1, 23, 37, 24], [30, 19, 15, 26, 16]],
++  [[30, 5, 115, 10, 116], [28, 19, 47, 10, 48], [30, 15, 24, 25, 25], [30, 23, 15, 25, 16]],
++  [[30, 13, 115, 3, 116], [28, 2, 46, 29, 47], [30, 42, 24, 1, 25], [30, 23, 15, 28, 16]],
++  [[30, 17, 115], [28, 10, 46, 23, 47], [30, 10, 24, 35, 25], [30, 19, 15, 35, 16]],
++  [[30, 17, 115, 1, 116], [28, 14, 46, 21, 47], [30, 29, 24, 19, 25], [30, 11, 15, 46, 16]],
++  [[30, 13, 115, 6, 116], [28, 14, 46, 23, 47], [30, 44, 24, 7, 25], [30, 59, 16, 1, 17]],
++  [[30, 12, 121, 7, 122], [28, 12, 47, 26, 48], [30, 39, 24, 14, 25], [30, 22, 15, 41, 16]],
++  [[30, 6, 121, 14, 122], [28, 6, 47, 34, 48], [30, 46, 24, 10, 25], [30, 2, 15, 64, 16]],
++  [[30, 17, 122, 4, 123], [28, 29, 46, 14, 47], [30, 49, 24, 10, 25], [30, 24, 15, 46, 16]],
++  [[30, 4, 122, 18, 123], [28, 13, 46, 32, 47], [30, 48, 24, 14, 25], [30, 42, 15, 32, 16]],
++  [[30, 20, 117, 4, 118], [28, 40, 47, 7, 48], [30, 43, 24, 22, 25], [30, 10, 15, 67, 16]],
++  [[30, 19, 118, 6, 119], [28, 18, 47, 31, 48], [30, 34, 24, 34, 25], [30, 20, 15, 61, 16]]
++];
++
++// BCH(15, 5) valid format strings (already XORed with 0x5412)
++const FORMAT_LOOKUP: [number, number][] = [
++  [0x5412, 0x00], [0x5125, 0x01], [0x5e7c, 0x02], [0x5b4b, 0x03],
++  [0x45f9, 0x04], [0x40ce, 0x05], [0x4f97, 0x06], [0x4aa0, 0x07],
++  [0x77c4, 0x08], [0x72f3, 0x09], [0x7daa, 0x0a], [0x789d, 0x0b],
++  [0x662f, 0x0c], [0x6318, 0x0d], [0x6c41, 0x0e], [0x6976, 0x0f],
++  [0x1689, 0x10], [0x13be, 0x11], [0x1ce7, 0x12], [0x19d0, 0x13],
++  [0x0762, 0x14], [0x0255, 0x15], [0x0d0c, 0x16], [0x083b, 0x17],
++  [0x355f, 0x18], [0x3068, 0x19], [0x3f31, 0x1a], [0x3a06, 0x1b],
++  [0x24b4, 0x1c], [0x2183, 0x1d], [0x2eda, 0x1e], [0x2bed, 0x1f]
++];
++
++const EC_FORMAT_MAP = [1, 0, 3, 2]; // format bits 00->M(1), 01->L(0), 10->H(3), 11->Q(2)
++
++function popcount(n: number): number {
++  let c = 0;
++  let v = n;
++  while (v) {
++    v &= v - 1;
++    c++;
++  }
++  return c;
++}
++
++function decodeFormatBits(a: number, b: number): {ecIndex: number; mask: number} | null {
++  let bestDiff = 4;
++  let bestVal = -1;
++  for (const [encoded, decoded] of FORMAT_LOOKUP) {
++    const d1 = popcount(a ^ encoded);
++    if (d1 < bestDiff) {
++      bestDiff = d1;
++      bestVal = decoded;
++    }
++    const d2 = popcount(b ^ encoded);
++    if (d2 < bestDiff) {
++      bestDiff = d2;
++      bestVal = decoded;
++    }
++  }
++  if (bestVal < 0) return null;
++  return {ecIndex: EC_FORMAT_MAP[(bestVal >> 3) & 3], mask: bestVal & 7};
++}
++
++// ---- Image Binarization (Adaptive Integral-Image Thresholding) ----
++function binarize(rgba: Uint8ClampedArray, width: number, height: number, invert = false): Uint8Array {
++  const gray = new Uint8Array(width * height);
++  const integral = new Uint32Array((width + 1) * (height + 1));
++  for (let y = 0; y < height; y++) {
++    let rowSum = 0;
++    const rowOff = y * width;
++    const iRow = (y + 1) * (width + 1);
++    const pRow = y * (width + 1);
++    for (let x = 0; x < width; x++) {
++      const idx = (rowOff + x) * 4;
++      const alpha = rgba[idx + 3];
++      // Composite transparent pixels over white
++      const r = alpha < 255 ? Math.round((rgba[idx] * alpha + 255 * (255 - alpha)) / 255) : rgba[idx];
++      const g = alpha < 255 ? Math.round((rgba[idx + 1] * alpha + 255 * (255 - alpha)) / 255) : rgba[idx + 1];
++      const b = alpha < 255 ? Math.round((rgba[idx + 2] * alpha + 255 * (255 - alpha)) / 255) : rgba[idx + 2];
++      const lum = (r * 77 + g * 150 + b * 29) >> 8;
++      gray[rowOff + x] = lum;
++      rowSum += lum;
++      integral[iRow + x + 1] = integral[pRow + x + 1] + rowSum;
++    }
++  }
++  const bits = new Uint8Array(width * height);
++  const half = Math.max(8, Math.min(48, Math.floor(Math.min(width, height) / 12)));
++  for (let y = 0; y < height; y++) {
++    const y0 = Math.max(0, y - half);
++    const y1 = Math.min(height, y + half + 1);
++    const r0 = y0 * (width + 1);
++    const r1 = y1 * (width + 1);
++    const rowOff = y * width;
++    for (let x = 0; x < width; x++) {
++      const x0 = Math.max(0, x - half);
++      const x1 = Math.min(width, x + half + 1);
++      const area = (x1 - x0) * (y1 - y0);
++      const mean = (integral[r1 + x1] - integral[r0 + x1] - integral[r1 + x0] + integral[r0 + x0]) / area;
++      const dark = gray[rowOff + x] < mean - 6;
++      bits[rowOff + x] = invert ? (dark ? 0 : 1) : dark ? 1 : 0;
++    }
++  }
++  return bits;
++}
++
++// ---- Finder Pattern Detection ----
++type Finder = {x: number; y: number; size: number; count: number};
++
++function checkRatio(counts: number[]): boolean {
++  const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
++  if (total < 7) return false;
++  const mod = total / 7;
++  const maxVar = mod * 0.65;
++  return (
++    Math.abs(counts[0] - mod) < maxVar &&
++    Math.abs(counts[1] - mod) < maxVar &&
++    Math.abs(counts[2] - 3 * mod) < 3 * maxVar &&
++    Math.abs(counts[3] - mod) < maxVar &&
++    Math.abs(counts[4] - mod) < maxVar
++  );
++}
++
++function crossCheckVertical(bits: Uint8Array, w: number, h: number, startY: number, centerX: number, maxCount: number, origTotal: number): number {
++  const counts = [0, 0, 0, 0, 0];
++  let y = startY;
++  while (y >= 0 && bits[y * w + centerX]) {
++    counts[2]++;
++    y--;
++  }
++  if (y < 0) return -1;
++  while (y >= 0 && !bits[y * w + centerX] && counts[1] <= maxCount) {
++    counts[1]++;
++    y--;
++  }
++  if (y < 0 || counts[1] > maxCount) return -1;
++  while (y >= 0 && bits[y * w + centerX] && counts[0] <= maxCount) {
++    counts[0]++;
++    y--;
++  }
++  if (counts[0] > maxCount) return -1;
++
++  y = startY + 1;
++  while (y < h && bits[y * w + centerX]) {
++    counts[2]++;
++    y++;
++  }
++  if (y === h) return -1;
++  while (y < h && !bits[y * w + centerX] && counts[3] <= maxCount) {
++    counts[3]++;
++    y++;
++  }
++  if (y === h || counts[3] > maxCount) return -1;
++  while (y < h && bits[y * w + centerX] && counts[4] <= maxCount) {
++    counts[4]++;
++    y++;
++  }
++  if (counts[4] > maxCount) return -1;
++
++  const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
++  if (5 * Math.abs(total - origTotal) >= 2 * origTotal) return -1;
++  return checkRatio(counts) ? y - counts[4] - counts[3] - counts[2] / 2 : -1;
++}
++
++function crossCheckHorizontal(bits: Uint8Array, w: number, startX: number, centerY: number, maxCount: number, origTotal: number): number {
++  const counts = [0, 0, 0, 0, 0];
++  const row = centerY * w;
++  let x = startX;
++  while (x >= 0 && bits[row + x]) {
++    counts[2]++;
++    x--;
++  }
++  if (x < 0) return -1;
++  while (x >= 0 && !bits[row + x] && counts[1] <= maxCount) {
++    counts[1]++;
++    x--;
++  }
++  if (x < 0 || counts[1] > maxCount) return -1;
++  while (x >= 0 && bits[row + x] && counts[0] <= maxCount) {
++    counts[0]++;
++    x--;
++  }
++  if (counts[0] > maxCount) return -1;
++
++  x = startX + 1;
++  while (x < w && bits[row + x]) {
++    counts[2]++;
++    x++;
++  }
++  if (x === w) return -1;
++  while (x < w && !bits[row + x] && counts[3] <= maxCount) {
++    counts[3]++;
++    x++;
++  }
++  if (x === w || counts[3] > maxCount) return -1;
++  while (x < w && bits[row + x] && counts[4] <= maxCount) {
++    counts[4]++;
++    x++;
++  }
++  if (counts[4] > maxCount) return -1;
++
++  const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
++  if (5 * Math.abs(total - origTotal) >= 2 * origTotal) return -1;
++  return checkRatio(counts) ? x - counts[4] - counts[3] - counts[2] / 2 : -1;
++}
++
++function findFinderPatterns(bits: Uint8Array, w: number, h: number): Finder[] {
++  const found: Finder[] = [];
++  const step = Math.max(1, Math.min(3, Math.floor(h / 180)));
++
++  const handle = (counts: number[], y: number, endX: number) => {
++    const total = counts[0] + counts[1] + counts[2] + counts[3] + counts[4];
++    const cx0 = endX - counts[4] - counts[3] - counts[2] / 2;
++    const cy = crossCheckVertical(bits, w, h, y, Math.floor(cx0), counts[2], total);
++    if (cy < 0) return;
++    const cx = crossCheckHorizontal(bits, w, Math.floor(cx0), Math.floor(cy), counts[2], total);
++    if (cx < 0) return;
++    const size = total / 7;
++    for (const f of found) {
++      if (Math.abs(f.x - cx) <= size * 2 && Math.abs(f.y - cy) <= size * 2 && Math.abs(f.size - size) <= Math.max(1, f.size * 0.5)) {
++        const n = f.count + 1;
++        f.x = (f.x * f.count + cx) / n;
++        f.y = (f.y * f.count + cy) / n;
++        f.size = (f.size * f.count + size) / n;
++        f.count = n;
++        return;
++      }
++    }
++    found.push({x: cx, y: cy, size, count: 1});
++  };
++
++  for (let y = 0; y < h; y += step) {
++    const counts = [0, 0, 0, 0, 0];
++    let state = 0;
++    const row = y * w;
++    for (let x = 0; x < w; x++) {
++      if (bits[row + x]) {
++        if ((state & 1) === 1) state++;
++        counts[state]++;
++      } else if ((state & 1) === 0) {
++        if (state === 4) {
++          if (checkRatio(counts)) {
++            handle(counts, y, x);
++            counts[0] = counts[2];
++            counts[1] = counts[3];
++            counts[2] = counts[4];
++            counts[3] = 1;
++            counts[4] = 0;
++            state = 3;
++          } else {
++            counts[0] = counts[2];
++            counts[1] = counts[3];
++            counts[2] = counts[4];
++            counts[3] = 1;
++            counts[4] = 0;
++            state = 3;
++          }
++        } else {
++          state++;
++          counts[state]++;
++        }
++      } else {
++        counts[state]++;
++      }
++    }
++    if (state === 4 && checkRatio(counts)) handle(counts, y, w);
++  }
++  return found.sort((a, b) => b.count - a.count);
++}
++
++const dist = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
++
++function orderFinders(three: [Finder, Finder, Finder]): [Finder, Finder, Finder] {
++  const d01 = dist(three[0], three[1]);
++  const d12 = dist(three[1], three[2]);
++  const d02 = dist(three[0], three[2]);
++  let topLeft: Finder;
++  let a: Finder;
++  let b: Finder;
++  if (d12 >= d01 && d12 >= d02) {
++    topLeft = three[0];
++    a = three[1];
++    b = three[2];
++  } else if (d02 >= d01 && d02 >= d12) {
++    topLeft = three[1];
++    a = three[0];
++    b = three[2];
++  } else {
++    topLeft = three[2];
++    a = three[0];
++    b = three[1];
++  }
++  // Cross product (b - topLeft) x (a - topLeft): in screen coords (y down), if a is topRight and b is bottomLeft, cross < 0.
++  const cross = (b.x - topLeft.x) * (a.y - topLeft.y) - (b.y - topLeft.y) * (a.x - topLeft.x);
++  return cross > 0 ? [topLeft, b, a] : [topLeft, a, b]; // [topLeft, topRight, bottomLeft]
++}
++
++// ---- Perspective Transform (4-point Homography) ----
++function squareToQuad(p0: Point, p1: Point, p2: Point, p3: Point) {
++  const dx3 = p0.x - p1.x + p2.x - p3.x;
++  const dy3 = p0.y - p1.y + p2.y - p3.y;
++  if (Math.abs(dx3) < 1e-9 && Math.abs(dy3) < 1e-9) {
++    return [p1.x - p0.x, p2.x - p1.x, p0.x, p1.y - p0.y, p2.y - p1.y, p0.y, 0, 0, 1];
++  }
++  const dx1 = p1.x - p2.x;
++  const dx2 = p3.x - p2.x;
++  const dy1 = p1.y - p2.y;
++  const dy2 = p3.y - p2.y;
++  const den = dx1 * dy2 - dx2 * dy1;
++  const a13 = (dx3 * dy2 - dx2 * dy3) / den;
++  const a23 = (dx1 * dy3 - dx3 * dy1) / den;
++  return [p1.x - p0.x + a13 * p1.x, p3.x - p0.x + a23 * p3.x, p0.x, p1.y - p0.y + a13 * p1.y, p3.y - p0.y + a23 * p3.y, p0.y, a13, a23, 1];
++}
++
++function adjoint(m: number[]) {
++  return [
++    m[4] * m[8] - m[5] * m[7],
++    m[2] * m[7] - m[1] * m[8],
++    m[1] * m[5] - m[2] * m[4],
++    m[5] * m[6] - m[3] * m[8],
++    m[0] * m[8] - m[2] * m[6],
++    m[2] * m[3] - m[0] * m[5],
++    m[3] * m[7] - m[4] * m[6],
++    m[1] * m[6] - m[0] * m[7],
++    m[0] * m[4] - m[1] * m[3]
++  ];
++}
++
++function mul3(a: number[], b: number[]) {
++  const out = new Array<number>(9);
++  for (let r = 0; r < 3; r++) {
++    for (let c = 0; c < 3; c++) {
++      out[r * 3 + c] = a[r * 3] * b[c] + a[r * 3 + 1] * b[3 + c] + a[r * 3 + 2] * b[6 + c];
++    }
++  }
++  return out;
++}
++
++function quadToQuad(s0: Point, s1: Point, s2: Point, s3: Point, d0: Point, d1: Point, d2: Point, d3: Point) {
++  return mul3(squareToQuad(d0, d1, d2, d3), adjoint(squareToQuad(s0, s1, s2, s3)));
++}
++
++function findAlignmentPattern(bits: Uint8Array, w: number, h: number, estX: number, estY: number, modSize: number): Point | null {
++  const radius = Math.max(8, Math.round(modSize * 5));
++  const x0 = Math.max(0, Math.floor(estX - radius));
++  const x1 = Math.min(w - 1, Math.ceil(estX + radius));
++  const y0 = Math.max(0, Math.floor(estY - radius));
++  const y1 = Math.min(h - 1, Math.ceil(estY + radius));
++  let best: {x: number; y: number; err: number} | null = null;
++  for (let y = y0; y <= y1; y++) {
++    const counts = [0, 0, 0];
++    let state = 0;
++    const row = y * w;
++    for (let x = x0; x <= x1; x++) {
++      const dark = bits[row + x] === 1;
++      if (state === 0) {
++        if (!dark) {
++          counts[0]++;
++        } else if (counts[0] > 0) {
++          state = 1;
++          counts[1] = 1;
++        }
++      } else if (state === 1) {
++        if (dark) {
++          counts[1]++;
++        } else {
++          state = 2;
++          counts[2] = 1;
++        }
++      } else {
++        if (!dark) {
++          counts[2]++;
++        } else {
++          // Check 1:1:1 white-black-white inside the 5x5 alignment pattern
++          if (Math.abs(counts[0] - modSize) < modSize * 0.6 && Math.abs(counts[1] - modSize) < modSize * 0.6 && Math.abs(counts[2] - modSize) < modSize * 0.6) {
++            const cx = x - counts[2] - counts[1] / 2;
++            const err = Math.hypot(cx - estX, y - estY);
++            if (!best || err < best.err) best = {x: cx, y, err};
++          }
++          counts[0] = counts[2];
++          counts[1] = 1;
++          counts[2] = 0;
++          state = 1;
++        }
++      }
++    }
++  }
++  return best ? {x: best.x, y: best.y} : null;
++}
++
++function sampleMatrix(bits: Uint8Array, w: number, h: number, dim: number, H: number[]): Uint8Array {
++  const mat = new Uint8Array(dim * dim);
++  for (let y = 0; y < dim; y++) {
++    const sy = y + 0.5;
++    for (let x = 0; x < dim; x++) {
++      const sx = x + 0.5;
++      const denom = H[6] * sx + H[7] * sy + H[8];
++      const ix = Math.floor((H[0] * sx + H[1] * sy + H[2]) / denom);
++      const iy = Math.floor((H[3] * sx + H[4] * sy + H[5]) / denom);
++      if (ix >= 0 && ix < w && iy >= 0 && iy < h) mat[y * dim + x] = bits[iy * w + ix];
++    }
++  }
++  return mat;
++}
++
++// ---- Matrix Decoding ----
++function maskBit(mask: number, r: number, c: number): boolean {
++  switch (mask) {
++    case 0: return ((r + c) & 1) === 0;
++    case 1: return (r & 1) === 0;
++    case 2: return c % 3 === 0;
++    case 3: return (r + c) % 3 === 0;
++    case 4: return (((r >> 1) + Math.floor(c / 3)) & 1) === 0;
++    case 5: return ((r * c) & 1) + ((r * c) % 3) === 0;
++    case 6: return ((((r * c) & 1) + ((r * c) % 3)) & 1) === 0;
++    case 7: return ((((r + c) & 1) + ((r * c) % 3)) & 1) === 0;
++    default: return false;
++  }
++}
++
++function buildFunctionMask(version: number, dim: number): Uint8Array {
++  const fn = new Uint8Array(dim * dim);
++  const fill = (x0: number, y0: number, x1: number, y1: number) => {
++    for (let y = Math.max(0, y0); y <= Math.min(dim - 1, y1); y++) {
++      for (let x = Math.max(0, x0); x <= Math.min(dim - 1, x1); x++) fn[y * dim + x] = 1;
++    }
++  };
++  // Finders + separators + format info
++  fill(0, 0, 8, 8);
++  fill(dim - 8, 0, dim - 1, 8);
++  fill(0, dim - 8, 8, dim - 1);
++  // Timing patterns
++  fill(6, 0, 6, dim - 1);
++  fill(0, 6, dim - 1, 6);
++  // Version info
++  if (version >= 7) {
++    fill(dim - 11, 0, dim - 9, 5);
++    fill(0, dim - 11, 5, dim - 9);
++  }
++  // Alignment patterns
++  const centers = ALIGNMENT_CENTERS[version - 1];
++  for (const cy of centers) {
++    for (const cx of centers) {
++      if ((cx <= 8 && cy <= 8) || (cx >= dim - 9 && cy <= 8) || (cx <= 8 && cy >= dim - 9)) continue;
++      fill(cx - 2, cy - 2, cx + 2, cy + 2);
++    }
++  }
++  return fn;
++}
++
++function decodeMatrix(mat: Uint8Array, dim: number): string | null {
++  const version = (dim - 17) >> 2;
++  if (version < 1 || version > 40 || version * 4 + 17 !== dim) return null;
++
++  const bit = (x: number, y: number) => mat[y * dim + x];
++  let fmt1 = 0;
++  for (let i = 0; i <= 5; i++) fmt1 = (fmt1 << 1) | bit(i, 8);
++  fmt1 = (fmt1 << 1) | bit(7, 8);
++  fmt1 = (fmt1 << 1) | bit(8, 8);
++  fmt1 = (fmt1 << 1) | bit(8, 7);
++  for (let i = 5; i >= 0; i--) fmt1 = (fmt1 << 1) | bit(8, i);
++
++  let fmt2 = 0;
++  for (let i = dim - 1; i >= dim - 7; i--) fmt2 = (fmt2 << 1) | bit(8, i);
++  for (let i = dim - 8; i < dim; i++) fmt2 = (fmt2 << 1) | bit(i, 8);
++
++  const fmt = decodeFormatBits(fmt1, fmt2);
++  if (!fmt) return null;
++
++  const fnMask = buildFunctionMask(version, dim);
++  const spec = EC_TABLE[version - 1][fmt.ecIndex];
++  const ecPerBlock = spec[0];
++  const g1Count = spec[1];
++  const g1Data = spec[2];
++  const g2Count = spec[3] ?? 0;
++  const g2Data = spec[4] ?? 0;
++  const totalCodewords = g1Count * (g1Data + ecPerBlock) + g2Count * (g2Data + ecPerBlock);
++  const raw = new Uint8Array(totalCodewords);
++
++  let byteIdx = 0;
++  let curByte = 0;
++  let bitCount = 0;
++  let upward = true;
++  for (let col = dim - 1; col > 0; col -= 2) {
++    if (col === 6) col--;
++    for (let i = 0; i < dim; i++) {
++      const y = upward ? dim - 1 - i : i;
++      for (let dx = 0; dx < 2; dx++) {
++        const x = col - dx;
++        if (fnMask[y * dim + x]) continue;
++        const v = mat[y * dim + x] ^ (maskBit(fmt.mask, y, x) ? 1 : 0);
++        curByte = (curByte << 1) | v;
++        if (++bitCount === 8) {
++          if (byteIdx < totalCodewords) raw[byteIdx++] = curByte;
++          curByte = 0;
++          bitCount = 0;
++        }
++      }
++    }
++    upward = !upward;
++  }
++  if (byteIdx < totalCodewords) return null;
++
++  // De-interleave blocks
++  const numBlocks = g1Count + g2Count;
++  const blocks: {data: number; cw: Uint8Array}[] = [];
++  for (let i = 0; i < g1Count; i++) blocks.push({data: g1Data, cw: new Uint8Array(g1Data + ecPerBlock)});
++  for (let i = 0; i < g2Count; i++) blocks.push({data: g2Data, cw: new Uint8Array(g2Data + ecPerBlock)});
++
++  let offset = 0;
++  const maxData = Math.max(g1Data, g2Data);
++  for (let i = 0; i < maxData; i++) {
++    for (let b = 0; b < numBlocks; b++) {
++      if (i < blocks[b].data) blocks[b].cw[i] = raw[offset++];
++    }
++  }
++  for (let i = 0; i < ecPerBlock; i++) {
++    for (let b = 0; b < numBlocks; b++) {
++      blocks[b].cw[blocks[b].data + i] = raw[offset++];
++    }
++  }
++
++  // Error-correct each block and concatenate data bytes
++  const totalData = g1Count * g1Data + g2Count * g2Data;
++  const data = new Uint8Array(totalData);
++  let outPos = 0;
++  for (const block of blocks) {
++    if (!rsDecode(block.cw, ecPerBlock)) return null;
++    data.set(block.cw.subarray(0, block.data), outPos);
++    outPos += block.data;
++  }
++
++  return parseBitStream(data, version);
++}
++
++const ALPHANUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
++
++function parseBitStream(bytes: Uint8Array, version: number): string | null {
++  let bitPos = 0;
++  const totalBits = bytes.length * 8;
++  const read = (n: number): number => {
++    if (bitPos + n > totalBits) return -1;
++    let v = 0;
++    for (let i = 0; i < n; i++) {
++      v = (v << 1) | ((bytes[bitPos >> 3] >> (7 - (bitPos & 7))) & 1);
++      bitPos++;
++    }
++    return v;
++  };
++  const countBits = (mode: number) => {
++    const tier = version <= 9 ? 0 : version <= 26 ? 1 : 2;
++    if (mode === 1) return [10, 12, 14][tier];
++    if (mode === 2) return [9, 11, 13][tier];
++    if (mode === 4) return [8, 16, 16][tier];
++    if (mode === 8) return [8, 10, 12][tier];
++    return 0;
++  };
++
++  const chunks: Uint8Array[] = [];
++  const encoder = new TextEncoder();
++  while (bitPos + 4 <= totalBits) {
++    const mode = read(4);
++    if (mode <= 0) break;
++    if (mode === 7) {
++      // ECI assignment
++      const first = read(8);
++      if (first < 0) return null;
++      if ((first & 0x80) !== 0) {
++        if ((first & 0xc0) === 0x80) read(8);
++        else if ((first & 0xe0) === 0xc0) read(16);
++      }
++      continue;
++    }
++    if (mode === 1) {
++      let count = read(countBits(1));
++      if (count < 0) return null;
++      let s = '';
++      while (count >= 3) {
++        const v = read(10);
++        if (v < 0 || v >= 1000) return null;
++        s += String(v).padStart(3, '0');
++        count -= 3;
++      }
++      if (count === 2) {
++        const v = read(7);
++        if (v < 0 || v >= 100) return null;
++        s += String(v).padStart(2, '0');
++      } else if (count === 1) {
++        const v = read(4);
++        if (v < 0 || v >= 10) return null;
++        s += String(v);
++      }
++      chunks.push(encoder.encode(s));
++    } else if (mode === 2) {
++      let count = read(countBits(2));
++      if (count < 0) return null;
++      let s = '';
++      while (count >= 2) {
++        const v = read(11);
++        if (v < 0) return null;
++        s += (ALPHANUM[Math.floor(v / 45)] ?? '') + (ALPHANUM[v % 45] ?? '');
++        count -= 2;
++      }
++      if (count === 1) {
++        const v = read(6);
++        if (v < 0) return null;
++        s += ALPHANUM[v] ?? '';
++      }
++      chunks.push(encoder.encode(s));
++    } else if (mode === 4) {
++      const count = read(countBits(4));
++      if (count < 0) return null;
++      const buf = new Uint8Array(count);
++      for (let i = 0; i < count; i++) {
++        const b = read(8);
++        if (b < 0) return null;
++        buf[i] = b;
++      }
++      chunks.push(buf);
++    } else {
++      break;
++    }
++  }
++  const totalLen = chunks.reduce((s, c) => s + c.length, 0);
++  if (!totalLen) return null;
++  const merged = new Uint8Array(totalLen);
++  let p = 0;
++  for (const c of chunks) {
++    merged.set(c, p);
++    p += c.length;
++  }
++  return new TextDecoder('utf-8', {fatal: false}).decode(merged);
++}
++
++function tryDecodeBinary(bits: Uint8Array, w: number, h: number): string | null {
++  const finders = findFinderPatterns(bits, w, h);
++  if (finders.length < 3) return null;
++  const maxTry = Math.min(finders.length, 6);
++  for (let i = 0; i < maxTry; i++) {
++    for (let j = i + 1; j < maxTry; j++) {
++      for (let k = j + 1; k < maxTry; k++) {
++        const [tl, tr, bl] = orderFinders([finders[i], finders[j], finders[k]]);
++        const avgSize = (tl.size + tr.size + bl.size) / 3;
++        if (avgSize < 1.2) continue;
++        const dTop = dist(tl, tr);
++        const dLeft = dist(tl, bl);
++        if (Math.abs(dTop - dLeft) > Math.max(dTop, dLeft) * 0.3) continue;
++        const rawDim = Math.round((dTop + dLeft) / (2 * avgSize)) + 7;
++        const baseVer = Math.max(1, Math.min(40, Math.round((rawDim - 17) / 4)));
++        for (const dv of [0, -1, 1]) {
++          const ver = baseVer + dv;
++          if (ver < 1 || ver > 40) continue;
++          const dim = 17 + 4 * ver;
++          const brEst: Point = {x: tr.x - tl.x + bl.x, y: tr.y - tl.y + bl.y};
++          const candidates: [Point, Point][] = [];
++          if (ver >= 2) {
++            const c = dim - 7;
++            const ratio = (c - 3.5) / (dim - 7);
++            const aEst: Point = {
++              x: tl.x + (tr.x - tl.x) * ratio + (bl.x - tl.x) * ratio,
++              y: tl.y + (tr.y - tl.y) * ratio + (bl.y - tl.y) * ratio
++            };
++            const align = findAlignmentPattern(bits, w, h, aEst.x, aEst.y, avgSize);
++            if (align) candidates.push([{x: c + 0.5, y: c + 0.5}, align]);
++          }
++          candidates.push([{x: dim - 3.5, y: dim - 3.5}, brEst]);
++          for (const [srcCorner, dstCorner] of candidates) {
++            const H = quadToQuad(
++              {x: 3.5, y: 3.5},
++              {x: dim - 3.5, y: 3.5},
++              srcCorner,
++              {x: 3.5, y: dim - 3.5},
++              tl,
++              tr,
++              dstCorner,
++              bl
++            );
++            const mat = sampleMatrix(bits, w, h, dim, H);
++            const text = decodeMatrix(mat, dim);
++            if (text) return text;
++          }
++        }
++      }
++    }
++  }
++  return null;
++}
++
++export function decodeQrFromRgba(rgba: Uint8ClampedArray, width: number, height: number): string | null {
++  if (width < 21 || height < 21) return null;
++  for (const invert of [false, true]) {
++    const bits = binarize(rgba, width, height, invert);
++    const decoded = tryDecodeBinary(bits, width, height);
++    if (decoded) return decoded;
++  }
++  return null;
++}
++
++type BarcodeDetectorLike = {detect: (source: ImageBitmapSource) => Promise<Array<{rawValue?: string}>>};
++type BarcodeDetectorCtor = new (options?: {formats?: string[]}) => BarcodeDetectorLike;
++
++export async function decodeQrFromImageBlob(blob: Blob): Promise<string | null> {
++  const bitmap = await createImageBitmap(blob);
++  try {
++    const Detector = (globalThis as {BarcodeDetector?: BarcodeDetectorCtor}).BarcodeDetector;
++    if (Detector) {
++      try {
++        const results = await new Detector({formats: ['qr_code']}).detect(bitmap);
++        const value = results.find(item => item.rawValue?.trim())?.rawValue?.trim();
++        if (value) return value;
++      } catch {
++        // Fall through to pure-TS decoder when native BarcodeDetector is unavailable or unsupported.
++      }
++    }
++    const maxSide = 1200;
++    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
++    const width = Math.max(1, Math.round(bitmap.width * scale));
++    const height = Math.max(1, Math.round(bitmap.height * scale));
++    const canvas = document.createElement('canvas');
++    canvas.width = width;
++    canvas.height = height;
++    const ctx = canvas.getContext('2d', {willReadFrequently: true});
++    if (!ctx) return null;
++    ctx.fillStyle = '#ffffff';
++    ctx.fillRect(0, 0, width, height);
++    ctx.drawImage(bitmap, 0, 0, width, height);
++    const {data} = ctx.getImageData(0, 0, width, height);
++    return decodeQrFromRgba(data, width, height);
++  } finally {
++    bitmap.close();
++  }
++}
+diff --git a/src/features/nodes/importLinks.test.ts b/src/features/nodes/importLinks.test.ts
+new file mode 100644
+--- /dev/null
++++ b/src/features/nodes/importLinks.test.ts
+@@ -0,0 +1,56 @@
++import {describe, expect, it} from 'vitest';
++import {detectImportLinks, expandImportLinks, nodeLinkName} from './importLinks';
++
++describe('CSV and delimited proxy import', () => {
++  it('parses host,port,user,pass CSV rows into socks5 links', () => {
++    const csv = '12.12.102.77,8006,disp_63c46551,Aurora123123=\n12.12.106.42,8011,disp_63c46551,Aurora123123=';
++    expect(detectImportLinks(csv)).toEqual({kind: 'node', count: 2});
++    const links = expandImportLinks(csv);
++    expect(links).toEqual([
++      'socks5://disp_63c46551:Aurora123123%3D@12.12.102.77:8006#12.12.102.77-8006',
++      'socks5://disp_63c46551:Aurora123123%3D@12.12.106.42:8011#12.12.106.42-8011'
++    ]);
++    expect(nodeLinkName(links[0])).toBe('12.12.102.77-8006');
++  });
++
++  it('skips CSV headers and supports optional remarks, colon format, and no-auth rows', () => {
++    const text = [
++      'ip,port,username,password,remark',
++      '"12.12.102.77","8006","disp_63c46551","Aurora123123=","US-8006"',
++      '12.12.106.42:8011:user1:pass1',
++      '10.0.0.1,1080'
++    ].join('\n');
++    expect(detectImportLinks(text)).toEqual({kind: 'node', count: 3});
++    const links = expandImportLinks(text);
++    expect(links).toEqual([
++      'socks5://disp_63c46551:Aurora123123%3D@12.12.102.77:8006#US-8006',
++      'socks5://user1:pass1@12.12.106.42:8011#12.12.106.42-8011',
++      'socks5://10.0.0.1:1080#10.0.0.1-1080'
++    ]);
++  });
++});
++
++describe('Shadowrocket HTTP/HTTPS Base64 proxy links', () => {
++  it('decodes Shadowrocket https://base64 proxy QR links as mihomo HTTP+TLS nodes', () => {
++    const qrLink = 'https://dXNlci1kaXNwXzYzYzQ2NTUxOkF1cm9yYTEyMzEyMz1AZGlzcC5veHlsYWJzLmlvOjgwMDY?remarks=FENG%208006%20-%2012.12.102.77';
++    expect(detectImportLinks(qrLink)).toEqual({kind: 'node', count: 1});
++    const [link] = expandImportLinks(qrLink);
++    expect(link.startsWith('mihomo://')).toBe(true);
++    expect(nodeLinkName(link)).toBe('FENG 8006 - 12.12.102.77');
++    const payload = JSON.parse(atob(link.slice('mihomo://'.length)));
++    expect(payload).toEqual({
++      name: 'FENG 8006 - 12.12.102.77',
++      type: 'http',
++      server: 'disp.oxylabs.io',
++      port: 8006,
++      username: 'user-disp_63c46551',
++      password: 'Aurora123123=',
++      tls: true
++    });
++  });
++
++  it('keeps real https subscription URLs classified as subscriptions', () => {
++    expect(detectImportLinks('https://example.org/sub?token=abc')).toEqual({kind: 'subscription', count: 1});
++    expect(detectImportLinks('http://sub.example.com:8080/api/v1/client/subscribe')).toEqual({kind: 'subscription', count: 1});
++  });
++});
+diff --git a/src/features/nodes/Nodes.tsx b/src/features/nodes/Nodes.tsx
+--- a/src/features/nodes/Nodes.tsx
++++ b/src/features/nodes/Nodes.tsx
+@@ -1,4 +1,4 @@
+-import {lazy, Suspense, type FormEvent} from 'react';
++import {lazy, Suspense, useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent} from 'react';
+ import {useT} from '../../i18n';
+ import {
+   Button,
+@@ -14,8 +14,10 @@
+   Switch,
+   Tabs,
+   TextField,
+-  TextTooltip
++  TextTooltip,
++  toast
+ } from '../../ui/ui';
++import {decodeQrFromImageBlob} from './qrDecode';
+ import {TextArea} from '../../ui/TextArea';
+ import {DataTable} from '../../ui/Table';
+ import {NodeLatency} from './Latency';
+@@ -81,6 +83,88 @@
+     updateGroups,
+     setUpdateGroups
+   } = useNodesPage(props);
++  const [scanningQr, setScanningQr] = useState(false);
++  const qrInputRef = useRef<HTMLInputElement>(null);
++  const fileInputRef = useRef<HTMLInputElement>(null);
++  const latestFormValue = useRef(form.value);
++  latestFormValue.current = form.value;
++  const latestSetAddLink = useRef(setAddLink);
++  latestSetAddLink.current = setAddLink;
++
++  const appendImportedText = useCallback((items: string[]) => {
++    const cleaned = items.map(s => s.trim()).filter(Boolean);
++    if (!cleaned.length) return;
++    const prev = latestFormValue.current.trim();
++    latestSetAddLink.current(prev ? `${prev}\n${cleaned.join('\n')}` : cleaned.join('\n'));
++  }, []);
++
++  const decodeQrBlobs = useCallback(
++    async (blobs: Blob[]) => {
++      if (!blobs.length || submitting) return;
++      setScanningQr(true);
++      try {
++        const decoded: string[] = [];
++        for (const blob of blobs) {
++          try {
++            const text = await decodeQrFromImageBlob(blob);
++            if (text?.trim()) decoded.push(text.trim());
++          } catch {}
++        }
++        if (decoded.length) {
++          appendImportedText(decoded);
++          toast('positive', t('nodes.qrDecoded', {n: decoded.length}));
++        } else {
++          toast('warning', t('nodes.qrNotFound'));
++        }
++      } finally {
++        setScanningQr(false);
++      }
++    },
++    [appendImportedText, submitting, t]
++  );
++
++  useEffect(() => {
++    if (!adding) return;
++    const onPaste = (event: ClipboardEvent) => {
++      const data = event.clipboardData;
++      if (!data) return;
++      const images: Blob[] = [];
++      for (const item of Array.from(data.items ?? [])) {
++        if (item.kind === 'file' && item.type.startsWith('image/')) {
++          const file = item.getAsFile();
++          if (file) images.push(file);
++        }
++      }
++      if (!images.length) {
++        for (const file of Array.from(data.files ?? [])) {
++          if (file.type.startsWith('image/')) images.push(file);
++        }
++      }
++      if (!images.length) return;
++      event.preventDefault();
++      void decodeQrBlobs(images);
++    };
++    window.addEventListener('paste', onPaste);
++    return () => window.removeEventListener('paste', onPaste);
++  }, [adding, decodeQrBlobs]);
++
++  const onQrFilesSelected = (event: ChangeEvent<HTMLInputElement>) => {
++    const files = Array.from(event.target.files ?? []);
++    event.target.value = '';
++    if (files.length) void decodeQrBlobs(files);
++  };
++
++  const onTextFileSelected = (event: ChangeEvent<HTMLInputElement>) => {
++    const files = Array.from(event.target.files ?? []);
++    event.target.value = '';
++    if (!files.length) return;
++    void Promise.all(files.map(file => file.text())).then(contents => {
++      const nonEmpty = contents.map(c => c.trim()).filter(Boolean);
++      if (nonEmpty.length) appendImportedText(nonEmpty);
++      else toast('warning', t('nodes.fileEmpty'));
++    });
++  };
++
+   const intro = (
+     <HelpRow help={{title: t('nav.subscriptions'), text: t('nodes.sourceHelp')}}>
+       <span className="rp-note">{t('nodes.note')}</span>
+@@ -208,6 +289,16 @@
+                 (detected.kind === 'node' ? (nodeLinkError ?? undefined) : detected.kind === 'subscription' ? (subscriptionErrors.url ?? undefined) : undefined)
+               }
+             />
++            <div className="rp-cluster">
++              <Button isDisabled={submitting || scanningQr} isPending={scanningQr} onPress={() => qrInputRef.current?.click()}>
++                {scanningQr ? t('nodes.qrScanning') : t('nodes.importQrButton')}
++              </Button>
++              <Button isDisabled={submitting || scanningQr} onPress={() => fileInputRef.current?.click()}>
++                {t('nodes.importFileButton')}
++              </Button>
++              <input ref={qrInputRef} type="file" accept="image/*" multiple hidden onChange={onQrFilesSelected} />
++              <input ref={fileInputRef} type="file" accept=".csv,.txt,text/csv,text/plain" multiple hidden onChange={onTextFileSelected} />
++            </div>
+             {(detected.kind === 'node' || detected.kind === 'subscription') && (
+               <span className="rp-label" role="status">
+                 {t(detected.kind === 'subscription' ? 'nodes.autoSubscription' : 'nodes.autoNodes', {n: detected.count})}
+diff --git a/src/features/nodes/importLinks.ts b/src/features/nodes/importLinks.ts
+--- a/src/features/nodes/importLinks.ts
++++ b/src/features/nodes/importLinks.ts
+@@ -75,8 +75,195 @@
+   return new TextDecoder('utf-8', {fatal: false}).decode(bytes).replace(/\0+$/, '');
+ }
+ 
++function encodeBase64Utf8(text: string): string {
++  const bytes = new TextEncoder().encode(text);
++  let binary = '';
++  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
++  return btoa(binary);
++}
++
++function isValidHost(host: string): boolean {
++  const clean = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
++  if (!clean || clean.length > 253 || /\s/.test(clean)) return false;
++  // IPv4
++  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(clean)) {
++    return clean.split('.').every(part => Number(part) >= 0 && Number(part) <= 255);
++  }
++  // IPv6
++  if (clean.includes(':')) return /^[0-9a-f:.]+$/i.test(clean);
++  // Domain / hostname (must contain a dot or be localhost)
++  return clean === 'localhost' || (/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i.test(clean) && /[a-z]/i.test(clean));
++}
++
++function parsePort(raw: string): number | null {
++  if (!/^\d{1,5}$/.test(raw)) return null;
++  const n = Number(raw);
++  return n >= 1 && n <= 65535 ? n : null;
++}
++
++function splitHostPort(raw: string): {host: string; port: number} | null {
++  const trimmed = raw.trim();
++  if (!trimmed) return null;
++  let host = '';
++  let portStr = '';
++  if (trimmed.startsWith('[')) {
++    const close = trimmed.indexOf(']');
++    if (close === -1 || trimmed[close + 1] !== ':') return null;
++    host = trimmed.slice(1, close);
++    portStr = trimmed.slice(close + 2);
++  } else {
++    const colon = trimmed.lastIndexOf(':');
++    if (colon <= 0) return null;
++    host = trimmed.slice(0, colon);
++    portStr = trimmed.slice(colon + 1);
++  }
++  const port = parsePort(portStr);
++  if (!port || !isValidHost(host)) return null;
++  return {host, port};
++}
++
++// Shadowrocket HTTP/HTTPS proxy links: http(s)://<base64([user:pass@]host:port)>[?remarks=...][#name]
++// Distinct from normal subscription URLs because the authority has no dot and no path, and Base64-decodes to [user:pass@]host:port.
++function parseShadowrocketHttpProxy(line: string): string | null {
++  const match = /^(https?):\/\/([A-Za-z0-9+/_=-]+)(?:\?([^#]*))?(?:#(.*))?$/i.exec(line.trim());
++  if (!match) return null;
++  const [, rawScheme, encodedAuth, rawQuery = '', rawHash = ''] = match;
++  if (encodedAuth.includes('.') || encodedAuth.includes('/')) return null;
++  const decoded = decodeBase64Text(encodedAuth)?.trim();
++  if (!decoded || /[\r\n]/.test(decoded)) return null;
++
++  let username = '';
++  let password = '';
++  let hostPortPart = decoded;
++  const atIndex = decoded.lastIndexOf('@');
++  if (atIndex !== -1) {
++    const userInfo = decoded.slice(0, atIndex);
++    hostPortPart = decoded.slice(atIndex + 1);
++    const colonIndex = userInfo.indexOf(':');
++    if (colonIndex !== -1) {
++      username = userInfo.slice(0, colonIndex);
++      password = userInfo.slice(colonIndex + 1);
++    } else {
++      username = userInfo;
++    }
++  }
++  const hp = splitHostPort(hostPortPart);
++  if (!hp) return null;
++
++  const params = new URLSearchParams(rawQuery);
++  let name = '';
++  if (rawHash) {
++    try {
++      name = decodeURIComponent(rawHash).trim();
++    } catch {
++      name = rawHash.trim();
++    }
++  }
++  if (!name) name = (params.get('remarks') ?? params.get('remark') ?? params.get('ps') ?? '').trim();
++  if (!name) name = `${hp.host}-${hp.port}`;
++
++  const tls =
++    rawScheme.toLowerCase() === 'https' ||
++    ['1', 'true', 'tls'].includes((params.get('tls') ?? params.get('security') ?? '').trim().toLowerCase());
++  const skipVerify = ['1', 'true'].includes(
++    (params.get('allowInsecure') ?? params.get('allowinsecure') ?? params.get('insecure') ?? params.get('skip-cert-verify') ?? '').trim().toLowerCase()
++  );
++  const sni = (params.get('sni') ?? params.get('peer') ?? '').trim();
++
++  const proxy: Record<string, unknown> = {
++    name,
++    type: 'http',
++    server: hp.host,
++    port: hp.port
++  };
++  if (username) proxy.username = username;
++  if (password) proxy.password = password;
++  if (tls) proxy.tls = true;
++  if (skipVerify) proxy['skip-cert-verify'] = true;
++  if (sni) proxy.sni = sni;
++
++  return `mihomo://${encodeBase64Utf8(JSON.stringify(proxy))}`;
++}
++
++function unquoteCsvCell(raw: string): string {
++  const s = raw.trim();
++  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
++    return s.slice(1, -1).replace(/""/g, '"').trim();
++  }
++  return s;
++}
++
++function splitCsvRow(line: string, delimiter: string): string[] {
++  const out: string[] = [];
++  let cur = '';
++  let inQuote = false;
++  for (let i = 0; i < line.length; i++) {
++    const ch = line[i];
++    if (ch === '"') {
++      if (inQuote && line[i + 1] === '"') {
++        cur += '"';
++        i++;
++      } else {
++        inQuote = !inQuote;
++      }
++    } else if (ch === delimiter && !inQuote) {
++      out.push(unquoteCsvCell(cur));
++      cur = '';
++    } else {
++      cur += ch;
++    }
++  }
++  out.push(unquoteCsvCell(cur));
++  return out;
++}
++
++function isProxyCsvHeader(line: string): boolean {
++  const lower = line.trim().toLowerCase();
++  return /^(?:ip|host|server|address|地址)\s*[,;\t:]\s*(?:port|端口)(?:[,;\t:]|$)/i.test(lower);
++}
++
++// Parses delimited proxy rows such as:
++// - CSV: `12.12.102.77,8006,disp_63c46551,Aurora123123=` (optional 5th column remark, or 2-column `host,port`)
++// - Colon/semicolon/tab: `12.12.102.77:8006:user:pass` / `12.12.102.77;8006;user;pass` / `12.12.102.77\t8006\tuser\tpass`
++function parseDelimitedProxyLine(line: string): string | null {
++  const trimmed = line.replace(/^\ufeff/, '').trim();
++  if (!trimmed || trimmed.includes('://')) return null;
++
++  let parts: string[] | null = null;
++  for (const delim of [',', '\t', ';']) {
++    if (trimmed.includes(delim)) {
++      parts = splitCsvRow(trimmed, delim);
++      break;
++    }
++  }
++  if (!parts && trimmed.includes(':')) {
++    // Support `host:port:user:pass` (4 or 5 parts) without misclassifying bare IPv6 addresses
++    const colonParts = trimmed.split(':').map(s => s.trim());
++    if (colonParts.length >= 4 && colonParts.length <= 5 && isValidHost(colonParts[0]) && parsePort(colonParts[1])) {
++      parts = colonParts;
++    }
++  }
++  if (!parts || (parts.length !== 2 && parts.length !== 4 && parts.length !== 5)) return null;
++
++  const host = parts[0];
++  const port = parsePort(parts[1]);
++  if (!port || !isValidHost(host)) return null;
++
++  const user = parts.length >= 4 ? parts[2] : '';
++  const pass = parts.length >= 4 ? parts[3] : '';
++  const remark = (parts.length === 5 ? parts[4] : '') || `${host}-${port}`;
++  const formattedHost = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
++  const auth = user || pass ? `${encodeURIComponent(user)}:${encodeURIComponent(pass)}@` : '';
++  return sanitizeDecodedLink(`socks5://${auth}${formattedHost}:${port}#${encodeURIComponent(remark)}`);
++}
++
++function normalizeNodeLine(line: string): string {
++  return parseShadowrocketHttpProxy(line) ?? parseDelimitedProxyLine(line) ?? line;
++}
++
+ function isKnownNodeLine(line: string, schemes?: readonly string[] | null): boolean {
+-  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(line)?.[1].toLowerCase();
++  const normalized = normalizeNodeLine(line);
++  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(normalized)?.[1].toLowerCase();
+   if (!scheme || scheme === 'http' || scheme === 'https') return false;
+   return nodeSchemes.has(scheme) || Boolean(schemes?.includes(scheme));
+ }
+@@ -101,14 +280,21 @@
+   return rows.length > 0 && rows.some(row => isKnownNodeLine(row, schemes)) ? rows : null;
+ }
+ 
+-// Unpacks a pasted v2rayN Base64 subscription payload into individual share links; leaves URLs and plain lines intact.
++// Unpacks a pasted v2rayN Base64 subscription payload, Shadowrocket HTTP/HTTPS proxy links,
++// and CSV/delimited proxy rows into individual share links; leaves subscription URLs intact.
+ export function expandImportLinks(value: string, schemes?: readonly string[] | null): string[] {
+-  const lines = value
++  const rawLines = value
++    .replace(/^\ufeff/, '')
+     .split(/\r?\n/)
+     .map(line => line.trim())
+     .filter(Boolean);
+-  if (!lines.length) return [];
+-  const hasExplicitSchemeOrUrl = lines.some(line => {
++  if (!rawLines.length) return [];
++
++  const hasDelimitedProxy = rawLines.some(line => parseDelimitedProxyLine(line) !== null);
++  const lines = hasDelimitedProxy ? rawLines.filter(line => !isProxyCsvHeader(line)) : rawLines;
++  const normalized = lines.map(normalizeNodeLine);
++
++  const hasExplicitSchemeOrUrl = normalized.some(line => {
+     if (line.startsWith('#') || line.startsWith('//')) return false;
+     if (/^[a-z][a-z0-9+.-]*:\/\//i.test(line)) return true;
+     const completed = completeSubscriptionUrl(line);
+@@ -119,17 +304,17 @@
+     }
+     return false;
+   });
+-  if (hasExplicitSchemeOrUrl) return lines;
++  if (hasExplicitSchemeOrUrl) return normalized;
+ 
+   const filtered = lines.filter(line => !line.startsWith('#') && !line.startsWith('//') && !/^(?:status|remarks)=/i.test(line));
+-  if (!filtered.length) return lines;
++  if (!filtered.length) return normalized;
+ 
+   let candidate = filtered.join('');
+   for (let depth = 0; depth < 2; depth++) {
+     const decoded = decodeBase64Text(candidate);
+     if (!decoded) break;
+     const extracted = extractShareLines(decoded, schemes);
+-    if (extracted) return extracted;
++    if (extracted) return extracted.map(normalizeNodeLine);
+     candidate = decoded.trim();
+   }
+ 
+@@ -137,10 +322,10 @@
+   for (const line of filtered) {
+     const decoded = decodeBase64Text(line);
+     const extracted = decoded ? extractShareLines(decoded, schemes) : null;
+-    if (extracted) perLine.push(...extracted);
++    if (extracted) perLine.push(...extracted.map(normalizeNodeLine));
+   }
+   if (perLine.length) return perLine;
+-  return lines;
++  return normalized;
+ }
+ 
+ // Classify locally: an HTTP URL is never probed to guess its contents.
+@@ -180,6 +365,19 @@
+       if (remark) return cleanName(remark);
+     } catch {}
+   }
++  if (/^mihomo:\/\//i.test(link)) {
++    const encoded = link.slice(link.indexOf('://') + 3).split(/[?#]/, 1)[0];
++    const decoded = decodeBase64Text(encoded);
++    if (decoded) {
++      try {
++        const data: unknown = JSON.parse(decoded.trim());
++        if (data && typeof data === 'object') {
++          if ('name' in data && typeof data.name === 'string' && data.name.trim()) return cleanName(data.name.trim());
++          if ('server' in data && typeof data.server === 'string' && data.server.trim()) return cleanName(data.server.trim());
++        }
++      } catch {}
++    }
++  }
+   if (/^vmess:\/\//i.test(link)) {
+     const encoded = link.slice(link.indexOf('://') + 3).split(/[?#]/, 1)[0];
+     const decoded = decodeBase64Text(encoded) ?? decodeBase64Text(encoded.replace(/\/+$/, ''));
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1332,8 +1332,14 @@
+   "nodes.agentInvalid": "Up to 256 printable ASCII characters",
+   "nodes.anyGroup": "All groups",
+   "nodes.anyProtocol": "All protocols",
+-  "nodes.autoLinkHelp": "Paste a subscription URL or node share links. Type is detected automatically; put each node link on its own line.",
++  "nodes.autoLinkHelp": "Paste a subscription URL, node share links, CSV rows (host,port,user,pass), or press Ctrl+V with a QR code image.",
+   "nodes.autoLinkLabel": "Subscription or node links",
++  "nodes.importQrButton": "Scan QR image",
++  "nodes.importFileButton": "Import CSV / text",
++  "nodes.qrScanning": "Scanning QR code…",
++  "nodes.qrDecoded": "Decoded {n} QR code(s).",
++  "nodes.qrNotFound": "No QR code found in the image.",
++  "nodes.fileEmpty": "The selected file is empty.",
+   "nodes.autoMixed": "Add subscription URLs and node links separately. Your pasted content is kept.",
+   "nodes.autoMultipleSubscriptions": "Add one subscription URL at a time. Multiple node links can be pasted together.",
+   "nodes.autoNodeUnavailable": "This backend does not support adding nodes.",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -1194,8 +1194,14 @@
+   "nodes.agentInvalid": "最多 256 个可打印的 ASCII 字符",
+   "nodes.anyGroup": "全部组",
+   "nodes.anyProtocol": "全部协议",
+-  "nodes.autoLinkHelp": "粘贴订阅地址或节点分享链接，自动识别类型；多条节点链接每行一条。",
++  "nodes.autoLinkHelp": "粘贴订阅地址、节点链接、CSV（地址,端口,账号,密码），或直接 Ctrl+V 粘贴二维码图片。",
+   "nodes.autoLinkLabel": "订阅地址或节点链接",
++  "nodes.importQrButton": "识别二维码图片",
++  "nodes.importFileButton": "导入 CSV / 文本",
++  "nodes.qrScanning": "正在识别二维码…",
++  "nodes.qrDecoded": "已从二维码识别 {n} 条内容。",
++  "nodes.qrNotFound": "未在图片中识别到有效二维码。",
++  "nodes.fileEmpty": "所选文件为空。",
+   "nodes.autoMixed": "请将订阅地址与节点链接分开添加，已保留粘贴内容。",
+   "nodes.autoMultipleSubscriptions": "每次添加一个订阅地址；节点链接可一次粘贴多条。",
+   "nodes.autoNodeUnavailable": "当前后端不支持添加节点。",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -1144,8 +1144,14 @@
+   "nodes.anyGroup": "全部群組",
+   "nodes.anyLatency": "全部延遲",
+   "nodes.anyProtocol": "全部協定",
+-  "nodes.autoLinkHelp": "貼上訂閱網址或節點分享連結，自動辨識類型；多條節點連結每行一條。",
++  "nodes.autoLinkHelp": "貼上訂閱網址、節點連結、CSV（位址,連接埠,帳號,密碼），或直接 Ctrl+V 貼上 QR Code 圖片。",
+   "nodes.autoLinkLabel": "訂閱網址或節點連結",
++  "nodes.importQrButton": "辨識 QR Code 圖片",
++  "nodes.importFileButton": "匯入 CSV / 文字",
++  "nodes.qrScanning": "正在辨識 QR Code…",
++  "nodes.qrDecoded": "已從 QR Code 辨識 {n} 筆內容。",
++  "nodes.qrNotFound": "未在圖片中辨識到有效 QR Code。",
++  "nodes.fileEmpty": "所選檔案為空。",
+   "nodes.autoMixed": "請將訂閱網址與節點連結分開新增，已保留貼上的內容。",
+   "nodes.autoMultipleSubscriptions": "每次新增一個訂閱網址；節點連結可一次貼上多條。",
+   "nodes.autoNodeUnavailable": "目前後端不支援新增節點。",
