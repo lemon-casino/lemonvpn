@@ -1,0 +1,268 @@
+diff --git a/src/features/rules/RuleDispatch.tsx b/src/features/rules/RuleDispatch.tsx
+--- a/src/features/rules/RuleDispatch.tsx
++++ b/src/features/rules/RuleDispatch.tsx
+@@ -30,6 +30,15 @@
+ import {OutboundPillMenu, useRulesRuntime} from '../shared/resources/common';
+ import {ProviderEntries, RemoveResource, ResourceEditor, referencesProvider} from '../shared/resources/ResourceManager';
+ 
++const DIRECT_ONLY_PRESET_IDS = new Set([
++  'preset_ads',
++  'preset_local_domains',
++  'preset_private_networks',
++  'preset_cn_domains',
++  'preset_cn_ip',
++  'preset_bilibili'
++]);
++
+ function extractProviderId(condition: string): string | null {
+   const match = /^\s*ruleset\(\s*(?:'([^']+)'|"([^"]+)"|([a-zA-Z0-9_-]+))\s*\)\s*$/i.exec(condition);
+   return match ? (match[1] ?? match[2] ?? match[3] ?? null) : null;
+@@ -67,35 +76,57 @@
+   const [dropState, setDropState] = useState<{id: string; after: boolean} | null>(null);
+ 
+   const ruleGroups = activeData?.rule_groups ?? [];
++  const providers = runtimeModel.data?.document.providers ?? [];
++  const bindings = runtimeModel.data?.document.bindings ?? [];
++  const resolvers = runtimeModel.data?.document.resolvers ?? [];
++  const resourcesMeta = runtimeModel.data?.resources ?? [];
++  const userRules = activeData?.user_rules ?? [];
++
++  const directOverseasBindings = useMemo(
++    () =>
++      bindings.filter(b => {
++        if (b.outbound !== 'direct') return false;
++        const pid = extractProviderId(b.condition);
++        return pid !== null && !DIRECT_ONLY_PRESET_IDS.has(pid);
++      }),
++    [bindings]
++  );
++
++  const canBatchRetarget = groupOutbounds.length > 0 && (ruleGroups.length > 0 || directOverseasBindings.length > 0);
++  const hasRemoteResolvers = resolvers.length > 0;
++
+   useEffect(() => {
++    const hasRecommended = directOverseasBindings.length > 0;
+     if (!ruleGroups.length) {
+-      if (replaceFrom && replaceFrom !== '__all_proxy__') setReplaceFrom('');
++      if (hasRecommended) {
++        if (replaceFrom !== '__recommended_direct__') setReplaceFrom('__recommended_direct__');
++      } else if (replaceFrom && replaceFrom !== '__all_proxy__') {
++        setReplaceFrom('');
++      }
+       return;
+     }
+-    if (!replaceFrom || (replaceFrom !== '__all_proxy__' && !ruleGroups.some(g => g.name === replaceFrom))) {
++    const validSpecial =
++      replaceFrom === '__all_proxy__' || (replaceFrom === '__recommended_direct__' && hasRecommended);
++    if (!replaceFrom || (!validSpecial && !ruleGroups.some(g => g.name === replaceFrom))) {
+       setReplaceFrom(ruleGroups[0].name);
+     }
+-  }, [ruleGroups, replaceFrom]);
++  }, [ruleGroups, directOverseasBindings.length, replaceFrom]);
+ 
+   useEffect(() => {
+     if (!groupOutbounds.length) {
+       if (replaceTo) setReplaceTo('');
+       return;
+     }
+-    if (!replaceTo || !groupOutbounds.includes(replaceTo) || (replaceFrom !== '__all_proxy__' && replaceTo === replaceFrom && groupOutbounds.length > 1)) {
++    const isSpecial = replaceFrom === '__all_proxy__' || replaceFrom === '__recommended_direct__';
++    if (!replaceTo || !groupOutbounds.includes(replaceTo) || (!isSpecial && replaceTo === replaceFrom && groupOutbounds.length > 1)) {
+       const candidate = groupOutbounds.find(g => g !== replaceFrom) ?? groupOutbounds[0];
+       setReplaceTo(candidate);
+     }
+-    if (!batchTargetOutbound) {
++    if (!batchTargetOutbound || (batchTargetOutbound === 'direct' && primaryGroup)) {
+       setBatchTargetOutbound(primaryGroup ?? 'direct');
+     }
+   }, [groupOutbounds, replaceFrom, replaceTo, batchTargetOutbound, primaryGroup]);
+ 
+-  const providers = runtimeModel.data?.document.providers ?? [];
+-  const bindings = runtimeModel.data?.document.bindings ?? [];
+-  const resourcesMeta = runtimeModel.data?.resources ?? [];
+-  const userRules = activeData?.user_rules ?? [];
+-
+   const providerById = useMemo(() => new Map(providers.map(p => [p.id, p])), [providers]);
+   const resourceById = useMemo(() => new Map(resourcesMeta.map(r => [r.id, r])), [resourcesMeta]);
+   const unboundProviders = useMemo(
+@@ -128,13 +161,15 @@
+     if (!replaceTo || activeOutbound.busy) return;
+     try {
+       const result =
+-        replaceFrom === '__all_proxy__'
+-          ? await activeOutbound.switchOutbound({scope: 'all_proxy', target_group: replaceTo})
+-          : await activeOutbound.switchOutbound({
+-              scope: 'primary',
+-              from_group: replaceFrom || undefined,
+-              target_group: replaceTo
+-            });
++        replaceFrom === '__recommended_direct__'
++          ? await activeOutbound.switchOutbound({scope: 'recommended_direct', target_group: replaceTo})
++          : replaceFrom === '__all_proxy__'
++            ? await activeOutbound.switchOutbound({scope: 'all_proxy', target_group: replaceTo})
++            : await activeOutbound.switchOutbound({
++                scope: 'primary',
++                from_group: replaceFrom || undefined,
++                target_group: replaceTo
++              });
+       if (!result) return;
+       toast('positive', t('dispatch.batchApplied', {n: result.updated_count, name: result.target_group}));
+       setBatchOpen(false);
+@@ -143,6 +178,17 @@
+     }
+   };
+ 
++  const applyRecommendedDirect = async (targetGroup: string) => {
++    if (!targetGroup || activeOutbound.busy) return;
++    try {
++      const result = await activeOutbound.switchOutbound({scope: 'recommended_direct', target_group: targetGroup});
++      if (!result) return;
++      toast('positive', t('dispatch.batchApplied', {n: result.updated_count, name: result.target_group}));
++    } catch (err) {
++      toast('negative', t('policy.active.switchFailed', {name: targetGroup, error: err instanceof Error ? err.message : String(err)}));
++    }
++  };
++
+   const changeFallback = async (nextFallback: string) => {
+     if (!nextFallback || nextFallback === activeData?.fallback_outbound || activeOutbound.busy) return;
+     try {
+@@ -287,9 +333,12 @@
+         id: g.name,
+         label: t('dispatch.batchScopeGroupShort', {name: g.name, n: g.count})
+       })),
+-      {id: '__all_proxy__', label: t('dispatch.batchScopeAllProxyShort')}
++      ...(ruleGroups.length > 0 ? [{id: '__all_proxy__', label: t('dispatch.batchScopeAllProxyShort')}] : []),
++      ...(directOverseasBindings.length > 0
++        ? [{id: '__recommended_direct__', label: t('dispatch.batchScopeDirectOverseas', {n: directOverseasBindings.length})}]
++        : [])
+     ],
+-    [ruleGroups, t]
++    [ruleGroups, directOverseasBindings.length, t]
+   );
+   const currentScopeLabel = scopeChoices.find(c => c.id === replaceFrom)?.label ?? replaceFrom;
+ 
+@@ -308,6 +357,18 @@
+         </InlineAlert>
+       )}
+       {activeData?.mode === 'direct' && <InlineAlert tone="informative">{t('dispatch.directModeNotice')}</InlineAlert>}
++      {activeData?.mode === 'rule' && primaryGroup && ruleGroups.length === 0 && directOverseasBindings.length > 0 && (
++        <InlineAlert
++          tone="informative"
++          action={
++            <Button small accent isPending={activeOutbound.busy} onPress={() => void applyRecommendedDirect(primaryGroup)}>
++              {t('dispatch.assignOverseasAction', {name: primaryGroup})}
++            </Button>
++          }
++        >
++          {t('dispatch.assignOverseasNotice', {n: directOverseasBindings.length, name: primaryGroup})}
++        </InlineAlert>
++      )}
+ 
+       {activeOutbound.supported && activeData && (
+         <Card className="rp-dispatch-topbar">
+@@ -388,13 +449,14 @@
+                 <span className="rp-dispatch-kv-label">{t('dispatch.dnsShort')}</span>
+                 <OutboundPillMenu
+                   model={runtimeModel}
+-                  disabled={activeOutbound.busy}
+-                  label={t('dispatch.dnsOutboundLabel')}
+-                  value={activeData.dns_proxy_outbound ?? 'direct'}
++                  disabled={activeOutbound.busy || !hasRemoteResolvers}
++                  label={hasRemoteResolvers ? t('dispatch.dnsOutboundLabel') : t('dispatch.dnsUnconfiguredHint')}
++                  value={hasRemoteResolvers ? (activeData.dns_proxy_outbound ?? 'direct') : ''}
++                  placeholder={t('dispatch.dnsUnconfigured')}
+                   onChange={v => void changeDnsOutbound(v)}
+                 />
+               </span>
+-              {groupOutbounds.length > 0 && ruleGroups.length > 0 && (
++              {canBatchRetarget && (
+                 <Button small secondary={batchOpen} quiet={!batchOpen} onPress={() => setBatchOpen(v => !v)}>
+                   <Shuffle />
+                   {t('dispatch.batchToggleBtn')}
+@@ -403,7 +465,7 @@
+             </div>
+           </div>
+ 
+-          {batchOpen && groupOutbounds.length > 0 && ruleGroups.length > 0 && (
++          {batchOpen && canBatchRetarget && (
+             <div className="rp-dispatch-batch-strip">
+               <span className="rp-dispatch-batch-inline">
+                 <span className="rp-dispatch-kv-label">{t('dispatch.batchFromPrefix')}</span>
+@@ -433,7 +495,7 @@
+                   small
+                   accent
+                   isPending={activeOutbound.busy}
+-                  isDisabled={!replaceTo || (replaceFrom !== '__all_proxy__' && replaceFrom === replaceTo)}
++                  isDisabled={!replaceTo || (replaceFrom !== '__all_proxy__' && replaceFrom !== '__recommended_direct__' && replaceFrom === replaceTo)}
+                   onPress={() => void runBatchRetarget()}
+                 >
+                   {t('dispatch.batchApplyBtn')}
+diff --git a/src/features/shared/routingHandoff.ts b/src/features/shared/routingHandoff.ts
+--- a/src/features/shared/routingHandoff.ts
++++ b/src/features/shared/routingHandoff.ts
+@@ -206,7 +206,7 @@
+ 
+ export type SwitchActiveOutboundRequest = {
+   action?: 'switch' | 'set_fallback' | 'set_rule_outbound' | 'set_dns_outbound';
+-  scope?: 'primary' | 'all_proxy' | 'global';
++  scope?: 'primary' | 'all_proxy' | 'global' | 'recommended_direct';
+   target_group: string;
+   from_group?: string;
+   rule_id?: string;
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -3158,10 +3158,15 @@
+   "dispatch.unboundChip": "Unbound",
+   "dispatch.fallbackShort": "Fallback",
+   "dispatch.dnsShort": "Remote DNS",
++  "dispatch.dnsUnconfigured": "Unconfigured",
++  "dispatch.dnsUnconfiguredHint": "No remote DNS resolvers configured yet",
+   "dispatch.batchToggleBtn": "Batch Reassign",
+   "dispatch.batchFromPrefix": "Reassign",
+   "dispatch.batchScopeGroupShort": "Using {name} ({n})",
+   "dispatch.batchScopeAllProxyShort": "All proxy items",
++  "dispatch.batchScopeDirectOverseas": "Direct overseas rule-sets ({n})",
++  "dispatch.assignOverseasNotice": "{n} overseas rule-sets are currently set to Direct. Switch them to “{name}” in one click.",
++  "dispatch.assignOverseasAction": "Switch to {name}",
+   "dispatch.filterRulesets": "Rule-Sets",
+   "dispatch.filterPriority": "Priority Rules",
+   "dispatch.searchPlaceholder": "Filter rules or rule-sets…",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -2939,10 +2939,15 @@
+   "dispatch.unboundChip": "待绑定",
+   "dispatch.fallbackShort": "默认兜底",
+   "dispatch.dnsShort": "远程 DNS",
++  "dispatch.dnsUnconfigured": "未配置",
++  "dispatch.dnsUnconfiguredHint": "尚未配置远程 DNS 上游，请先在 DNS 页面添加",
+   "dispatch.batchToggleBtn": "批量换组",
+   "dispatch.batchFromPrefix": "将",
+   "dispatch.batchScopeGroupShort": "走「{name}」的项（{n}）",
+   "dispatch.batchScopeAllProxyShort": "全部代理分流项",
++  "dispatch.batchScopeDirectOverseas": "当前直连的海外规则集（{n} 项）",
++  "dispatch.assignOverseasNotice": "检测到 {n} 条海外常用规则集当前为直连，可一键切换至策略组「{name}」。",
++  "dispatch.assignOverseasAction": "一键切至 {name}",
+   "dispatch.filterRulesets": "规则集分流",
+   "dispatch.filterPriority": "优先规则",
+   "dispatch.searchPlaceholder": "筛选规则或规则集…",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -2906,10 +2906,15 @@
+   "dispatch.unboundChip": "待綁定",
+   "dispatch.fallbackShort": "預設兜底",
+   "dispatch.dnsShort": "遠端 DNS",
++  "dispatch.dnsUnconfigured": "未設定",
++  "dispatch.dnsUnconfiguredHint": "尚未設定遠端 DNS 上游，請先在 DNS 頁面新增",
+   "dispatch.batchToggleBtn": "批次換組",
+   "dispatch.batchFromPrefix": "將",
+   "dispatch.batchScopeGroupShort": "走「{name}」的項（{n}）",
+   "dispatch.batchScopeAllProxyShort": "全部代理分流項",
++  "dispatch.batchScopeDirectOverseas": "目前直連的海外規則集（{n} 項）",
++  "dispatch.assignOverseasNotice": "偵測到 {n} 條海外常用規則集目前為直連，可一鍵切換至策略組「{name}」。",
++  "dispatch.assignOverseasAction": "一鍵切至 {name}",
+   "dispatch.filterRulesets": "規則集分流",
+   "dispatch.filterPriority": "優先規則",
+   "dispatch.searchPlaceholder": "篩選規則或規則集…",

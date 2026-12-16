@@ -30,6 +30,7 @@ import {prepareV2raynBase64} from './prepare-v2rayn-base64.mjs';
 import {prepareGroupEditor} from './prepare-group-editor.mjs';
 import {prepareResponsiveShell} from './prepare-responsive-shell.mjs';
 import {prepareQrCsvImport} from './prepare-qr-csv-import.mjs';
+import {prepareDispatchPolish} from './prepare-dispatch-polish.mjs';
 
 /** Sidecar binary name, without the target triple Tauri appends. */
 const SIDECAR = 'lemonvpn-engine-stub';
@@ -149,6 +150,7 @@ function prepareFrontend(pnpm) {
   prepareGroupEditor(doonaDir);
   prepareResponsiveShell(doonaDir);
   prepareQrCsvImport(doonaDir);
+  prepareDispatchPolish(doonaDir);
   if (!existsSync(join(doonaDir, 'node_modules'))) {
     throw new Error(`${doonaDir} 尚未安装依赖:先运行 pnpm --dir doona install`);
   }

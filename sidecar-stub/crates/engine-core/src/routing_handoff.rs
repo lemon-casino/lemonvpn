@@ -1886,6 +1886,13 @@ pub(crate) fn switch_active_outbound(body: &str) -> Result<String, SourceWriteEr
             if !is_valid_dispatch_outbound(&config, target, true, false) {
                 return Err(write_error(422, "invalid_target", format!("目标 DNS 出站“{target}”无效")));
             }
+            if doc.resolvers.is_empty() && target != "direct" {
+                return Err(write_error(
+                    422,
+                    "no_remote_resolvers",
+                    "尚未配置远程 DNS 上游，请先在 DNS 页面添加上游后再切换出站",
+                ));
+            }
             let has_non_direct = doc.resolvers.iter().any(|r| r.outbound != "direct" && !r.outbound.is_empty());
             for resolver in &mut doc.resolvers {
                 let is_remote_candidate = if has_non_direct {
@@ -1923,6 +1930,34 @@ pub(crate) fn switch_active_outbound(body: &str) -> Result<String, SourceWriteEr
                     sources[0].1 = rewrite_outbound_mode(&sources[0].1, "global", Some(target))
                         .map_err(|e| write_error(422, "invalid_config", e))?;
                     updated_count += 1;
+                }
+            } else if scope == Some("recommended_direct") {
+                const DIRECT_ONLY_PRESETS: &[&str] = &[
+                    "preset_ads",
+                    "preset_local_domains",
+                    "preset_private_networks",
+                    "preset_cn_domains",
+                    "preset_cn_ip",
+                    "preset_bilibili",
+                ];
+                previous_group = Some("direct".to_owned());
+                for binding in &mut doc.bindings {
+                    if binding.outbound == "direct"
+                        && binding.condition.contains("ruleset(")
+                        && !DIRECT_ONLY_PRESETS.iter().any(|pid| {
+                            crate::rules_runtime::references_provider_id(&binding.condition, pid)
+                        })
+                    {
+                        binding.outbound = target.to_owned();
+                        updated_count += 1;
+                    }
+                }
+                if mode == "direct" {
+                    sources[0].1 = rewrite_outbound_mode(&sources[0].1, "rule", None)
+                        .map_err(|e| write_error(422, "invalid_config", e))?;
+                    if updated_count == 0 {
+                        updated_count = 1;
+                    }
                 }
             } else {
                 let from_groups: HashSet<String> = if scope == Some("all_proxy") {
