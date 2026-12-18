@@ -809,9 +809,10 @@ fn install(owner: u32) -> io::Result<()> {
 
     let job = format!("system/{NAME}");
     let was_loaded = launchd_registered(&job)?;
-    if was_loaded && !plist.is_file() {
-        return Err(err("现有 TUN 服务缺少可用于恢复注册的设置文件"));
-    }
+    // If launchd still holds an orphaned registration whose plist was removed
+    // externally, allow a clean reinstall by booting it out instead of trapping
+    // the user (installed() is false so uninstall isn't offered either).
+    let can_restore_previous = was_loaded && plist.is_file();
     let mut bootstrapped = false;
     let install_result = (|| {
         stop_launchd_broker(&job)?;
@@ -826,7 +827,7 @@ fn install(owner: u32) -> io::Result<()> {
                 stop_launchd_broker(&job)?;
             }
             files.rollback()?;
-            if was_loaded && !launchd_registered(&job)? {
+            if can_restore_previous && !launchd_registered(&job)? {
                 wait_for_daemon_exit(Duration::from_secs(10))?;
                 start_launchd_broker()?;
             }
