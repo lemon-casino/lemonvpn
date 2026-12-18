@@ -513,10 +513,10 @@ index 00000000..aae0ad60
 +}
 diff --git a/src/features/requests/requestsView.ts b/src/features/requests/requestsView.ts
 new file mode 100644
-index 00000000..e4c89c4c
+index 00000000..d60b0913
 --- /dev/null
 +++ b/src/features/requests/requestsView.ts
-@@ -0,0 +1,387 @@
+@@ -0,0 +1,449 @@
 +import {isBuiltinOutbound} from '../../dae/vocab';
 +import type {FlowSummary} from '../../api/model';
 +import {addressPort, chainPath, connectionStates, nodeLabel, sourceIp, type OutboundNames} from '../../api/selectors';
@@ -530,6 +530,7 @@ index 00000000..e4c89c4c
 +  protocol_tag?: string;
 +  via?: string;
 +  http_method?: string | null;
++  device_name?: string | null;
 +  duration_ms?: number;
 +  upload_bytes?: number;
 +  download_bytes?: number;
@@ -677,21 +678,77 @@ index 00000000..e4c89c4c
 +  return {kind: 'RULE', detail: cond, raw};
 +}
 +
-+export function normalizeClientGroup(pname: string | null | undefined, src: string | null | undefined, unknownLabel: string): {
++const KNOWN_APPS: ReadonlyArray< readonly [RegExp, string] > = [
++  [/^(?:chrome|google\s*chrome.*)$/i, 'Google Chrome'],
++  [/^(?:msedge|microsoft\s*edge.*)$/i, 'Microsoft Edge'],
++  [/^(?:firefox|firefox\s*helper.*)$/i, 'Firefox'],
++  [/^(?:safari|com\.apple\.webkit.*)$/i, 'Safari'],
++  [/^(?:brave|brave\s*browser.*)$/i, 'Brave'],
++  [/^(?:arc|arc\s*helper.*)$/i, 'Arc'],
++  [/^(?:wechat|wechatappex|weixin)$/i, '微信'],
++  [/^(?:wxwork|wxworkweb|wecom)$/i, '企业微信'],
++  [/^(?:qq|qqnt)$/i, 'QQ'],
++  [/^qqmusic$/i, 'QQ音乐'],
++  [/^cloudmusic$/i, '网易云音乐'],
++  [/^(?:dingtalk|aliim)$/i, '钉钉'],
++  [/^(?:feishu|lark)$/i, '飞书'],
++  [/^telegram$/i, 'Telegram'],
++  [/^discord$/i, 'Discord'],
++  [/^slack$/i, 'Slack'],
++  [/^code$/i, 'VS Code'],
++  [/^cursor$/i, 'Cursor'],
++  [/^antigravity$/i, 'Antigravity'],
++  [/^steam(?:webhelper)?$/i, 'Steam'],
++  [/^baidunetdisk$/i, '百度网盘'],
++  [/^thunder$/i, '迅雷'],
++  [/^douyin$/i, '抖音'],
++  [/^svchost$/i, '系统服务 (svchost)'],
++  [/^system$/i, '系统内核 (System)']
++];
++
++function isLoopbackOrFakeIp(ip: string): boolean {
++  if (!ip) return true;
++  if (ip === '127.0.0.1' || ip === '::1' || ip.startsWith('127.')) return true;
++  if (ip.startsWith('198.18.') || ip.startsWith('198.19.')) return true;
++  const lower = ip.toLowerCase();
++  return lower.startsWith('fc00:') || lower.startsWith('fdfe:dcba:');
++}
++
++export function normalizeClientGroup(
++  pname: string | null | undefined,
++  src: string | null | undefined,
++  unknownLabel: string,
++  deviceName?: string | null
++): {
 +  display: string;
 +  group: string;
 +} {
 +  const trimmed = pname?.trim();
 +  if (trimmed) {
-+    const base = trimmed
++    const stripped = trimmed
 +      .replace(/\.exe$/i, '')
 +      .replace(/\s+Helper(?:\s*\([^)]*\))?$/i, '')
-+      .replace(/AppEx$/i, '')
 +      .trim();
-+    return {display: trimmed, group: base || trimmed};
++    const matched = KNOWN_APPS.find(([re]) => re.test(stripped));
++    if (matched) {
++      const friendly = matched[1];
++      const showSub = /\s+Helper/i.test(trimmed) ? trimmed : friendly;
++      return {display: showSub, group: friendly};
++    }
++    const cleanGroup = stripped.replace(/AppEx$/i, '').trim() || trimmed;
++    return {display: stripped || trimmed, group: cleanGroup};
 +  }
++
 +  const ip = sourceIp(src ?? undefined) || src?.trim() || '';
-+  if (ip) {
++  const dev = deviceName?.trim();
++  if (dev && ip && !isLoopbackOrFakeIp(ip)) {
++    const label = `${dev} (${ip})`;
++    return {display: label, group: label};
++  }
++  if (dev) {
++    return {display: dev, group: dev};
++  }
++  if (ip && !isLoopbackOrFakeIp(ip)) {
 +    return {display: ip, group: ip};
 +  }
 +  return {display: unknownLabel, group: unknownLabel};
@@ -777,7 +834,7 @@ index 00000000..e4c89c4c
 +): RequestRowView[] {
 +  const locale = LOCALE[lang];
 +  const clock = localClockFormat(locale, true);
-+  const unknownClient = t('ui.unknown');
++  const localSystemLabel = t('req.localSystem');
 +
 +  return flows.map((flow, idx) => {
 +    const seq = typeof flow.seq === 'number' && flow.seq > 0 ? flow.seq : parseFallbackSeq(flow.id, flows.length - idx);
@@ -790,7 +847,12 @@ index 00000000..e4c89c4c
 +          ? Math.max(0, endedMs - startedMs)
 +          : 0;
 +
-+    const {display: clientDisplay, group: clientGroup} = normalizeClientGroup(flow.pname, flow.input?.src, unknownClient);
++    const {display: clientDisplay, group: clientGroup} = normalizeClientGroup(
++      flow.pname,
++      flow.input?.src,
++      localSystemLabel,
++      flow.device_name
++    );
 +    const dst = flow.input?.dst || flow.input?.domain || flow.id;
 +    const hostGroup = extractHostGroup(flow.input?.domain, flow.input?.dst, flow.id);
 +    const protocol = inferProtocolTag(flow);
@@ -906,10 +968,10 @@ index 00000000..e4c89c4c
 +}
 diff --git a/src/features/requests/requestsView.test.ts b/src/features/requests/requestsView.test.ts
 new file mode 100644
-index 00000000..1634c283
+index 00000000..aefc2041
 --- /dev/null
 +++ b/src/features/requests/requestsView.test.ts
-@@ -0,0 +1,72 @@
+@@ -0,0 +1,84 @@
 +import {describe, expect, it} from 'vitest';
 +import {buildFacets, extractHostGroup, formatCompactDuration, normalizeClientGroup, parseRuleBadge, type RequestRowView} from './requestsView';
 +
@@ -949,17 +1011,29 @@ index 00000000..1634c283
 +  });
 +
 +  it('normalizes desktop process names and LAN source IPs for client grouping', () => {
-+    expect(normalizeClientGroup('Google Chrome Helper (Aperitif)', '127.0.0.1:52110', 'Unknown')).toEqual({
++    expect(normalizeClientGroup('Google Chrome Helper (Aperitif)', '127.0.0.1:52110', '本机系统')).toEqual({
 +      display: 'Google Chrome Helper (Aperitif)',
 +      group: 'Google Chrome'
 +    });
-+    expect(normalizeClientGroup('WeChatAppEx.exe', '127.0.0.1:52111', 'Unknown')).toEqual({
-+      display: 'WeChatAppEx.exe',
-+      group: 'WeChat'
++    expect(normalizeClientGroup('chrome.exe', '198.18.0.1:52110', '本机系统')).toEqual({
++      display: 'Google Chrome',
++      group: 'Google Chrome'
 +    });
-+    expect(normalizeClientGroup(null, '192.168.0.108:44120', 'Unknown')).toEqual({
++    expect(normalizeClientGroup('WeChatAppEx.exe', '127.0.0.1:52111', '本机系统')).toEqual({
++      display: '微信',
++      group: '微信'
++    });
++    expect(normalizeClientGroup(null, '192.168.0.108:44120', '本机系统', 'Lemon-iPhone')).toEqual({
++      display: 'Lemon-iPhone (192.168.0.108)',
++      group: 'Lemon-iPhone (192.168.0.108)'
++    });
++    expect(normalizeClientGroup(null, '192.168.0.108:44120', '本机系统')).toEqual({
 +      display: '192.168.0.108',
 +      group: '192.168.0.108'
++    });
++    expect(normalizeClientGroup(null, '127.0.0.1:54321', '本机系统')).toEqual({
++      display: '本机系统',
++      group: '本机系统'
 +    });
 +  });
 +

@@ -633,7 +633,122 @@ fn input(flow: &Flow) -> String {
     )
 }
 
+static DEVICE_NAMES: OnceLock<Mutex< std::collections::HashMap<IpAddr, (Instant, Option<String>)> >> =
+    OnceLock::new();
+
+fn lookup_dhcp_lease_name(ip_str: &str) -> Option<String> {
+    for path in [
+        "/tmp/dhcp.leases",
+        "/var/lib/misc/dnsmasq.leases",
+        "/var/run/dnsmasq.leases",
+    ] {
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        for line in content.lines() {
+            // dnsmasq format: <expiry> <mac> <ip> <hostname> <client-id>
+            let mut cols = line.split_whitespace();
+            let _exp = cols.next();
+            let _mac = cols.next();
+            let Some(ip) = cols.next() else { continue };
+            let Some(name) = cols.next() else { continue };
+            if ip == ip_str && name != "*" && !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn query_reverse_ptr_name(ip: IpAddr) -> Option<String> {
+    let IpAddr::V4(v4) = ip else { return None };
+    let ip_str = v4.to_string();
+    if let Some(name) = lookup_dhcp_lease_name(&ip_str) {
+        return Some(name);
+    }
+    let o = v4.octets();
+    let ptr_name = format!("{}.{}.{}.{}.in-addr.arpa", o[3], o[2], o[1], o[0]);
+    let query = crate::dns::encode_query(0x4c56, &ptr_name, 12).ok()?;
+    let (_, servers) = crate::platform::local_dns::snapshot();
+    if servers.is_empty() {
+        return None;
+    }
+    let reply = crate::dns_local::exchange(&query, servers).ok()?;
+    let (_, answers) = crate::dns::parse_response(&reply).ok()?;
+    answers
+        .into_iter()
+        .find(|a| a.kind == "PTR")
+        .map(|a| {
+            a.data
+                .trim_end_matches('.')
+                .trim_end_matches(".lan")
+                .trim_end_matches(".local")
+                .trim_end_matches(".home.arpa")
+                .to_owned()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn resolve_lan_device_name(flow: &Flow) -> Option<String> {
+    if flow.process.is_some() {
+        return None;
+    }
+    let ip: IpAddr = flow
+        .src
+        .parse::<SocketAddr>()
+        .map(|a| a.ip())
+        .or_else(|_| flow.src.parse::<IpAddr>())
+        .ok()?;
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || crate::platform::process::is_fake_ip(ip)
+        || !crate::config::is_non_public_ip(ip)
+    {
+        return None;
+    }
+    // Check if `ip` is one of this host's own local NIC addresses
+    if let IpAddr::V4(v4) = ip {
+        if crate::platform::lan::addresses()
+            .ok()
+            .is_some_and(|list| list.iter().any(|a| a.address == v4))
+        {
+            return None;
+        }
+    }
+
+    let map = DEVICE_NAMES.get_or_init(Default::default);
+    {
+        let guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, cached)) = guard.get(&ip) {
+            if at.elapsed() < Duration::from_secs(600) {
+                return cached.clone();
+            }
+        }
+    }
+
+    // Insert placeholder immediately so concurrent rows never spawn duplicate background PTR queries
+    {
+        let mut guard = map.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.len() >= 512 {
+            guard.clear();
+        }
+        guard.insert(ip, (Instant::now(), None));
+    }
+    let _ = std::thread::Builder::new()
+        .name("lan-ptr-lookup".into())
+        .spawn(move || {
+            let resolved = query_reverse_ptr_name(ip);
+            if let Some(m) = DEVICE_NAMES.get() {
+                m.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(ip, (Instant::now(), resolved));
+            }
+        });
+    None
+}
+
 fn flow_json(flow: &Flow) -> serde_json::Value {
+    let device_name = resolve_lan_device_name(flow);
     serde_json::json!({
         "id": flow.id,
         "seq": flow.seq,
@@ -645,6 +760,7 @@ fn flow_json(flow: &Flow) -> serde_json::Value {
         "http_method": flow.http_method,
         "state": flow.state,
         "pname": flow.process.as_ref().and_then(|process| process.name.as_deref()),
+        "device_name": device_name,
         "connection_id": flow.connection_id,
         "outbound": flow.outbound,
         "chain": flow.chain,

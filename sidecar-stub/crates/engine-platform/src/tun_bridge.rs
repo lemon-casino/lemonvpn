@@ -78,7 +78,7 @@ pub fn configuration(router_port: u16, dns_port: u16, password: &str) -> io::Res
         return Err(io::Error::other("DNS 桥接端口无效"));
     }
     let mut config = json!({
-        "ipv6":true,"allow-lan":false,"mode":"rule","log-level":"warning","find-process-mode":"off",
+        "ipv6":true,"allow-lan":false,"mode":"rule","log-level":"warning","find-process-mode":"always",
         "proxies":[{"name":"LemonVPN-Router","type":"socks5","server":"127.0.0.1","port":router_port,"username":"lemonvpn-tun","password":password,"udp":true}],
         "rules":["MATCH,LemonVPN-Router"],
         "tun":{"enable":true,"device":"LemonVPN","stack":"gvisor","auto-route":true,"auto-detect-interface":true,"dns-mode":"native","strict-route":true,"mtu":1500,"dns-hijack":["any:53","tcp://any:53"],"inet6-address":["fdfe:dcba:9876::1/126"],"route-address":["0.0.0.0/1","128.0.0.0/1","::/1","8000::/1"],"route-exclude-address":ROUTE_EXCLUDE_ADDRESSES,"udp-timeout":120},
@@ -176,8 +176,34 @@ pub fn apply_processes(config: &mut Value, names: &[String]) -> io::Result<()> {
     rules.push("MATCH,LemonVPN-Router".to_owned());
     config["proxies"] = json!(proxies);
     config["rules"] = json!(rules);
-    config["find-process-mode"] = json!(if names.is_empty() { "off" } else { "always" });
+    config["find-process-mode"] = json!("always");
     Ok(())
+}
+
+pub(crate) fn compact_connections_response(raw: &str) -> Value {
+    let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|_| json!({}));
+    let mut items = Vec::new();
+    if let Some(arr) = parsed.get("connections").and_then(Value::as_array) {
+        for entry in arr.iter().rev().take(320) {
+            let Some(meta) = entry.get("metadata") else {
+                continue;
+            };
+            items.push(json!({
+                "id": entry.get("id").and_then(Value::as_str).unwrap_or(""),
+                "metadata": {
+                    "network": meta.get("network").cloned().unwrap_or(Value::Null),
+                    "sourceIP": meta.get("sourceIP").cloned().unwrap_or(Value::Null),
+                    "sourcePort": meta.get("sourcePort").cloned().unwrap_or(Value::Null),
+                    "destinationIP": meta.get("destinationIP").cloned().unwrap_or(Value::Null),
+                    "destinationPort": meta.get("destinationPort").cloned().unwrap_or(Value::Null),
+                    "host": meta.get("host").cloned().unwrap_or(Value::Null),
+                    "process": meta.get("process").cloned().unwrap_or(Value::Null),
+                    "processPath": meta.get("processPath").cloned().unwrap_or(Value::Null),
+                }
+            }));
+        }
+    }
+    json!({"ok": true, "connections": items})
 }
 
 pub(crate) fn start_tun_core(binary: &std::path::Path, directory: PathBuf, config: &mut Value) -> io::Result<CoreProcess> {
@@ -323,6 +349,16 @@ impl TunBridge {
         Ok(())
     }
     /// Fixed operation only: never expose an arbitrary privileged controller request.
+    pub fn connections(&self) -> io::Result<Value> {
+        match &self.owner {
+            Owner::Local { process, .. } => {
+                let raw = local_process(process)?.request("GET", "/connections", None)?;
+                Ok(compact_connections_response(&raw))
+            }
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+            Owner::Service => broker::request(&json!({"action": "connections"})),
+        }
+    }
     pub fn flush_fake_ip(&self)->io::Result<()>{match &self.owner{
         Owner::Local { process, .. }=>local_process(process)?.request("POST","/cache/fakeip/flush",None).map(|_|()),
         #[cfg(any(windows,target_os="macos",target_os="linux"))]

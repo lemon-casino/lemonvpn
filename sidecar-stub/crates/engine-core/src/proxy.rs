@@ -403,6 +403,19 @@ pub fn tunnel(
     target: (&str, u16),
     inbound_stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
+    let peer = client.peer_addr().ok();
+    tunnel_with_peer(client, upstream, peer, flow, decision, target, inbound_stop)
+}
+
+pub(crate) fn tunnel_with_peer(
+    client: TcpStream,
+    upstream: TcpStream,
+    peer: Option<SocketAddr>,
+    flow: Option<flows::Guard>,
+    decision: &config::Decision,
+    target: (&str, u16),
+    inbound_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
     let mut flow = flow;
     let flow_id = flow.as_ref().map(|flow| flow.id().to_owned()).unwrap_or_default();
     let started = Instant::now();
@@ -412,9 +425,8 @@ pub fn tunnel(
     }
 
     let _open = OpenConnection::new();
-    let live = client
-        .peer_addr()
-        .ok()
+    let live = peer
+        .or_else(|| client.peer_addr().ok())
         .map(|src| connections::Live::tcp_target(src, target.0, target.1, client.try_clone().ok()));
     if let Some(live) = &live {
         live.set_route(decision, flow.as_ref());

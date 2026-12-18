@@ -1,8 +1,12 @@
 //! Best-effort local ownership; ambiguous endpoints are never attributed.
-use super::ProcessInfo;
-#[cfg(target_os = "linux")]
+use super::{is_fake_ip, is_internal_process_name, ProcessInfo};
 use std::net::IpAddr;
-use std::{collections::HashSet, net::SocketAddr};
+use std::{
+    collections::{HashMap, HashSet},
+    net::SocketAddr,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 fn info(pid: u32) -> Option<ProcessInfo> {
     if pid == std::process::id() {
@@ -10,10 +14,14 @@ fn info(pid: u32) -> Option<ProcessInfo> {
     }
     #[cfg(target_os = "linux")]
     let path = std::fs::read_link(format!("/proc/{pid}/exe"))
-        .ok()?
-        .to_str()?
-        .trim_end_matches(" (deleted)")
-        .to_owned();
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.trim_end_matches(" (deleted)").to_owned()))
+        .or_else(|| {
+            std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })?;
     #[cfg(target_os = "macos")]
     let path = {
         #[link(name = "proc")]
@@ -28,7 +36,7 @@ fn info(pid: u32) -> Option<ProcessInfo> {
         String::from_utf8(bytes[..end].to_vec()).ok()?
     };
     let mut value = ProcessInfo::selector(&path);
-    if value.name.as_deref() == Some("lemonvpn-kernel") {
+    if value.name.as_deref().is_some_and(is_internal_process_name) {
         return None;
     }
     value.pid = Some(pid);
@@ -232,4 +240,237 @@ pub(super) fn owner(source: SocketAddr, network: &str) -> Option<ProcessInfo> {
         return None;
     }
     info(*owners.iter().next()?)
+}
+
+static CLAIMED_POSIX_TCP: OnceLock<Mutex<HashMap<(IpAddr, u16, IpAddr, u16), Instant>>> =
+    OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(super) fn tun_owner(
+    host: &str,
+    port: u16,
+    network: &str,
+) -> Option<(Option<SocketAddr>, ProcessInfo)> {
+    use std::fs;
+    if network != "tcp" {
+        return None;
+    }
+    let target_ip = host.parse::<IpAddr>().ok();
+    let mut candidates: Vec<(SocketAddr, SocketAddr, u64, u8)> = Vec::new();
+    for table_path in ["/proc/self/net/tcp", "/proc/self/net/tcp6"] {
+        let Ok(table) = fs::read_to_string(table_path) else {
+            continue;
+        };
+        for row in table.lines().skip(1) {
+            let fields: Vec<_> = row.split_whitespace().collect();
+            if fields.len() < 10 {
+                continue;
+            }
+            let (Some(local), Some(remote)) = (address(fields[1]), address(fields[2])) else {
+                continue;
+            };
+            if remote.port() != port
+                || local.ip().is_loopback()
+                || local.ip().is_unspecified()
+                || remote.ip().is_loopback()
+                || remote.ip().is_unspecified()
+            {
+                continue;
+            }
+            let Ok(inode) = fields[9].parse::<u64>() else {
+                continue;
+            };
+            if inode == 0 {
+                continue;
+            }
+            let tier = if Some(remote.ip()) == target_ip {
+                1
+            } else if is_fake_ip(remote.ip()) {
+                2
+            } else if target_ip.is_none() {
+                3
+            } else {
+                continue;
+            };
+            candidates.push((local, remote, inode, tier));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let best_tier = candidates.iter().map(|c| c.3).min().unwrap_or(3);
+    candidates.retain(|c| c.3 == best_tier);
+
+    let inode_set: HashSet<u64> = candidates.iter().map(|c| c.2).collect();
+    let mut inode_to_pid = HashMap::new();
+    if let Ok(entries) = fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Some(pid) = entry.file_name().to_str().and_then(|v| v.parse::<u32>().ok()) else {
+                continue;
+            };
+            let Ok(fds) = fs::read_dir(entry.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(link) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let Some(inode) = link
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("socket:["))
+                    .and_then(|s| s.strip_suffix(']'))
+                    .and_then(|s| s.parse::<u64>().ok())
+                else {
+                    continue;
+                };
+                if inode_set.contains(&inode) {
+                    inode_to_pid.insert(inode, pid);
+                }
+            }
+        }
+    }
+
+    let mut claimed = CLAIMED_POSIX_TCP
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    claimed.retain(|_, at| at.elapsed() < Duration::from_secs(180));
+
+    let mut resolved = Vec::new();
+    for (local, remote, inode, _) in candidates {
+        let Some(&pid) = inode_to_pid.get(&inode) else {
+            continue;
+        };
+        let Some(pinfo) = info(pid) else {
+            continue;
+        };
+        resolved.push((local, remote, pinfo));
+    }
+    if resolved.is_empty() {
+        return None;
+    }
+    if let Some((local, remote, pinfo)) = resolved
+        .iter()
+        .find(|(l, r, _)| !claimed.contains_key(&(l.ip(), l.port(), r.ip(), r.port())))
+    {
+        claimed.insert(
+            (local.ip(), local.port(), remote.ip(), remote.port()),
+            Instant::now(),
+        );
+        return Some((Some(*local), pinfo.clone()));
+    }
+    let first_name = resolved[0].2.name.as_deref();
+    if first_name.is_some()
+        && resolved
+            .iter()
+            .all(|(_, _, p)| p.name.as_deref() == first_name)
+    {
+        return Some((Some(resolved[0].0), resolved[0].2.clone()));
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn tun_owner(
+    host: &str,
+    port: u16,
+    network: &str,
+) -> Option<(Option<SocketAddr>, ProcessInfo)> {
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+    if network != "tcp" {
+        return None;
+    }
+    let target_ip = host.parse::<IpAddr>().ok();
+    let selection = format!("TCP:{port}");
+    let mut child = Command::new("/usr/sbin/lsof")
+        .args(["-w", "-n", "-P", "-a", "-i", &selection, "-F0pfn"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.take(256 * 1024).read_to_end(&mut bytes);
+        bytes
+    });
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+    let bytes = reader.join().ok()?;
+    let mut cur_pid = None;
+    let mut matches_vec = Vec::new();
+    for field in bytes.split(|b| *b == 0) {
+        let Ok(text) = std::str::from_utf8(field) else {
+            continue;
+        };
+        let text = text.trim_start_matches('\n');
+        if let Some(v) = text.strip_prefix('p') {
+            cur_pid = v.parse::<u32>().ok();
+        } else if let Some(v) = text.strip_prefix('n') {
+            let Some((l_str, r_str)) = v.split_once("->") else {
+                continue;
+            };
+            let (Ok(local), Ok(remote)) = (
+                l_str.trim().parse::<SocketAddr>(),
+                r_str.trim().parse::<SocketAddr>(),
+            ) else {
+                continue;
+            };
+            if remote.port() != port || local.ip().is_loopback() || remote.ip().is_loopback() {
+                continue;
+            }
+            if let Some(tip) = target_ip {
+                if remote.ip() != tip && !is_fake_ip(remote.ip()) {
+                    continue;
+                }
+            }
+            if let Some(pid) = cur_pid {
+                if let Some(pinfo) = info(pid) {
+                    matches_vec.push((local, remote, pinfo));
+                }
+            }
+        }
+    }
+    if matches_vec.is_empty() {
+        return None;
+    }
+    let mut claimed = CLAIMED_POSIX_TCP
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    claimed.retain(|_, at| at.elapsed() < Duration::from_secs(180));
+    if let Some((local, remote, pinfo)) = matches_vec
+        .iter()
+        .find(|(l, r, _)| !claimed.contains_key(&(l.ip(), l.port(), r.ip(), r.port())))
+    {
+        claimed.insert(
+            (local.ip(), local.port(), remote.ip(), remote.port()),
+            Instant::now(),
+        );
+        return Some((Some(*local), pinfo.clone()));
+    }
+    let first_name = matches_vec[0].2.name.as_deref();
+    if first_name.is_some()
+        && matches_vec
+            .iter()
+            .all(|(_, _, p)| p.name.as_deref() == first_name)
+    {
+        return Some((Some(matches_vec[0].0), matches_vec[0].2.clone()));
+    }
+    None
 }

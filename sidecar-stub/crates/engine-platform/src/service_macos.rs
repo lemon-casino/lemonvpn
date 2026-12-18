@@ -358,6 +358,11 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                 session.process()?.request("POST", "/cache/fakeip/flush", None)?;
                 Ok(json!({"ok":true,"enabled":true}))
             }
+            "connections" => {
+                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
+                let raw = session.process()?.request("GET", "/connections", None)?;
+                Ok(crate::tun_bridge::compact_connections_response(&raw))
+            }
             "dns_endpoint" => {
                 let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
                 session.process()?;

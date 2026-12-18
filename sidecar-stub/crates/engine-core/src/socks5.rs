@@ -132,12 +132,22 @@ fn handle_inner(
         return udp_associate(client, process, bridged, lan, port, stop);
     }
 
-    let peer = client.peer_addr().ok();
+    let raw_peer = client.peer_addr().ok();
+    let (tun_src, tun_proc) = if bridged {
+        crate::compat::resolve_tun_client(&host, port, "tcp")
+    } else {
+        (None, None)
+    };
+    if process.is_none() {
+        process = tun_proc;
+    }
+    let peer = tun_src.or(raw_peer);
     let decide_started = Instant::now();
     let decision = config::decide_connection_for(&host, port, peer, "tcp", process, bridged);
     let decision_ms = decide_started.elapsed().as_millis() as u64;
     let domain = is_domain.then_some(host.as_str());
     let domain_source = domain.map(|_| "explicit");
+    let via_tag = if bridged { "tun" } else { "socks5" };
     if decision.blocked() {
         if let Some(peer) = peer {
             flows::blocked_with(
@@ -147,7 +157,7 @@ fn handle_inner(
                 domain,
                 domain_source,
                 &decision,
-                "socks5",
+                via_tag,
                 None,
                 Some(decision_ms),
             );
@@ -156,7 +166,7 @@ fn handle_inner(
     }
     let flow = peer.map(|peer| {
         let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
-        guard.set_inbound("socks5", None, Some(decision_ms));
+        guard.set_inbound(via_tag, None, Some(decision_ms));
         guard
     });
 
@@ -178,10 +188,10 @@ fn handle_inner(
             logs::info(
                 "engine::tunnel",
                 "Tunnel established.",
-                Some(logs::fields(&[("via", "socks5")])),
+                Some(logs::fields(&[("via", via_tag)])),
             );
             reply(&mut client, REP_SUCCEEDED)?;
-            proxy::tunnel(client, upstream, flow, &decision, (&host, port), stop)
+            proxy::tunnel_with_peer(client, upstream, peer, flow, &decision, (&host, port), stop)
         }
         Err(err) => {
             if let Some(flow) = flow {
@@ -306,18 +316,26 @@ fn udp_associate(
                     if flows.len() >= 128 {
                         break;
                     }
+                    let (tun_src, tun_proc) = if bridged {
+                        crate::compat::resolve_tun_client(&host, port, "udp")
+                    } else {
+                        (None, None)
+                    };
+                    let effective_from = tun_src.unwrap_or(from);
+                    let effective_proc = process.clone().or(tun_proc);
+                    let via_udp = if bridged { "tun-udp" } else { "socks5-udp" };
                     let decide_started = Instant::now();
                     let decision = config::decide_connection_for(
                         &host,
                         port,
-                        Some(from),
+                        Some(effective_from),
                         "udp",
-                        process.clone(),
+                        effective_proc,
                         bridged,
                     );
                     let decision_ms = decide_started.elapsed().as_millis() as u64;
                     if decision.blocked() {
-                        flows::blocked_udp(from, &host, port, &decision);
+                        flows::blocked_udp(effective_from, &host, port, &decision);
                         break;
                     }
                     let target = if lan {
@@ -327,19 +345,19 @@ fn udp_associate(
                     let relay = match crate::compat::Datagram::open(&decision, &target, port) {
                         Ok(r) => r,
                         Err(err) => {
-                            let failed_flow = flows::begin_udp(from, &host, port, &decision);
-                            failed_flow.set_inbound("socks5-udp", None, Some(decision_ms));
+                            let failed_flow = flows::begin_udp(effective_from, &host, port, &decision);
+                            failed_flow.set_inbound(via_udp, None, Some(decision_ms));
                             failed_flow.fail("dial", err.to_string());
                             crate::outbounds::record_error(&decision);
                             break;
                         }
                     };
-                    let flow = flows::begin_udp(from, &host, port, &decision);
-                    flow.set_inbound("socks5-udp", None, Some(decision_ms));
+                    let flow = flows::begin_udp(effective_from, &host, port, &decision);
+                    flow.set_inbound(via_udp, None, Some(decision_ms));
                     flow.record_dial(dial_started.elapsed().as_millis() as u64, None);
                     let meter = crate::outbounds::Meter::open(&decision);
                     crate::state::connection_opened();
-                    let live = crate::connections::Live::udp(from, &host, port);
+                    let live = crate::connections::Live::udp(effective_from, &host, port);
                     live.set_route(&decision, Some(&flow));
                     flows.insert(
                         key.clone(),

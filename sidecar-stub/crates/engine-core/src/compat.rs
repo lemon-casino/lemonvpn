@@ -1226,6 +1226,201 @@ pub(crate) fn bridge_process(
         .find(|name| crate::platform::tun_bridge::process_token(name).as_bytes() == username)
         .map(|name| Some(crate::platform::process::ProcessInfo::selector(name)))
 }
+
+struct TunConnectionsCache {
+    fetched_at: Instant,
+    unsupported_until: Option<Instant>,
+    entries: Vec<Value>,
+    claimed_ids: std::collections::HashMap<String, Instant>,
+}
+
+static TUN_CONNS_CACHE: std::sync::OnceLock<Mutex<TunConnectionsCache>> =
+    std::sync::OnceLock::new();
+
+fn fetch_tun_connections_snapshot(force: bool) -> Vec<Value> {
+    let cache = TUN_CONNS_CACHE.get_or_init(|| {
+        Mutex::new(TunConnectionsCache {
+            fetched_at: Instant::now() - Duration::from_secs(10),
+            unsupported_until: None,
+            entries: Vec::new(),
+            claimed_ids: std::collections::HashMap::new(),
+        })
+    });
+    {
+        let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if guard
+            .unsupported_until
+            .is_some_and(|until| Instant::now() < until)
+        {
+            return Vec::new();
+        }
+        let max_age = if force {
+            Duration::from_millis(12)
+        } else {
+            Duration::from_millis(90)
+        };
+        if guard.fetched_at.elapsed() < max_age && !guard.entries.is_empty() {
+            return guard.entries.clone();
+        }
+    }
+
+    let queried = {
+        let tun_guard = TUN.lock().unwrap();
+        tun_guard.as_ref().map(TunBridge::connections)
+    };
+
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .claimed_ids
+        .retain(|_, at| at.elapsed() < Duration::from_secs(180));
+    match queried {
+        Some(Ok(val)) => {
+            let list = val
+                .get("connections")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            guard.fetched_at = Instant::now();
+            guard.entries = list.clone();
+            list
+        }
+        Some(Err(err)) => {
+            let msg = err.to_string();
+            if msg.contains("未知")
+                || msg.contains("action")
+                || msg.contains("不支持")
+                || msg.contains("需要更新")
+            {
+                guard.unsupported_until = Some(Instant::now() + Duration::from_secs(30));
+            }
+            guard.fetched_at = Instant::now();
+            Vec::new()
+        }
+        None => Vec::new(),
+    }
+}
+
+fn match_tun_connection_in(
+    entries: &[Value],
+    host: &str,
+    port: u16,
+    network: &str,
+) -> Option<(Option<SocketAddr>, Option<crate::platform::process::ProcessInfo>)> {
+    let port_str = port.to_string();
+    let cache = TUN_CONNS_CACHE.get()?;
+    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+
+    let mut matches_list = Vec::new();
+    for item in entries {
+        let id = item.get("id").and_then(Value::as_str).unwrap_or("");
+        let Some(meta) = item.get("metadata") else {
+            continue;
+        };
+        let net = meta.get("network").and_then(Value::as_str).unwrap_or("");
+        if !net.eq_ignore_ascii_case(network) {
+            continue;
+        }
+        let dport = meta
+            .get("destinationPort")
+            .and_then(|v| {
+                v.as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v.as_u64().map(|n| n.to_string()))
+            })
+            .unwrap_or_default();
+        if dport != port_str {
+            continue;
+        }
+        let m_host = meta.get("host").and_then(Value::as_str).unwrap_or("");
+        let m_dip = meta.get("destinationIP").and_then(Value::as_str).unwrap_or("");
+        let host_ok = (!m_host.is_empty() && m_host.eq_ignore_ascii_case(host))
+            || (!m_dip.is_empty() && m_dip.eq_ignore_ascii_case(host));
+        if !host_ok {
+            continue;
+        }
+        let claimed = !id.is_empty() && guard.claimed_ids.contains_key(id);
+        matches_list.push((claimed, id.to_owned(), meta.clone()));
+    }
+    if matches_list.is_empty() {
+        return None;
+    }
+    matches_list.sort_by_key(|(claimed, _, _)| *claimed);
+    let (_, chosen_id, meta) = &matches_list[0];
+    if !chosen_id.is_empty() {
+        guard
+            .claimed_ids
+            .insert(chosen_id.clone(), Instant::now());
+    }
+    drop(guard);
+
+    let sip = meta
+        .get("sourceIP")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::< std::net::IpAddr >().ok());
+    let sport = meta.get("sourcePort").and_then(|v| {
+        v.as_str()
+            .and_then(|s| s.parse::<u16>().ok())
+            .or_else(|| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+    });
+    let real_src = match (sip, sport) {
+        (Some(ip), Some(p)) if !ip.is_unspecified() => Some(SocketAddr::new(ip, p)),
+        _ => None,
+    };
+
+    let raw_proc_path = meta
+        .get("processPath")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let raw_proc_name = meta
+        .get("process")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut pinfo = raw_proc_path
+        .or(raw_proc_name)
+        .map(crate::platform::process::ProcessInfo::selector)
+        .filter(|info| {
+            !info
+                .name
+                .as_deref()
+                .is_some_and(crate::platform::process::is_internal_process_name)
+        });
+    if pinfo.is_none() {
+        if let Some(src_addr) = real_src {
+            pinfo = crate::platform::process::owner(src_addr, network);
+        }
+    }
+    Some((real_src, pinfo))
+}
+
+/// Resolves the real client (LAN device IP/port + local desktop application process)
+/// behind a TUN-bridged connection, combining the TUN kernel's `/connections` table
+/// with direct OS socket-table attribution as a zero-service-reinstall fallback.
+pub(crate) fn resolve_tun_client(
+    host: &str,
+    port: u16,
+    network: &str,
+) -> (Option<SocketAddr>, Option<crate::platform::process::ProcessInfo>) {
+    let entries = fetch_tun_connections_snapshot(false);
+    let mut result = match_tun_connection_in(&entries, host, port, network);
+    if result.is_none() {
+        let fresh = fetch_tun_connections_snapshot(true);
+        if !fresh.is_empty() {
+            result = match_tun_connection_in(&fresh, host, port, network);
+        }
+    }
+    let (mut src, mut proc_info) = result.unwrap_or((None, None));
+    if proc_info.is_none() {
+        if let Some((os_src, os_proc)) = crate::platform::process::tun_owner(host, port, network) {
+            if src.is_none() {
+                src = os_src;
+            }
+            proc_info = Some(os_proc);
+        }
+    }
+    (src, proc_info)
+}
 pub(crate) fn refresh_tun_processes() {
     // Query accepted configuration before acquiring the bridge lock (fixed lock order).
     let names = remember_process_names();
