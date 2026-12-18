@@ -1,15 +1,3 @@
-diff --git a/src/api/client.ts b/src/api/client.ts
---- a/src/api/client.ts
-+++ b/src/api/client.ts
-@@ -436,7 +436,7 @@
-     lanSettings: async signal => data(await lanSettingsClient.GET('/api/v1/lan/settings', {signal})),
-     setLanSettings: (revision, settings, signal) => lanSettingsClient.PUT('/api/v1/lan/settings', {body: {revision, settings}, signal}).then(data),
-     rulesRuntime: async <T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
--      if (!/^\/api\/v1\/(rules\/runtime|dns\/(trace|statistics|wire-cache|listener|bootstrap\/retry)|geodata\/categories|runtime\/apply)([/?]|$)/.test(path))
-+      if (!/^\/api\/v1\/(rules\/runtime|mcp\/(settings|token\/rotate)|dns\/(trace|statistics|wire-cache|listener|bootstrap\/retry)|geodata\/categories|runtime\/apply)([/?]|$)/.test(path))
-         throw new Error('Invalid resource path');
-       return data(await runtimeClient[method](path, {body, signal})) as T;
-     },
 diff --git a/src/features/settings/McpSettings.tsx b/src/features/settings/McpSettings.tsx
 new file mode 100644
 --- /dev/null
@@ -264,25 +252,6 @@ new file mode 100644
 +    </Card>
 +  );
 +}
-diff --git a/src/features/settings/Settings.tsx b/src/features/settings/Settings.tsx
---- a/src/features/settings/Settings.tsx
-+++ b/src/features/settings/Settings.tsx
-@@ -30,6 +30,7 @@
- import {SquirrelSettingsCard} from './SquirrelSettings';
- import {GeodataSettingsCard} from './GeodataSettings';
- import {ProbeSettingsCard} from './ProbeSettings';
-+import {McpSettingsCard} from './McpSettings';
- import {useCopyDiagnostics, useDiagnostics} from '../shared/useCopyDiagnostics';
- import {About} from '../../shell/About';
- import {openShortcuts} from '../../shell/shortcutEvents';
-@@ -213,6 +214,7 @@
-     runtime: <RuntimeSettingsCard />,
-     tun: <TunSettingsCard />,
-     geodata: <GeodataSettingsCard />,
-+    mcp: <McpSettingsCard />,
-     appearance: (
-       <Card aria-label={t(cards.appearance.titleKey)} id={cards.appearance.headingId}>
-         <Toolbar>
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json

@@ -7,6 +7,55 @@ import {fileURLToPath} from 'node:url';
 const patch = resolve(dirname(fileURLToPath(import.meta.url)), '../../patches/doona-lemonvpn-mcp.patch');
 const git = (directory, args) => spawnSync('git', ['apply', ...args, patch], {cwd: directory, encoding: 'utf8'});
 
+function ensureClientRoute(directory) {
+  const clientPath = join(directory, 'src/api/client.ts');
+  if (!existsSync(clientPath)) {
+    throw new Error(`Missing API client file: ${clientPath}`);
+  }
+  const text = readFileSync(clientPath, 'utf8');
+  if (text.includes('mcp\\/(settings|token\\/rotate)')) return;
+  const target = 'rules\\/runtime|dns\\/';
+  if (!text.includes(target)) {
+    throw new Error('Cannot locate rulesRuntime allowlist regex in src/api/client.ts');
+  }
+  writeFileSync(
+    clientPath,
+    text.replace(target, 'rules\\/runtime|mcp\\/(settings|token\\/rotate)|dns\\/'),
+    'utf8'
+  );
+}
+
+function ensureSettingsPage(directory) {
+  const settingsPath = join(directory, 'src/features/settings/Settings.tsx');
+  if (!existsSync(settingsPath)) {
+    throw new Error(`Missing Settings.tsx: ${settingsPath}`);
+  }
+  let text = readFileSync(settingsPath, 'utf8');
+  let changed = false;
+
+  if (!text.includes("import {McpSettingsCard} from './McpSettings';")) {
+    const probeImport = "import {ProbeSettingsCard} from './ProbeSettings';";
+    if (!text.includes(probeImport)) {
+      throw new Error('Cannot locate ProbeSettingsCard import in Settings.tsx');
+    }
+    text = text.replace(probeImport, `${probeImport}\nimport {McpSettingsCard} from './McpSettings';`);
+    changed = true;
+  }
+
+  if (!text.includes('mcp: <McpSettingsCard />')) {
+    const geoProp = '    geodata: <GeodataSettingsCard />,';
+    if (!text.includes(geoProp)) {
+      throw new Error('Cannot locate geodata card entry in Settings.tsx');
+    }
+    text = text.replace(geoProp, `${geoProp}\n    mcp: <McpSettingsCard />,`);
+    changed = true;
+  }
+
+  if (changed) {
+    writeFileSync(settingsPath, text, 'utf8');
+  }
+}
+
 function ensureSettingsNav(directory) {
   const navPath = join(directory, 'src/features/settings/nav.ts');
   if (!existsSync(navPath)) {
@@ -61,12 +110,8 @@ function ensureSettingsNav(directory) {
 
 export function mcpPatchApplied(directory) {
   const mcpPath = join(directory, 'src/features/settings/McpSettings.tsx');
-  const clientPath = join(directory, 'src/api/client.ts');
-  if (
-    existsSync(mcpPath) &&
-    existsSync(clientPath) &&
-    readFileSync(clientPath, 'utf8').includes('mcp\\/(settings|token\\/rotate)')
-  ) {
+  const enPath = join(directory, 'src/i18n/locales/en.json');
+  if (existsSync(mcpPath) && existsSync(enPath) && readFileSync(enPath, 'utf8').includes('"mcp.title":')) {
     return true;
   }
   return git(directory, ['--reverse', '--check']).status === 0;
@@ -83,5 +128,7 @@ export function prepareMcp(directory) {
       throw new Error('MCP settings frontend patch could not be applied');
     }
   }
+  ensureClientRoute(directory);
+  ensureSettingsPage(directory);
   ensureSettingsNav(directory);
 }
