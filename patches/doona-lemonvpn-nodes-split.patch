@@ -45,10 +45,52 @@ diff --git a/src/features/nodes/Nodes.tsx b/src/features/nodes/Nodes.tsx
 -          <ProviderCards model={providerTable} intro={intro} />
 -          <NodeTable model={nodeTable} />
 -        </>
-+        <ProviderCards model={providerTable} intro={intro} detail={<NodeTable model={nodeTable} />} />
++        <ProviderCards model={providerTable} intro={intro} detail={<NodeTable model={nodeTable} hideScope />} />
        )}
      </>
    );
+diff --git a/src/features/nodes/NodeTable.tsx b/src/features/nodes/NodeTable.tsx
+--- a/src/features/nodes/NodeTable.tsx
++++ b/src/features/nodes/NodeTable.tsx
+@@ -64,7 +64,7 @@
+   const probeOptions = !disabled ? [{label: t('probe.options'), onAction: row.probeOptions}] : [];
+   return hasOthers || probeOptions.length ? <ChoiceMenu {...props} submenus={() => submenus(probeOptions)} /> : null;
+ }
+-export function NodeTable({model: m}: {model: NodeTableView}) {
++export function NodeTable({model: m, hideScope}: {model: NodeTableView; hideScope?: boolean}) {
+   const t = useT();
+   const phone = useMediaQuery(phoneQuery);
+   const settings = useContext(SettingsContext);
+@@ -219,17 +219,18 @@
+       {m.groupManagement && <NodeGroupsDialog {...m.groupManagement} />}
+       {m.probeOptions && <ProbeOptionsDialog model={m.probeOptions} />}
+       {m.writable && m.sourceTip && <p className="rp-note">{m.sourceTip}</p>}
+-      {m.scope ? (
+-        <p className="rp-label">{m.scope}</p>
+-      ) : (
+-        m.scopePending && (
+-          <SkeletonGroup>
+-            <p className="rp-label">
+-              <SkeletonBar line="caption" />
+-            </p>
+-          </SkeletonGroup>
+-        )
+-      )}
++      {!hideScope &&
++        (m.scope ? (
++          <p className="rp-label">{m.scope}</p>
++        ) : (
++          m.scopePending && (
++            <SkeletonGroup>
++              <p className="rp-label">
++                <SkeletonBar line="caption" />
++              </p>
++            </SkeletonGroup>
++          )
++        ))}
+       <Toolbar page>
+         <TextField label={t('nodes.search')} search value={m.search} width={240} onChange={m.setSearch} />
+         {m.groupSections ? (
 diff --git a/src/features/nodes/ProviderCards.tsx b/src/features/nodes/ProviderCards.tsx
 --- a/src/features/nodes/ProviderCards.tsx
 +++ b/src/features/nodes/ProviderCards.tsx
@@ -222,7 +264,7 @@ diff --git a/src/features/nodes/ProviderCards.tsx b/src/features/nodes/ProviderC
    return (
      <>
        {(m.canAdd ?? m.canManage) || m.refreshAll ? (
-@@ -104,9 +123,228 @@
+@@ -104,9 +123,195 @@
        ) : (
          intro
        )}
@@ -332,123 +374,90 @@ diff --git a/src/features/nodes/ProviderCards.tsx b/src/features/nodes/ProviderC
 +        </aside>
 +
 +        <section className="rp-nodes-detail">
-+          {selectedRow && (
-+            <div className="rp-source-summary">
-+              <div className="rp-source-summary-head">
-+                <div className="rp-source-summary-title">
-+                  <h3 className="rp-h3">
-+                    <TextTooltip text={selectedRow.url ?? selectedRow.name}>{selectedRow.name}</TextTooltip>
-+                  </h3>
-+                  <Badge>{selectedRow.kind}</Badge>
-+                  {selectedRow.status && (
-+                    <Light small tone={selectedRow.tone}>
-+                      <TextTooltip text={selectedRow.error}>{selectedRow.status}</TextTooltip>
-+                    </Light>
-+                  )}
-+                </div>
-+                <div className="rp-source-summary-actions">
-+                  {selectedRow.refreshable && (
-+                    <Button
-+                      small
-+                      isPending={selectedRow.refreshing}
-+                      isDisabled={selectedRow.refreshDisabled}
-+                      label={selectedRow.refreshLabel}
-+                      onPress={selectedRow.refresh}
-+                    >
-+                      <Refresh className="rp-spin-on-press" />
-+                      {t('ui.refresh')}
-+                    </Button>
-+                  )}
-+                  {buildMenuActions(selectedRow, busy, editBusy, t).length > 0 && (
-+                    <MoreMenu
-+                      quiet
-+                      small
-+                      label={t('ui.moreActionsFor', {name: selectedRow.name})}
-+                      actions={buildMenuActions(selectedRow, busy, editBusy, t)}
-+                    />
-+                  )}
-+                </div>
-+              </div>
-+
-+              <div className="rp-source-facts">
-+                <span className="rp-source-fact">
-+                  <span className="k">{t('nav.nodes')}</span>
-+                  <span className="v">{selectedRow.count}</span>
-+                </span>
-+                {selectedRow.updatedAt && (
-+                  <span className="rp-source-fact">
-+                    <span className="k">{t('nodes.updated')}</span>
-+                    <span className="v">
-+                      <TimeCell at={selectedRow.updatedAt} />
-+                    </span>
-+                  </span>
-+                )}
-+                {selectedRow.interval !== '—' && (
-+                  <span className="rp-source-fact">
-+                    <span className="k">{t('nodes.interval')}</span>
-+                    <span className="v">{selectedRow.interval}</span>
-+                  </span>
-+                )}
-+                {selectedRow.expiresShort !== '—' && (
-+                  <span className="rp-source-fact">
-+                    <span className="k">{t('nodes.expires')}</span>
-+                    <span className="v">
-+                      <TextTooltip text={selectedRow.expires}>{selectedRow.expiresShort}</TextTooltip>
-+                    </span>
-+                  </span>
-+                )}
-+                {selectedRow.usage !== '—' && !selectedRow.quota && (
-+                  <span className="rp-source-fact">
-+                    <span className="k">{t('nodes.usage')}</span>
-+                    <span className="v">{selectedRow.usage}</span>
-+                  </span>
-+                )}
-+                {selectedRow.url && (
-+                  <span className="rp-source-fact url">
-+                    <span className="v">{selectedRow.url}</span>
-+                  </span>
-+                )}
-+              </div>
-+
-+              {selectedRow.quota && (
-+                <div className="rp-source-summary-meter">
-+                  <Meter
-+                    size="S"
-+                    label={t('nodes.usage')}
-+                    value={selectedRow.quota.pct}
-+                    valueLabel={selectedRow.usage}
-+                    tone={selectedRow.quota.tone}
-+                  />
-+                </div>
-+              )}
-+
-+              {selectedRow.error && (
-+                <InlineAlert tone="negative" title={selectedRow.status ?? t('nodes.status.error')}>
-+                  {selectedRow.error}
-+                </InlineAlert>
-+              )}
-+
-+              {selectedRow.notices.length > 0 && (
-+                <div className="rp-source-notices" aria-label={t('nodes.notices')}>
-+                  <span className="rp-source-notices-label">{t('nodes.notices')}</span>
-+                  <div className="rp-source-notices-list">
-+                    {selectedRow.notices.map((notice, index) => (
-+                      <button
-+                        key={`${index}-${notice}`}
-+                        type="button"
-+                        className="rp-notice-pill"
-+                        title={t('nodes.noticeCopyTip')}
-+                        onClick={() => copyNotice(notice, t('nodes.noticeCopied'))}
-+                      >
-+                        {notice}
-+                      </button>
-+                    ))}
++          <div className="rp-nodes-workbench">
++            {selectedRow && (
++              <div className="rp-source-summary">
++                <div className="rp-source-summary-head">
++                  <div className="rp-source-summary-title">
++                    <h3 className="rp-h3">
++                      <TextTooltip text={selectedRow.url ?? selectedRow.name}>{selectedRow.name}</TextTooltip>
++                    </h3>
++                    <Badge>{selectedRow.kind}</Badge>
++                    {selectedRow.status && (
++                      <Light small tone={selectedRow.tone}>
++                        <TextTooltip text={selectedRow.error}>{selectedRow.status}</TextTooltip>
++                      </Light>
++                    )}
++                  </div>
++                  <div className="rp-source-facts">
++                    {selectedRow.interval !== '—' && (
++                      <span className="rp-source-fact">
++                        <span className="k">{t('nodes.interval')}</span>
++                        <span className="v">{selectedRow.interval}</span>
++                      </span>
++                    )}
++                    {selectedRow.expiresShort !== '—' && (
++                      <span className="rp-source-fact">
++                        <span className="k">{t('nodes.expires')}</span>
++                        <span className="v">
++                          <TextTooltip text={selectedRow.expires}>{selectedRow.expiresShort}</TextTooltip>
++                        </span>
++                      </span>
++                    )}
++                    {selectedRow.usage !== '—' && !selectedRow.quota && (
++                      <span className="rp-source-fact">
++                        <span className="k">{t('nodes.usage')}</span>
++                        <span className="v">{selectedRow.usage}</span>
++                      </span>
++                    )}
++                    {selectedRow.url && (
++                      <span className="rp-source-fact url">
++                        <span className="v">{selectedRow.url}</span>
++                      </span>
++                    )}
 +                  </div>
 +                </div>
-+              )}
-+            </div>
-+          )}
-+          {detail}
++
++                {selectedRow.quota && (
++                  <div className="rp-source-summary-meter">
++                    <Meter
++                      size="S"
++                      label={t('nodes.usage')}
++                      value={selectedRow.quota.pct}
++                      valueLabel={selectedRow.usage}
++                      tone={selectedRow.quota.tone}
++                    />
++                  </div>
++                )}
++
++                {selectedRow.error && (
++                  <InlineAlert tone="negative" title={selectedRow.status ?? t('nodes.status.error')}>
++                    {selectedRow.error}
++                  </InlineAlert>
++                )}
++
++                {selectedRow.notices.length > 0 && (
++                  <div className="rp-source-notices" aria-label={t('nodes.notices')}>
++                    <span className="rp-source-notices-label">{t('nodes.notices')}</span>
++                    <div className="rp-source-notices-list">
++                      {selectedRow.notices.map((notice, index) => (
++                        <button
++                          key={`${index}-${notice}`}
++                          type="button"
++                          className="rp-notice-pill"
++                          title={t('nodes.noticeCopyTip')}
++                          onClick={() => copyNotice(notice, t('nodes.noticeCopied'))}
++                        >
++                          {notice}
++                        </button>
++                      ))}
++                    </div>
++                  </div>
++                )}
++              </div>
++            )}
++            <div className="rp-nodes-workbench-body">{detail}</div>
++          </div>
 +        </section>
 +      </div>
      </>
@@ -457,7 +466,7 @@ diff --git a/src/features/nodes/ProviderCards.tsx b/src/features/nodes/ProviderC
 diff --git a/src/ui/styles/page-layout.css b/src/ui/styles/page-layout.css
 --- a/src/ui/styles/page-layout.css
 +++ b/src/ui/styles/page-layout.css
-@@ -548,3 +548,369 @@
+@@ -548,3 +548,396 @@
  .rp-page-actions > * {
    flex: none;
  }
@@ -717,24 +726,53 @@ diff --git a/src/ui/styles/page-layout.css b/src/ui/styles/page-layout.css
 +.rp-nodes-detail {
 +  display: flex;
 +  flex-direction: column;
-+  gap: var(--rp-space-4);
++  min-width: 0;
++}
++.rp-nodes-workbench {
++  display: flex;
++  flex-direction: column;
++  border-radius: var(--rp-r-lg);
++  border: 1px solid var(--rp-hl-med);
++  background: var(--rp-surface);
++  overflow: hidden;
 +  min-width: 0;
 +}
 +.rp-source-summary {
 +  display: flex;
 +  flex-direction: column;
-+  gap: var(--rp-space-3);
-+  padding: var(--rp-space-4);
-+  border-radius: var(--rp-r-lg);
-+  border: 1px solid var(--rp-hl-med);
++  gap: var(--rp-space-2);
++  padding: 10px 14px;
++  border-bottom: 1px solid var(--rp-hl-med);
 +  background: var(--rp-surface);
 +  min-width: 0;
++}
++.rp-nodes-workbench-body {
++  display: flex;
++  flex-direction: column;
++  min-width: 0;
++}
++.rp-nodes-workbench-body > .rp-note {
++  padding: 8px 14px 0;
++}
++.rp-nodes-workbench-body > .rp-toolbar {
++  padding: 10px 14px;
++  border-bottom: 1px solid var(--rp-hl-med);
++  background: color-mix(in srgb, var(--rp-hl-low) 45%, var(--rp-surface));
++}
++.rp-nodes-workbench-body .rp-table {
++  border: none;
++  border-radius: 0;
++  background: transparent;
++}
++.rp-nodes-workbench-body .rp-table-scroll::before,
++.rp-nodes-workbench-body .rp-table-scroll::after {
++  border-radius: 0;
 +}
 +.rp-source-summary-head {
 +  display: flex;
 +  align-items: center;
 +  justify-content: space-between;
-+  gap: var(--rp-space-3);
++  gap: var(--rp-space-2) var(--rp-space-4);
 +  flex-wrap: wrap;
 +}
 +.rp-source-summary-title {
@@ -744,11 +782,9 @@ diff --git a/src/ui/styles/page-layout.css b/src/ui/styles/page-layout.css
 +  flex-wrap: wrap;
 +  min-width: 0;
 +}
-+.rp-source-summary-actions {
-+  display: inline-flex;
-+  align-items: center;
-+  gap: var(--rp-space-2);
-+  flex: none;
++.rp-source-summary-title .rp-h3 {
++  font-size: var(--rp-text-md, 15px);
++  line-height: 22px;
 +}
 +.rp-source-facts {
 +  display: flex;
