@@ -287,15 +287,15 @@ diff --git a/src/features/nodes/ProviderCards.tsx b/src/features/nodes/ProviderC
 +            {m.loading && m.rows.length === 0 ? (
 +              <SkeletonGroup>
 +                <div className="rp-source-skeleton">
-+                  <SkeletonBar line="title" />
++                  <SkeletonBar line="body" />
 +                  <SkeletonBar line="caption" />
 +                </div>
 +                <div className="rp-source-skeleton">
-+                  <SkeletonBar line="title" />
++                  <SkeletonBar line="body" />
 +                  <SkeletonBar line="caption" />
 +                </div>
 +                <div className="rp-source-skeleton">
-+                  <SkeletonBar line="title" />
++                  <SkeletonBar line="body" />
 +                  <SkeletonBar line="caption" />
 +                </div>
 +              </SkeletonGroup>
@@ -866,7 +866,7 @@ diff --git a/src/ui/styles/page-layout.css b/src/ui/styles/page-layout.css
 diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
 --- a/src/i18n/locales/en.json
 +++ b/src/i18n/locales/en.json
-@@ -1455,6 +1455,12 @@
+@@ -1482,6 +1482,12 @@
    "nodes.newGroup": "New group…",
    "nodes.noMatch": "No matching nodes",
    "nodes.noProviders": "No node sources",
@@ -882,7 +882,7 @@ diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
 diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
 --- a/src/i18n/locales/zh-CN.json
 +++ b/src/i18n/locales/zh-CN.json
-@@ -1305,6 +1305,12 @@
+@@ -1332,6 +1332,12 @@
    "nodes.newGroup": "新建组…",
    "nodes.noMatch": "没有匹配的节点",
    "nodes.noProviders": "暂无节点来源",
@@ -898,7 +898,7 @@ diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
 diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
 --- a/src/i18n/locales/zh-TW.json
 +++ b/src/i18n/locales/zh-TW.json
-@@ -1265,6 +1265,12 @@
+@@ -1292,6 +1292,12 @@
    "nodes.newGroup": "新增群組…",
    "nodes.noMatch": "沒有符合的節點",
    "nodes.noProviders": "沒有節點來源",

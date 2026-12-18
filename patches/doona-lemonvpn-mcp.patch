@@ -2,7 +2,7 @@ diff --git a/src/features/settings/McpSettings.tsx b/src/features/settings/McpSe
 new file mode 100644
 --- /dev/null
 +++ b/src/features/settings/McpSettings.tsx
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,250 @@
 +import {useMemo, useState} from 'react';
 +import {getApi} from '../../api';
 +import {hasDesktop} from '../../desktop';
@@ -46,6 +46,7 @@ new file mode 100644
 +  const resource = useResource<McpStatus>(
 +    {
 +      key: ['mcpSettings' as never],
++      followEvents: false,
 +      every: 15000,
 +      fetch: signal => api.rulesRuntime!<McpStatus>('GET', '/api/v1/mcp/settings', undefined, signal)
 +    },
@@ -179,26 +180,26 @@ new file mode 100644
 +            <InlineAlert tone="informative">{t('mcp.readOnlyBanner')}</InlineAlert>
 +          )}
 +
-+          <Toolbar end>
++          <div className="rp-toolbar end">
 +            <div className="rp-grow" style={{minWidth: 240}}>
 +              <TextField
 +                label={t('mcp.endpointUrl')}
-+                isReadOnly
 +                spellCheck={false}
 +                value={endpointUrl}
++                onChange={() => {}}
 +              />
 +            </div>
 +            <Button onPress={() => void copy(endpointUrl, 'mcp.copiedUrl')}>{t('mcp.copyUrl')}</Button>
-+          </Toolbar>
++          </div>
 +
-+          <Toolbar end>
++          <div className="rp-toolbar end">
 +            <div className="rp-grow" style={{minWidth: 240}}>
 +              <TextField
 +                label={t('mcp.token')}
-+                isReadOnly
 +                spellCheck={false}
 +                type={showToken ? 'text' : 'password'}
 +                value={data.token}
++                onChange={() => {}}
 +                reveal={{
 +                  shown: showToken,
 +                  label: t(showToken ? 'mcp.hideToken' : 'mcp.showToken'),
@@ -210,7 +211,7 @@ new file mode 100644
 +            <Button isPending={action.busy === 'rotate'} isDisabled={busy} onPress={() => void rotateToken()}>
 +              {t('mcp.rotateToken')}
 +            </Button>
-+          </Toolbar>
++          </div>
 +
 +          <div className="rp-col" style={{gap: 'var(--rp-space-2)'}}>
 +            <Toolbar>
@@ -223,9 +224,9 @@ new file mode 100644
 +                value={snippetKind}
 +                onChange={v => setSnippetKind(v as SnippetKind)}
 +                items={[
-+                  {id: 'http', label: t('mcp.tabHttp')},
-+                  {id: 'cli', label: t('mcp.tabCli')},
-+                  {id: 'stdio', label: t('mcp.tabStdio')}
++                  ['http', t('mcp.tabHttp')],
++                  ['cli', t('mcp.tabCli')],
++                  ['stdio', t('mcp.tabStdio')]
 +                ]}
 +              />
 +              <Button accent onPress={() => void copy(snippet, 'mcp.copiedConfig')}>
