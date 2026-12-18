@@ -1,0 +1,396 @@
+diff --git a/src/api/client.ts b/src/api/client.ts
+--- a/src/api/client.ts
++++ b/src/api/client.ts
+@@ -436,7 +436,7 @@
+     lanSettings: async signal => data(await lanSettingsClient.GET('/api/v1/lan/settings', {signal})),
+     setLanSettings: (revision, settings, signal) => lanSettingsClient.PUT('/api/v1/lan/settings', {body: {revision, settings}, signal}).then(data),
+     rulesRuntime: async <T>(method: 'GET' | 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
+-      if (!/^\/api\/v1\/(rules\/runtime|dns\/(trace|statistics|wire-cache|listener|bootstrap\/retry)|geodata\/categories|runtime\/apply)([/?]|$)/.test(path))
++      if (!/^\/api\/v1\/(rules\/runtime|mcp\/(settings|token\/rotate)|dns\/(trace|statistics|wire-cache|listener|bootstrap\/retry)|geodata\/categories|runtime\/apply)([/?]|$)/.test(path))
+         throw new Error('Invalid resource path');
+       return data(await runtimeClient[method](path, {body, signal})) as T;
+     },
+diff --git a/src/features/settings/McpSettings.tsx b/src/features/settings/McpSettings.tsx
+new file mode 100644
+--- /dev/null
++++ b/src/features/settings/McpSettings.tsx
+@@ -0,0 +1,249 @@
++import {useMemo, useState} from 'react';
++import {getApi} from '../../api';
++import {hasDesktop} from '../../desktop';
++import {useT} from '../../i18n';
++import {useCapabilities} from '../../store';
++import {useAction} from '../../store/action';
++import {useResource} from '../../store/resource';
++import {Badge, Button, Card, Empty, ErrorMessage, InlineAlert, Segmented, Switch, TextField, Toolbar, toast} from '../../ui/ui';
++import {copyText} from '../shared/copy';
++
++export type McpSettings = {
++  enabled: boolean;
++  allow_writes: boolean;
++};
++
++export type McpStatus = {
++  settings: McpSettings;
++  token: string;
++  revision: string;
++  endpoint_path: string;
++  local_url: string;
++  stdio_command: string;
++  stdio_args: string[];
++  is_docker: boolean;
++  platform: string;
++  protocol_version: string;
++  tool_count: number;
++};
++
++export function mcpAvailable(resources: unknown): boolean {
++  return (resources as Record<string, {available?: boolean}> | undefined)?.['x-mcp']?.available === true;
++}
++
++type SnippetKind = 'http' | 'cli' | 'stdio';
++
++export function McpSettingsCard() {
++  const t = useT();
++  const api = getApi();
++  const capabilities = useCapabilities();
++  const available = mcpAvailable(capabilities.data?.resources) && !!api.rulesRuntime;
++  const resource = useResource<McpStatus>(
++    {
++      key: ['mcpSettings' as never],
++      every: 15000,
++      fetch: signal => api.rulesRuntime!<McpStatus>('GET', '/api/v1/mcp/settings', undefined, signal)
++    },
++    {enabled: available}
++  );
++  const action = useAction<'save' | 'rotate'>({shared: 'mcp-settings'});
++  const [written, setWritten] = useState<McpStatus | null>(null);
++  const [lastRead, setLastRead] = useState(resource.data);
++  if (lastRead !== resource.data) {
++    setLastRead(resource.data);
++    setWritten(null);
++  }
++  const [showToken, setShowToken] = useState(false);
++  const [snippetKind, setSnippetKind] = useState<SnippetKind>('http');
++
++  const data = written ?? resource.data;
++  const busy = !!action.busy;
++
++  const endpointUrl = useMemo(() => {
++    if (!data) return '';
++    if (!hasDesktop && typeof window !== 'undefined' && /^https?:\/\//i.test(window.location.origin)) {
++      return `${window.location.origin}${data.endpoint_path || '/mcp'}`;
++    }
++    return data.local_url;
++  }, [data]);
++
++  const snippet = useMemo(() => {
++    if (!data) return '';
++    if (snippetKind === 'cli') {
++      return `claude mcp add --transport http lemonvpn "${endpointUrl}" --header "Authorization: Bearer ${data.token}"`;
++    }
++    if (snippetKind === 'stdio') {
++      return JSON.stringify(
++        {
++          mcpServers: {
++            lemonvpn: {
++              command: data.stdio_command,
++              args: data.stdio_args
++            }
++          }
++        },
++        null,
++        2
++      );
++    }
++    return JSON.stringify(
++      {
++        mcpServers: {
++          lemonvpn: {
++            url: endpointUrl,
++            headers: {
++              Authorization: `Bearer ${data.token}`
++            }
++          }
++        }
++      },
++      null,
++      2
++    );
++  }, [data, endpointUrl, snippetKind]);
++
++  if (!available) return null;
++
++  const updateSettings = async (patch: Partial<McpSettings>) => {
++    if (!data || !api.rulesRuntime || busy) return;
++    const next: McpSettings = {...data.settings, ...patch};
++    const res = await action.run('save', signal =>
++      api.rulesRuntime!<McpStatus>('PUT', '/api/v1/mcp/settings', {revision: data.revision, settings: next}, signal)
++    );
++    if (res) {
++      setWritten(res);
++      resource.refetch();
++      toast('positive', t(res.settings.enabled ? 'mcp.saved' : 'mcp.disabledToast'));
++    }
++  };
++
++  const rotateToken = async () => {
++    if (!data || !api.rulesRuntime || busy) return;
++    const res = await action.run('rotate', signal =>
++      api.rulesRuntime!<McpStatus>('POST', '/api/v1/mcp/token/rotate', {}, signal)
++    );
++    if (res) {
++      setWritten(res);
++      resource.refetch();
++      toast('positive', t('mcp.tokenRotated'));
++    }
++  };
++
++  const copy = async (value: string, okKey: 'mcp.copiedUrl' | 'mcp.copiedToken' | 'mcp.copiedConfig') => {
++    const ok = await copyText(value);
++    toast(ok ? 'positive' : 'negative', t(ok ? okKey : 'lan.copyFailed'));
++  };
++
++  return (
++    <Card level={2} title={t('mcp.title')} titleId="settings-mcp" note={t('mcp.scope')}>
++      <ErrorMessage
++        error={resource.error ?? action.error}
++        onRetry={() => {
++          action.setError(null);
++          resource.refetch();
++        }}
++      />
++      {!data ? (
++        <Empty>{t('ui.loading')}</Empty>
++      ) : (
++        <div className="rp-col">
++          <Toolbar>
++            <Switch
++              isSelected={data.settings.enabled}
++              isDisabled={busy}
++              onChange={enabled => void updateSettings({enabled})}
++            >
++              {t('mcp.enable')}
++            </Switch>
++            <Badge>{t(data.settings.enabled ? 'mcp.active' : 'mcp.inactive')}</Badge>
++            <Badge>{t('mcp.toolCount', {n: data.tool_count})}</Badge>
++          </Toolbar>
++
++          <div className="rp-field">
++            <Switch
++              isSelected={data.settings.allow_writes}
++              isDisabled={busy || !data.settings.enabled}
++              onChange={allow_writes => void updateSettings({allow_writes})}
++            >
++              {t('mcp.allowWrites')}
++            </Switch>
++            <span className="rp-label">{t('mcp.allowWritesHelp')}</span>
++          </div>
++
++          {!data.settings.allow_writes && data.settings.enabled && (
++            <InlineAlert tone="informative">{t('mcp.readOnlyBanner')}</InlineAlert>
++          )}
++
++          <Toolbar end>
++            <div className="rp-grow" style={{minWidth: 240}}>
++              <TextField
++                label={t('mcp.endpointUrl')}
++                isReadOnly
++                spellCheck={false}
++                value={endpointUrl}
++              />
++            </div>
++            <Button onPress={() => void copy(endpointUrl, 'mcp.copiedUrl')}>{t('mcp.copyUrl')}</Button>
++          </Toolbar>
++
++          <Toolbar end>
++            <div className="rp-grow" style={{minWidth: 240}}>
++              <TextField
++                label={t('mcp.token')}
++                isReadOnly
++                spellCheck={false}
++                type={showToken ? 'text' : 'password'}
++                value={data.token}
++                reveal={{
++                  shown: showToken,
++                  label: t(showToken ? 'mcp.hideToken' : 'mcp.showToken'),
++                  onToggle: () => setShowToken(s => !s)
++                }}
++              />
++            </div>
++            <Button onPress={() => void copy(data.token, 'mcp.copiedToken')}>{t('mcp.copyToken')}</Button>
++            <Button isPending={action.busy === 'rotate'} isDisabled={busy} onPress={() => void rotateToken()}>
++              {t('mcp.rotateToken')}
++            </Button>
++          </Toolbar>
++
++          <div className="rp-col" style={{gap: 'var(--rp-space-2)'}}>
++            <Toolbar>
++              <span className="rp-label" style={{fontWeight: 600}}>
++                {t('mcp.clientConfigTitle')}
++              </span>
++              <span className="rp-grow" />
++              <Segmented
++                label={t('mcp.clientConfigTitle')}
++                value={snippetKind}
++                onChange={v => setSnippetKind(v as SnippetKind)}
++                items={[
++                  {id: 'http', label: t('mcp.tabHttp')},
++                  {id: 'cli', label: t('mcp.tabCli')},
++                  {id: 'stdio', label: t('mcp.tabStdio')}
++                ]}
++              />
++              <Button accent onPress={() => void copy(snippet, 'mcp.copiedConfig')}>
++                {t('mcp.copyConfig')}
++              </Button>
++            </Toolbar>
++            <pre
++              className="rp-code"
++              style={{
++                margin: 0,
++                padding: '10px 12px',
++                borderRadius: 'var(--rp-r-md)',
++                border: '1px solid var(--rp-hl-med)',
++                background: 'var(--rp-overlay)',
++                overflowX: 'auto',
++                userSelect: 'all'
++              }}
++            >
++              {snippet}
++            </pre>
++          </div>
++        </div>
++      )}
++    </Card>
++  );
++}
+diff --git a/src/features/settings/Settings.tsx b/src/features/settings/Settings.tsx
+--- a/src/features/settings/Settings.tsx
++++ b/src/features/settings/Settings.tsx
+@@ -30,6 +30,7 @@
+ import {SquirrelSettingsCard} from './SquirrelSettings';
+ import {GeodataSettingsCard} from './GeodataSettings';
+ import {ProbeSettingsCard} from './ProbeSettings';
++import {McpSettingsCard} from './McpSettings';
+ import {useCopyDiagnostics, useDiagnostics} from '../shared/useCopyDiagnostics';
+ import {About} from '../../shell/About';
+ import {openShortcuts} from '../../shell/shortcutEvents';
+@@ -213,6 +214,7 @@
+     runtime: <RuntimeSettingsCard />,
+     tun: <TunSettingsCard />,
+     geodata: <GeodataSettingsCard />,
++    mcp: <McpSettingsCard />,
+     appearance: (
+       <Card aria-label={t(cards.appearance.titleKey)} id={cards.appearance.headingId}>
+         <Toolbar>
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1197,6 +1197,33 @@
+   "lan.scope": "Share this computer’s proxy with devices on the same network.",
+   "lan.title": "LAN sharing",
+   "lan.username": "Username",
++  "mcp.title": "MCP Server (AI Control)",
++  "mcp.scope": "Allow AI assistants (Claude, Cursor, Codex, Antigravity, etc.) to diagnose, trace routes, and manage rules, subscriptions, and policy groups.",
++  "mcp.enable": "Enable MCP server",
++  "mcp.active": "Active",
++  "mcp.inactive": "Disabled",
++  "mcp.toolCount": "{n} tools",
++  "mcp.allowWrites": "Allow AI to modify configuration",
++  "mcp.allowWritesHelp": "When enabled, AI can add/edit rules, refresh subscriptions, and switch modes. Turn off for read-only diagnostics.",
++  "mcp.readOnlyBanner": "Read-only diagnostic mode is active: AI can inspect state, logs, and route traces, but cannot modify any settings.",
++  "mcp.endpointUrl": "MCP HTTP Endpoint",
++  "mcp.copyUrl": "Copy URL",
++  "mcp.token": "Bearer Token",
++  "mcp.showToken": "Show token",
++  "mcp.hideToken": "Hide token",
++  "mcp.copyToken": "Copy token",
++  "mcp.rotateToken": "Rotate token",
++  "mcp.clientConfigTitle": "Quick AI Client Setup",
++  "mcp.tabHttp": "HTTP JSON",
++  "mcp.tabCli": "Claude CLI",
++  "mcp.tabStdio": "Stdio / Docker",
++  "mcp.copyConfig": "Copy config",
++  "mcp.saved": "MCP settings updated",
++  "mcp.disabledToast": "MCP server disabled",
++  "mcp.tokenRotated": "New MCP Bearer token generated",
++  "mcp.copiedUrl": "MCP endpoint URL copied",
++  "mcp.copiedToken": "MCP Bearer token copied",
++  "mcp.copiedConfig": "MCP client configuration copied",
+   "lifecycle.degraded": "Degraded",
+   "lifecycle.draining": "Draining",
+   "lifecycle.failed": "Failed",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -1080,6 +1080,33 @@
+   "lan.scope": "让同一局域网的设备使用本机代理。",
+   "lan.title": "局域网共享",
+   "lan.username": "用户名",
++  "mcp.title": "MCP 服务（AI 接入）",
++  "mcp.scope": "允许 AI 助手（Claude、Cursor、Codex、Antigravity 等）直接诊断网络、追踪分流规则、管理订阅与切换策略组（支持全平台桌面端与 Docker）。",
++  "mcp.enable": "启用 MCP 服务",
++  "mcp.active": "运行中",
++  "mcp.inactive": "已停用",
++  "mcp.toolCount": "{n} 个 AI 工具",
++  "mcp.allowWrites": "允许 AI 修改配置",
++  "mcp.allowWritesHelp": "开启后 AI 可直接新增/调整分流规则、刷新订阅与切换出站模式；关闭后仅允许只读诊断、查看日志与追踪模拟。",
++  "mcp.readOnlyBanner": "当前处于「只读诊断模式」：AI 可查看状态、日志与路由追踪，所有修改操作均会被拒绝。",
++  "mcp.endpointUrl": "MCP HTTP 接入地址",
++  "mcp.copyUrl": "复制地址",
++  "mcp.token": "Bearer 访问密钥",
++  "mcp.showToken": "显示密钥",
++  "mcp.hideToken": "隐藏密钥",
++  "mcp.copyToken": "复制密钥",
++  "mcp.rotateToken": "重置密钥",
++  "mcp.clientConfigTitle": "一键复制 AI 客户端配置",
++  "mcp.tabHttp": "HTTP 配置",
++  "mcp.tabCli": "Claude CLI",
++  "mcp.tabStdio": "Stdio / Docker",
++  "mcp.copyConfig": "复制配置",
++  "mcp.saved": "MCP 设置已生效",
++  "mcp.disabledToast": "MCP 服务已关闭",
++  "mcp.tokenRotated": "已生成新的 MCP 访问密钥",
++  "mcp.copiedUrl": "已复制 MCP 接入地址",
++  "mcp.copiedToken": "已复制 MCP 访问密钥",
++  "mcp.copiedConfig": "已复制 AI 客户端配置",
+   "lifecycle.degraded": "降级",
+   "lifecycle.draining": "排空中",
+   "lifecycle.failed": "失败",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -1029,6 +1029,33 @@
+   "lan.scope": "讓同一區域網路的裝置使用本機代理。",
+   "lan.title": "區域網路分享",
+   "lan.username": "使用者名稱",
++  "mcp.title": "MCP 服務（AI 接入）",
++  "mcp.scope": "允許 AI 助手（Claude、Cursor、Codex、Antigravity 等）直接診斷網路、追蹤分流規則、管理訂閱與切換策略組（支援全平台桌面端與 Docker）。",
++  "mcp.enable": "啟用 MCP 服務",
++  "mcp.active": "運行中",
++  "mcp.inactive": "已停用",
++  "mcp.toolCount": "{n} 個 AI 工具",
++  "mcp.allowWrites": "允許 AI 修改設定",
++  "mcp.allowWritesHelp": "開啟後 AI 可直接新增/調整分流規則、重新整理訂閱與切換出站模式；關閉後僅允許唯讀診斷、檢視日誌與追蹤模擬。",
++  "mcp.readOnlyBanner": "目前處於「唯讀診斷模式」：AI 可檢視狀態、日誌與路由追蹤，所有修改操作均會被拒絕。",
++  "mcp.endpointUrl": "MCP HTTP 接入位址",
++  "mcp.copyUrl": "複製位址",
++  "mcp.token": "Bearer 存取金鑰",
++  "mcp.showToken": "顯示金鑰",
++  "mcp.hideToken": "隱藏金鑰",
++  "mcp.copyToken": "複製金鑰",
++  "mcp.rotateToken": "重設金鑰",
++  "mcp.clientConfigTitle": "一鍵複製 AI 用戶端設定",
++  "mcp.tabHttp": "HTTP 設定",
++  "mcp.tabCli": "Claude CLI",
++  "mcp.tabStdio": "Stdio / Docker",
++  "mcp.copyConfig": "複製設定",
++  "mcp.saved": "MCP 設定已生效",
++  "mcp.disabledToast": "MCP 服務已關閉",
++  "mcp.tokenRotated": "已產生新的 MCP 存取金鑰",
++  "mcp.copiedUrl": "已複製 MCP 接入位址",
++  "mcp.copiedToken": "已複製 MCP 存取金鑰",
++  "mcp.copiedConfig": "已複製 AI 用戶端設定",
+   "lifecycle.degraded": "降級",
+   "lifecycle.draining": "排空中",
+   "lifecycle.failed": "失敗",

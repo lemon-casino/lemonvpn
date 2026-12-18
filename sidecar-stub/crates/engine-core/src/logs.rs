@@ -250,6 +250,52 @@ impl LogStore {
         inner.ring.len()
     }
 
+    pub(crate) fn recent_values(
+        &self,
+        minimum: Level,
+        limit: usize,
+        contains: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        let mut inner = self.lock();
+        inner.prune(self.capacity, self.retention, SystemTime::now());
+        let needle = contains.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty());
+        let mut matched: Vec<serde_json::Value> = inner
+            .ring
+            .iter()
+            .filter(|record| minimum.accepts(record.level))
+            .filter(|record| {
+                let Some(ref q) = needle else {
+                    return true;
+                };
+                record.target.to_ascii_lowercase().contains(q)
+                    || record.message.to_ascii_lowercase().contains(q)
+                    || record
+                        .fields
+                        .as_deref()
+                        .is_some_and(|f| f.to_ascii_lowercase().contains(q))
+            })
+            .map(|record| {
+                let fields_val = record
+                    .fields
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                serde_json::json!({
+                    "seq": record.seq,
+                    "ts": state::iso8601(record.at),
+                    "level": record.level.as_str(),
+                    "target": record.target,
+                    "message": record.message,
+                    "fields": fields_val,
+                })
+            })
+            .collect();
+        if matched.len() > limit {
+            matched.drain(0..matched.len() - limit);
+        }
+        matched
+    }
+
     #[cfg(test)]
     fn retained(&self) -> Vec<Record> {
         self.lock().ring.iter().cloned().collect()

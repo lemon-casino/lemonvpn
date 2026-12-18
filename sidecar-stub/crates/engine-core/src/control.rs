@@ -79,6 +79,21 @@ pub fn runtime_state() -> &'static str {
     }
 }
 
+pub(crate) fn set_suspended(suspend: bool) -> &'static str {
+    SUSPENDED.store(suspend, Ordering::Release);
+    if suspend {
+        crate::logs::info(
+            "engine::runtime",
+            "Datapath suspended: new inbound connections are refused.",
+            None,
+        );
+        "suspended"
+    } else {
+        crate::logs::info("engine::runtime", "Datapath resumed.", None);
+        "running"
+    }
+}
+
 pub fn start_reload(client: &mut TcpStream, cors: &str) -> io::Result<()> {
     let generation = match config::force_reload_checked() {
         Ok(generation) => generation,
@@ -562,6 +577,93 @@ pub fn clear_selection(
         return fail(client, cors, 404, "resource_not_found", "没有这个组");
     };
     ok(client, cors, 200, &serde_json::json!({"group_id":id,"network":network,"selection_revision":revision,"connections_interrupted":interrupted>0,"connections_closed":interrupted,"selection":selection}).to_string())
+}
+
+pub(crate) fn select_group_member_direct(
+    id_or_name: &str,
+    member_id_or_name: &str,
+    network: &str,
+) -> Result<serde_json::Value, String> {
+    let group_id = if id_or_name.starts_with("group-") {
+        id_or_name.to_owned()
+    } else {
+        format!("group-{id_or_name}")
+    };
+    let name = group_name_of(&group_id).ok_or_else(|| format!("没有这个策略组：{id_or_name}"))?;
+    let member_name = member_id_or_name
+        .strip_prefix("node-")
+        .or_else(|| member_id_or_name.strip_prefix("group-"))
+        .unwrap_or(member_id_or_name)
+        .to_owned();
+    if !matches!(network, "tcp" | "udp" | "both") {
+        return Err("network 只接受 tcp/udp/both".into());
+    }
+    let manual = config::with_selection_update(|config| {
+        let group = config.groups.iter().find(|group| group.name == name)?;
+        let selector = matches!(group.policy, config::Policy::Selector);
+        if !group.members.contains(&member_name) {
+            return Some(Ok((false, selector, 0)));
+        }
+        Some(
+            update_selection(&name, network, Some(&member_name))
+                .map(|interrupted| (true, selector, interrupted)),
+        )
+    })
+    .ok_or_else(|| format!("没有这个策略组：{name}"))?;
+    let (in_group, selector, interrupted) =
+        manual.map_err(|e| format!("组选择保存失败，原选择保留：{e}"))?;
+    if !in_group {
+        return Err(format!("成员 `{member_name}` 不在策略组 `{name}` 内"));
+    }
+    crate::dns::flush();
+    crate::compat::queue_hot_apply();
+    let source = if selector { "runtime" } else { "override" };
+    crate::events::runtime_changed();
+    let (revision, selection) = config::group_selection_snapshot(&group_id).unwrap_or_default();
+    let leaf = &selection[if network == "udp" { "udp" } else { "tcp" }]["resolved_leaf_node_id"];
+    Ok(serde_json::json!({
+        "group_id": group_id,
+        "group_name": name,
+        "member_name": member_name,
+        "resolved_leaf_node_id": leaf,
+        "network": network,
+        "source": source,
+        "selection_revision": revision,
+        "connections_closed": interrupted,
+    }))
+}
+
+pub(crate) fn clear_group_selection_direct(
+    id_or_name: &str,
+    network: &str,
+) -> Result<serde_json::Value, String> {
+    let group_id = if id_or_name.starts_with("group-") {
+        id_or_name.to_owned()
+    } else {
+        format!("group-{id_or_name}")
+    };
+    let name = group_name_of(&group_id).ok_or_else(|| format!("没有这个策略组：{id_or_name}"))?;
+    if !matches!(network, "tcp" | "udp" | "both") {
+        return Err("network 只接受 tcp/udp/both".into());
+    }
+    let interrupted = config::with_selection_update(|config| {
+        config.groups.iter().find(|group| group.name == name)?;
+        Some(update_selection(&name, network, None))
+    })
+    .ok_or_else(|| format!("没有这个策略组：{name}"))?
+    .map_err(|e| format!("解除固定保存失败：{e}"))?;
+    crate::dns::flush();
+    crate::compat::queue_hot_apply();
+    crate::events::runtime_changed();
+    let (revision, selection) = config::group_selection_snapshot(&group_id).unwrap_or_default();
+    Ok(serde_json::json!({
+        "group_id": group_id,
+        "group_name": name,
+        "network": network,
+        "selection_revision": revision,
+        "connections_closed": interrupted,
+        "selection": selection,
+    }))
 }
 
 // ---------- group configuration patch ----------

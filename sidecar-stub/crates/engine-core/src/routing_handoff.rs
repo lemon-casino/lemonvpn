@@ -2110,6 +2110,100 @@ pub(crate) fn switch_active_outbound(body: &str) -> Result<String, SourceWriteEr
     .to_string())
 }
 
+pub(crate) fn set_routing_mode(
+    mode: &str,
+    global_target: Option<&str>,
+) -> Result<String, SourceWriteError> {
+    if !matches!(mode, "rule" | "direct" | "global") {
+        return Err(write_error(
+            422,
+            "invalid_mode",
+            "mode 只接受 rule、global 或 direct",
+        ));
+    }
+    let _geodata = crate::geodata_updates::WRITE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let _serial = crate::rules_runtime::APPLY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    refresh();
+    let config = current();
+    let doc = crate::rules_runtime::current().document.clone();
+    let (prev_mode, prev_global) = detect_outbound_mode(&config.content);
+
+    let chosen_global = if mode == "global" {
+        let candidate = global_target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or(prev_global)
+            .or_else(|| {
+                collect_rule_outbound_counts(&config, &doc)
+                    .into_iter()
+                    .next()
+                    .map(|(name, _)| name)
+            })
+            .or_else(|| config.groups.first().map(|g| g.name.clone()));
+        let Some(target) = candidate else {
+            return Err(write_error(
+                422,
+                "no_proxy_group",
+                "当前没有任何可用的策略组，请先创建策略组或添加节点订阅后再切到全局模式",
+            ));
+        };
+        if !is_valid_dispatch_outbound(&config, &target, false, false)
+            && !config.nodes.iter().any(|n| n.name == target)
+        {
+            return Err(write_error(
+                422,
+                "invalid_target",
+                format!("全局出站“{target}”不存在"),
+            ));
+        }
+        Some(target)
+    } else {
+        None
+    };
+
+    let rewritten = rewrite_outbound_mode(&config.content, mode, chosen_global.as_deref())
+        .map_err(|e| write_error(422, "invalid_config", e))?;
+    let mut changed_sources = HashMap::new();
+    if rewritten != config.content {
+        changed_sources.insert(SOURCE_PATH.to_owned(), rewritten);
+    }
+    let expected_gen = config.generation.clone();
+    drop(config);
+
+    let generation = if changed_sources.is_empty() {
+        expected_gen
+    } else {
+        let snapshot = crate::rules_runtime::current();
+        apply_resources_impl(
+            snapshot,
+            &changed_sources,
+            Some(&expected_gen),
+            None,
+            false,
+            || Ok(()),
+        )
+        .map_err(|e| write_error(422, "mode_switch_failed", e))?
+    };
+
+    let updated_config = current();
+    let updated_doc = crate::rules_runtime::current().document.clone();
+    let active_outbound = active_outbound_value(&updated_config, &updated_doc);
+    let (effective_mode, effective_global) = detect_outbound_mode(&updated_config.content);
+    Ok(json!({
+        "generation_id": generation,
+        "previous_mode": prev_mode,
+        "mode": effective_mode,
+        "global_target": effective_global,
+        "active_outbound": active_outbound,
+    })
+    .to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

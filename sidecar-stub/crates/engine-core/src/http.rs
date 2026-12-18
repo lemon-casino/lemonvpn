@@ -143,6 +143,9 @@ fn handle_inner(
     // it, so an absolute URI for another host keeps going to that host.
     if !lan && target.starts_with('/') {
         let path = path_of(&target);
+        if crate::mcp::is_mcp_path(path) {
+            return crate::mcp::handle_http(client, &method, &target, &text);
+        }
         if is_api_path(path) {
             // Only loopback authorities address this control listener. A public
             // hostname resolving to loopback must not turn DNS rebinding into
@@ -218,7 +221,7 @@ fn handle_inner(
                 if let Some(flow) = flow {
                     flow.finish("failed");
                 }
-                log_dial_failure("http-connect", &err);
+                log_dial_failure("http-connect", &host, port, &decision.outbound, &err);
                 return respond(
                     &mut client,
                     502,
@@ -259,7 +262,7 @@ fn handle_inner(
             if let Some(flow) = flow {
                 flow.finish("failed");
             }
-            log_dial_failure("http-forward", &err);
+            log_dial_failure("http-forward", &host, port, &decision.outbound, &err);
             return respond(
                 &mut client,
                 502,
@@ -419,12 +422,20 @@ fn respond(client: &mut TcpStream, status: u16, body: &str) -> io::Result<()> {
     respond_with(client, status, body, "")
 }
 
-fn log_dial_failure(via: &str, err: &io::Error) {
+fn log_dial_failure(via: &str, host: &str, port: u16, outbound: &str, err: &io::Error) {
     let kind = format!("{:?}", err.kind());
+    let target = crate::connections::target_address(host, port);
+    let err_msg = err.to_string();
     logs::warn(
         "engine::tunnel",
         "Tunnel dial failed.",
-        Some(logs::fields(&[("via", via), ("kind", &kind)])),
+        Some(logs::fields(&[
+            ("via", via),
+            ("kind", &kind),
+            ("outbound", outbound),
+            ("target", &target),
+            ("error", &err_msg),
+        ])),
     );
 }
 
@@ -449,6 +460,7 @@ pub(crate) fn respond_with(
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         415 => "Unsupported Media Type",
         404 => "Not Found",

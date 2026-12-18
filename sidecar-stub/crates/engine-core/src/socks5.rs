@@ -165,10 +165,18 @@ fn handle_inner(
                 flow.finish("failed");
             }
             let kind = format!("{:?}", err.kind());
+            let target_addr = crate::connections::target_address(&host, port);
+            let err_msg = err.to_string();
             logs::warn(
                 "engine::tunnel",
                 "Tunnel dial failed.",
-                Some(logs::fields(&[("via", "socks5"), ("kind", &kind)])),
+                Some(logs::fields(&[
+                    ("via", "socks5"),
+                    ("kind", &kind),
+                    ("outbound", &decision.outbound),
+                    ("target", &target_addr),
+                    ("error", &err_msg),
+                ])),
             );
             eprintln!("lemonvpn-engine-stub: socks5 connect {host}:{port} 失败: {err}");
             reply(&mut client, REP_GENERAL_FAILURE)

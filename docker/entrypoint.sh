@@ -569,7 +569,7 @@ watch_services 9>&- &
 WATCHDOG_PID=$!
 
 log "Ready: Web UI on ${LEMONVPN_UI_BIND:-0.0.0.0}:$UI_PORT; saved LAN settings remain authoritative."
-log "Generated UI password (if any): $DATA_DIR/ui-password; LAN settings: $DATA_DIR/lan-settings.json"
+log "Generated UI password (if any): $DATA_DIR/ui-password; LAN settings: $DATA_DIR/lan-settings.json; MCP settings: $DATA_DIR/mcp.json"
 
 if wait -n "$NGINX_PID" "$ENGINE_PID" "$NGINX_LOG_PID" "$WATCHDOG_PID" ${BROKER_PID:+"$BROKER_PID"}; then
   :
