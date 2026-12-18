@@ -1501,7 +1501,159 @@ fn parse_sip008_or_v2ray_json(body: &str) -> Option<Result<Vec<Share>, String>> 
         }
         return Some(Ok(shares));
     }
+    if let Some(outbounds) = value.get("outbounds").and_then(serde_json::Value::as_array) {
+        // Sing-box / v2ray JSON subscription: strip `route`, `dns`, `inbounds`,
+        // `selector`/`urltest` groups, and keep only usable proxy outbounds.
+        let mut shares = Vec::new();
+        for item in outbounds {
+            if let Some(share) = singbox_outbound_to_share(item) {
+                shares.push(share);
+            }
+        }
+        if !shares.is_empty() {
+            return Some(Ok(shares));
+        }
+        if value.get("route").is_some()
+            || value.get("inbounds").is_some()
+            || outbounds
+                .iter()
+                .any(|o| o.get("type").or_else(|| o.get("protocol")).is_some())
+        {
+            return Some(Err("JSON 订阅里没有可用的节点".to_owned()));
+        }
+    }
     None
+}
+
+fn singbox_outbound_to_share(item: &serde_json::Value) -> Option<Share> {
+    let raw_type = item
+        .get("type")
+        .or_else(|| item.get("protocol"))
+        .and_then(serde_json::Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    let mapped = match raw_type.as_str() {
+        "shadowsocks" | "ss" => "ss",
+        "vmess" => "vmess",
+        "vless" => "vless",
+        "trojan" => "trojan",
+        "socks" | "socks5" => "socks5",
+        "http" => "http",
+        "hysteria2" | "hy2" => "hysteria2",
+        "hysteria" | "hy" => "hysteria",
+        "tuic" => "tuic",
+        "anytls" => "anytls",
+        "wireguard" | "wg" => "wireguard",
+        "ssh" => "ssh",
+        // Skip direct, block, dns, selector, urltest, etc.
+        _ => return None,
+    };
+    if item
+        .get("detour")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|d| !d.trim().is_empty())
+    {
+        return None;
+    }
+    let server = item
+        .get("server")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let port = parse_json_port(item.get("server_port").or_else(|| item.get("port")))?;
+    let name = item
+        .get("tag")
+        .or_else(|| item.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut proxy = serde_json::json!({
+        "type": mapped,
+        "server": server,
+        "port": port,
+    });
+    if let Some(n) = &name {
+        proxy["name"] = serde_json::Value::String(n.clone());
+    }
+    if let Some(v) = item.get("method").and_then(serde_json::Value::as_str) {
+        proxy["cipher"] = serde_json::Value::String(v.to_owned());
+    }
+    if let Some(v) = item.get("password").and_then(serde_json::Value::as_str) {
+        proxy["password"] = serde_json::Value::String(v.to_owned());
+    }
+    if let Some(v) = item.get("uuid").and_then(serde_json::Value::as_str) {
+        proxy["uuid"] = serde_json::Value::String(v.to_owned());
+    }
+    if let Some(v) = item.get("username").and_then(serde_json::Value::as_str) {
+        proxy["username"] = serde_json::Value::String(v.to_owned());
+    }
+    if let Some(v) = item.get("flow").and_then(serde_json::Value::as_str) {
+        if !v.is_empty() {
+            proxy["flow"] = serde_json::Value::String(v.to_owned());
+        }
+    }
+    if let Some(tls) = item.get("tls").and_then(serde_json::Value::as_object) {
+        if tls.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
+            proxy["tls"] = serde_json::Value::Bool(true);
+            if let Some(sni) = tls.get("server_name").and_then(serde_json::Value::as_str) {
+                if !sni.is_empty() {
+                    proxy["servername"] = serde_json::Value::String(sni.to_owned());
+                    proxy["sni"] = serde_json::Value::String(sni.to_owned());
+                }
+            }
+            if tls.get("insecure").and_then(serde_json::Value::as_bool) == Some(true) {
+                proxy["skip-cert-verify"] = serde_json::Value::Bool(true);
+            }
+            if let Some(alpn) = tls.get("alpn").and_then(serde_json::Value::as_array) {
+                proxy["alpn"] = serde_json::Value::Array(alpn.clone());
+            }
+            if let Some(utls) = tls.get("utls").and_then(serde_json::Value::as_object) {
+                if let Some(fp) = utls.get("fingerprint").and_then(serde_json::Value::as_str) {
+                    if !fp.is_empty() {
+                        proxy["client-fingerprint"] = serde_json::Value::String(fp.to_owned());
+                    }
+                }
+            }
+            if let Some(reality) = tls.get("reality").and_then(serde_json::Value::as_object) {
+                if reality.get("enabled").and_then(serde_json::Value::as_bool) == Some(true) {
+                    let mut opts = serde_json::Map::new();
+                    if let Some(pbk) = reality.get("public_key").and_then(serde_json::Value::as_str) {
+                        opts.insert("public-key".into(), serde_json::Value::String(pbk.to_owned()));
+                    }
+                    if let Some(sid) = reality.get("short_id").and_then(serde_json::Value::as_str) {
+                        opts.insert("short-id".into(), serde_json::Value::String(sid.to_owned()));
+                    }
+                    if !opts.is_empty() {
+                        proxy["reality-opts"] = serde_json::Value::Object(opts);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(tr) = item.get("transport").and_then(serde_json::Value::as_object) {
+        if let Some(kind) = tr.get("type").and_then(serde_json::Value::as_str) {
+            proxy["network"] = serde_json::Value::String(kind.to_owned());
+            if kind == "ws" {
+                let mut opts = serde_json::Map::new();
+                if let Some(p) = tr.get("path").and_then(serde_json::Value::as_str) {
+                    opts.insert("path".into(), serde_json::Value::String(p.to_owned()));
+                }
+                if let Some(h) = tr.get("headers") {
+                    opts.insert("headers".into(), h.clone());
+                }
+                if !opts.is_empty() {
+                    proxy["ws-opts"] = serde_json::Value::Object(opts);
+                }
+            } else if kind == "grpc" {
+                if let Some(sn) = tr.get("service_name").and_then(serde_json::Value::as_str) {
+                    proxy["grpc-opts"] = serde_json::json!({"grpc-service-name": sn});
+                }
+            }
+        }
+    }
+    native_share(proxy).ok()
 }
 
 /// Splits a subscription body into shares.
@@ -1590,20 +1742,84 @@ fn parse_subscription_depth(body: &str, depth: u8) -> Result<Vec<Share>, String>
     Ok(shares)
 }
 
+fn is_clash_proxies_key(line: &str) -> bool {
+    if line.starts_with(' ') || line.starts_with('\t') {
+        return false;
+    }
+    let trimmed = line.trim_start_matches('\u{feff}');
+    let Some((key, rest)) = trimmed.split_once(':') else {
+        return false;
+    };
+    if !key.eq_ignore_ascii_case("proxies") && !key.eq_ignore_ascii_case("proxy") {
+        return false;
+    }
+    let after = rest.trim();
+    after.is_empty() || after.starts_with('[') || after.starts_with('#')
+}
+
 fn is_clash(body: &str) -> bool {
-    body.lines().any(|line| {
-        line.trim_end().eq_ignore_ascii_case("proxies:") || line.starts_with("proxies: [")
-    })
+    body.lines().any(is_clash_proxies_key)
+}
+
+/// Extracts only the top-level `proxies:` section from a Clash YAML subscription,
+/// stripping `rules:`, `rule-providers:`, `proxy-groups:`, `dns:`, `tun:`, etc.
+/// Returns `None` if YAML anchors/aliases are referenced so callers can fall back.
+fn extract_clash_proxies_yaml(body: &str) -> Option<String> {
+    let mut collecting = false;
+    let mut out = Vec::new();
+    for raw in body.lines() {
+        let line = raw.trim_start_matches('\u{feff}');
+        if !collecting {
+            if is_clash_proxies_key(line) {
+                collecting = true;
+                let rest = line.split_once(':').map(|(_, r)| r).unwrap_or("");
+                out.push(format!("proxies:{rest}"));
+            }
+            continue;
+        }
+        let is_top_level = !line.is_empty()
+            && !line.starts_with(' ')
+            && !line.starts_with('\t')
+            && !line.starts_with('#')
+            && !line.starts_with('-');
+        if is_top_level {
+            break;
+        }
+        out.push(line.to_owned());
+    }
+    if out.is_empty() {
+        return None;
+    }
+    let section = out.join("\n");
+    // If the proxies section references anchors defined outside `proxies:`, let full YAML parse resolve them.
+    if section.contains("<<:") || section.contains(" *") || section.contains(": *") {
+        return None;
+    }
+    Some(section)
+}
+
+fn strip_native_routing_overrides(value: &mut serde_json::Value) {
+    if let Some(map) = value.as_object_mut() {
+        map.remove("interface-name");
+        map.remove("routing-mark");
+    }
 }
 
 /// A Clash document's `proxies` entries, converted to the equivalent links.
+/// All subscription-bundled rules, rule-providers, proxy-groups, DNS, TUN, and
+/// listener sections are stripped so LemonVPN's own rules remain authoritative.
 fn parse_clash(body: &str) -> Result<Vec<Share>, String> {
-    // Preserve every proxy transport/TLS/plugin field instead of reconstructing
-    // a lossy URI. The document's rules, listeners and controller are never imported.
-    let value: serde_json::Value =
-        serde_yaml::from_str(body).map_err(|_| "Clash 订阅不是有效的 YAML".to_owned())?;
+    let stripped = extract_clash_proxies_yaml(body);
+    let value: serde_json::Value = match stripped
+        .as_deref()
+        .and_then(|s| serde_yaml::from_str::<serde_json::Value>(s).ok())
+    {
+        Some(v) => v,
+        None => serde_yaml::from_str(body).map_err(|_| "Clash 订阅不是有效的 YAML".to_owned())?,
+    };
     let items = value
         .get("proxies")
+        .or_else(|| value.get("Proxy"))
         .and_then(serde_json::Value::as_array)
         .ok_or("Clash 订阅缺少 proxies 列表")?;
     let mut dialer_error: Option<String> = None;
@@ -1616,7 +1832,9 @@ fn parse_clash(body: &str) -> Result<Vec<Share>, String> {
                 }
                 return None;
             }
-            native_share(v.clone()).ok()
+            let mut clean = v.clone();
+            strip_native_routing_overrides(&mut clean);
+            native_share(clean).ok()
         })
         .collect();
     if shares.is_empty() {
@@ -2285,5 +2503,54 @@ proxies:
         let shares = parse_subscription(yaml).unwrap();
         assert_eq!(shares.len(), 1);
         assert_eq!(shares[0].name.as_deref(), Some("Normal"));
+    }
+
+    #[test]
+    fn parse_clash_strips_rules_groups_and_routing_overrides_even_when_rules_malformed() {
+        let yaml = r#"
+port: 7890
+dns:
+  enable: true
+proxies:
+  - name: "US-01"
+    type: trojan
+    server: us.example.com
+    port: 443
+    password: secret
+    interface-name: eth9
+    routing-mark: 666
+proxy-groups:
+  - name: Auto
+    type: url-test
+    proxies: [US-01]
+rules:
+  - DOMAIN-SUFFIX,google.com,Auto
+  - [broken: yaml: : : in rules section
+"#;
+        let shares = parse_subscription(yaml).unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].name.as_deref(), Some("US-01"));
+        let decoded = super::decode_native(shares[0].link.strip_prefix("mihomo://").unwrap()).unwrap();
+        assert!(decoded.get("interface-name").is_none());
+        assert!(decoded.get("routing-mark").is_none());
+    }
+
+    #[test]
+    fn parse_singbox_json_strips_route_rules_and_keeps_only_usable_proxy_outbounds() {
+        let json = r#"{
+          "dns": {"servers": [{"tag": "google", "address": "https://8.8.8.8/dns-query"}]},
+          "route": {"rules": [{"geosite": "cn", "outbound": "direct"}]},
+          "outbounds": [
+            {"type": "selector", "tag": "PROXY", "outbounds": ["HK-1"]},
+            {"type": "direct", "tag": "direct"},
+            {"type": "block", "tag": "block"},
+            {"type": "vless", "tag": "HK-1", "server": "hk.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555", "tls": {"enabled": true, "server_name": "hk.example.com"}},
+            {"type": "trojan", "tag": "JP-Chain", "server": "jp.example.com", "server_port": 443, "password": "pw", "detour": "HK-1"}
+          ]
+        }"#;
+        let shares = parse_subscription(json).unwrap();
+        assert_eq!(shares.len(), 1);
+        assert_eq!(shares[0].protocol, "vless");
+        assert_eq!(shares[0].name.as_deref(), Some("HK-1"));
     }
 }

@@ -66,6 +66,8 @@ pub struct Provider {
     pub updated_at: Option<SystemTime>,
     pub expires_at: Option<SystemTime>,
     pub traffic: Option<Traffic>,
+    /// Airport announcement/banner texts stripped from the usable node list.
+    pub notices: Vec<String>,
     /// `ok`, `stale` or `error`.
     pub status: &'static str,
     pub last_error: Option<(String, String)>,
@@ -101,6 +103,7 @@ impl Provider {
             updated_at: None,
             expires_at: None,
             traffic: None,
+            notices: Vec::new(),
             status: "stale",
             last_error: None,
             refreshing: false,
@@ -179,6 +182,7 @@ fn load() -> Vec<Provider> {
                         download: fields[13].parse().ok(),
                         total: fields.get(14).and_then(|value| value.parse().ok()),
                     }),
+                    notices: Vec::new(),
                     refreshing: false,
                 });
             }
@@ -225,6 +229,15 @@ fn load() -> Vec<Provider> {
                     exclusions.insert(fields[1].to_owned());
                 }
             }
+            Some(&"m") if fields.len() == 2 => {
+                if let (Some(provider), Some(notice)) =
+                    (providers.last_mut(), decode_field(fields[1]))
+                {
+                    if !notice.is_empty() && !provider.notices.contains(&notice) {
+                        provider.notices.push(notice);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -252,6 +265,7 @@ fn load() -> Vec<Provider> {
         // stale and a refresh loads it again.
         if !provider.cache {
             provider.nodes.clear();
+            provider.notices.clear();
             provider.status = "stale";
             provider.traffic = None;
         }
@@ -299,6 +313,9 @@ fn render(providers: &[Provider]) -> String {
                 encode_field(node.name.as_deref()),
                 encode_field(Some(&node.link)),
             ));
+        }
+        for notice in &provider.notices {
+            text.push_str(&format!("m {}\n", encode_field(Some(notice))));
         }
         for (identity, alias) in &provider.aliases {
             text.push_str(&format!(
@@ -562,6 +579,95 @@ fn infer_banner_expiry_epoch(nodes: &[Share]) -> Option<u64> {
     None
 }
 
+fn is_unspecified_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.is_empty()
+        || trimmed == "0.0.0.0"
+        || trimmed == "::"
+        || trimmed == "::0"
+        || trimmed == "0:0:0:0:0:0:0:0"
+}
+
+fn is_banner_pseudo_node(node: &Share) -> bool {
+    let Some(name) = node.name.as_deref() else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    const CN_MARKERS: &[&str] = &[
+        "剩余流量",
+        "流量剩余",
+        "套餐到期",
+        "过期时间",
+        "到期时间",
+        "距离下次重置",
+        "重置剩余",
+        "官网",
+        "最新网址",
+        "备用网址",
+        "防失联",
+        "更新订阅",
+        "订阅地址",
+        "失联",
+        "充值",
+        "续费",
+        "购买套餐",
+    ];
+    const EN_MARKERS: &[&str] = &[
+        "traffic left",
+        "remaining traffic",
+        "expire date",
+        "expired",
+        "next reset",
+        "reset day",
+        "official site",
+        "update subscription",
+    ];
+    CN_MARKERS.iter().any(|m| name.contains(m)) || EN_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// Drops clearly unusable entries (unspecified host, port 0, or airport
+/// traffic/expiry/website banner pseudo-nodes) while keeping all real nodes.
+/// Banner nodes are only stripped when at least one real proxy node remains.
+/// Returns `(usable_nodes, stripped_banner_notices)`.
+fn retain_usable_subscription_nodes(nodes: Vec<Share>) -> (Vec<Share>, Vec<String>) {
+    const MAX_NOTICES: usize = 8;
+    let mut notices: Vec<String> = Vec::new();
+    let mut push_notice = |node: &Share| {
+        if notices.len() >= MAX_NOTICES || !is_banner_pseudo_node(node) {
+            return;
+        }
+        if let Some(text) = node.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !notices.iter().any(|existing| existing == text) {
+                notices.push(text.to_owned());
+            }
+        }
+    };
+
+    let mut valid_endpoint = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if node.port > 0 && !is_unspecified_host(&node.host) {
+            valid_endpoint.push(node);
+        } else {
+            push_notice(&node);
+        }
+    }
+
+    let has_real_node = valid_endpoint.iter().any(|n| !is_banner_pseudo_node(n));
+    if !has_real_node {
+        return (valid_endpoint, notices);
+    }
+
+    let mut usable = Vec::with_capacity(valid_endpoint.len());
+    for node in valid_endpoint {
+        if is_banner_pseudo_node(&node) {
+            push_notice(&node);
+        } else {
+            usable.push(node);
+        }
+    }
+    (usable, notices)
+}
+
 fn compact_aliases(providers: &mut [Provider]) -> bool {
     if !providers
         .iter()
@@ -821,10 +927,19 @@ fn provider_json(provider: &Provider) -> String {
         ),
         None => "null".to_owned(),
     };
+    let notices = format!(
+        "[{}]",
+        provider
+            .notices
+            .iter()
+            .map(|notice| json::quoted(notice))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
     format!(
         concat!(
             r#"{{"id":"{}","name":"{}","kind":"{}","url_redacted":{},"node_count":{},"#,
-            r#""updated_at":{},"expires_at":{},"traffic":{traffic},"status":"{}","last_error":{last_error},"x-managed":true}}"#
+            r#""updated_at":{},"expires_at":{},"traffic":{traffic},"status":"{}","last_error":{last_error},"x-managed":true,"x-lemonvpn-notices":{notices}}}"#
         ),
         json::escape(&provider.name),
         json::escape(&provider.name),
@@ -841,6 +956,7 @@ fn provider_json(provider: &Provider) -> String {
         provider.status,
         traffic = traffic,
         last_error = last_error,
+        notices = notices,
     )
 }
 
@@ -1293,7 +1409,21 @@ fn fetch_provider(request: RefreshRequest) -> Result<String, (String, String)> {
     match outcome {
         Ok((nodes, info)) => {
             let fallback_expire = infer_banner_expiry_epoch(&nodes);
-            provider.nodes = nodes;
+            let (usable_nodes, notices) = retain_usable_subscription_nodes(nodes);
+            if usable_nodes.is_empty() {
+                let message = "订阅里没有可用的节点".to_owned();
+                provider.notices = notices;
+                provider.last_error = Some(("fetch_failed".to_owned(), message.clone()));
+                provider.status = if provider.nodes.is_empty() {
+                    "error"
+                } else {
+                    "stale"
+                };
+                let _ = save(&store);
+                return Err(("fetch_failed".to_owned(), message));
+            }
+            provider.nodes = usable_nodes;
+            provider.notices = notices;
             provider.updated_at = Some(SystemTime::now());
             provider.status = "ok";
             provider.last_error = None;
@@ -1399,6 +1529,7 @@ pub fn add_node(body: &str) -> Result<(String, String), (u16, &'static str, Stri
                     updated_at: Some(SystemTime::now()),
                     expires_at: None,
                     traffic: None,
+                    notices: Vec::new(),
                     status: "ok",
                     last_error: None,
                     refreshing: false,
@@ -1624,5 +1755,37 @@ mod tests {
         assert!(clean.iter().any(|n| n.name == "🇺🇸USA-美国1"));
 
         assert_eq!(infer_banner_expiry_epoch(&store[0].nodes), Some(1_842_393_600));
+    }
+
+    #[test]
+    fn strips_banner_and_unspecified_nodes_while_keeping_usable_nodes() {
+        let raw = vec![
+            parse("ss://YWVzLTI1Ni1nY206cGFzcw==@0.0.0.0:1#无效占位").unwrap(),
+            parse("ss://YWVzLTI1Ni1nY206cGFzcw==@0.0.0.0:1#防失联：t.me/example").unwrap(),
+            parse("hysteria2://pass@198.51.100.10:443#套餐到期：2028-05-20").unwrap(),
+            parse("hysteria2://pass@198.51.100.10:443#剩余流量：99.5 GB").unwrap(),
+            parse("hysteria2://pass@198.51.100.10:443#官网：example.com").unwrap(),
+            parse("vless://11111111-2222-3333-4444-555555555555@198.51.100.20:443#US-01").unwrap(),
+        ];
+        assert_eq!(infer_banner_expiry_epoch(&raw), Some(1_842_393_600));
+        let (cleaned, notices) = super::retain_usable_subscription_nodes(raw);
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].name.as_deref(), Some("US-01"));
+        assert_eq!(
+            notices,
+            vec![
+                "防失联：t.me/example".to_owned(),
+                "套餐到期：2028-05-20".to_owned(),
+                "剩余流量：99.5 GB".to_owned(),
+                "官网：example.com".to_owned(),
+            ]
+        );
+
+        let mut p = provider();
+        p.notices = notices.clone();
+        let stored = render(&[p.clone()]);
+        assert!(stored.contains("\nm "));
+        let json = super::provider_json(&p);
+        assert!(json.contains("\"x-lemonvpn-notices\":[\"防失联：t.me/example\""));
     }
 }
