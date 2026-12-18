@@ -755,6 +755,7 @@ fn is_write_tool(name: &str, args: &Value) -> bool {
         "lemonvpn_get_overview"
         | "lemonvpn_diagnose"
         | "lemonvpn_get_logs"
+        | "lemonvpn_list_requests"
         | "lemonvpn_list_connections"
         | "lemonvpn_trace_route"
         | "lemonvpn_list_rules"
@@ -764,6 +765,10 @@ fn is_write_tool(name: &str, args: &Value) -> bool {
         "lemonvpn_manage_config_and_inbounds" => {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("get_config");
             !matches!(action, "get_config" | "validate_config")
+        }
+        "lemonvpn_manage_lan_direct" => {
+            let action = args.get("action").and_then(Value::as_str).unwrap_or("list");
+            !matches!(action, "list" | "probe")
         }
         _ => true,
     }
@@ -884,6 +889,205 @@ fn execute_tool(name: &str, args: &Value, allow_writes: bool) -> Value {
                 "returned": items.len(),
                 "connections": items,
             }))
+        }
+
+        "lemonvpn_list_requests" => {
+            let state_filter = args
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("all");
+            let search = args.get("search").and_then(Value::as_str);
+            let limit = args
+                .get("limit")
+                .and_then(Value::as_u64)
+                .unwrap_or(100)
+                .clamp(1, 500) as usize;
+            tool_ok(crate::flows::recent_json(limit, state_filter, search))
+        }
+
+        "lemonvpn_manage_lan_direct" => {
+            use crate::dns::lan_direct::{self, LanDirectConfig, LanDirectRule, LanMode};
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list");
+            match action {
+                "list" => tool_ok(lan_direct::status_json()),
+                "probe" => {
+                    let rule_id = args.get("rule_id").and_then(Value::as_str);
+                    tool_ok(lan_direct::probe_rules(rule_id))
+                }
+                "set_global_enabled" => {
+                    let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                        return tool_err("`set_global_enabled` 需要布尔字段 `enabled`");
+                    };
+                    let cur = lan_direct::status_json();
+                    let rules: Vec<LanDirectRule> =
+                        serde_json::from_value(cur["rules"].clone()).unwrap_or_default();
+                    match lan_direct::replace_config(LanDirectConfig { enabled, rules }) {
+                        Ok(v) => tool_ok(v),
+                        Err(e) => tool_err(e),
+                    }
+                }
+                "delete_rule" => {
+                    let id = args.get("rule_id").and_then(Value::as_str).unwrap_or("");
+                    let dom = args.get("domain").and_then(Value::as_str).unwrap_or("");
+                    if id.is_empty() && dom.is_empty() {
+                        return tool_err("`delete_rule` 需提供 `rule_id` 或 `domain`");
+                    }
+                    let cur = lan_direct::status_json();
+                    let enabled = cur["enabled"].as_bool().unwrap_or(true);
+                    let mut rules: Vec<LanDirectRule> =
+                        serde_json::from_value(cur["rules"].clone()).unwrap_or_default();
+                    let before = rules.len();
+                    rules.retain(|r| {
+                        !((!id.is_empty() && r.id == id)
+                            || (!dom.is_empty() && r.domain.eq_ignore_ascii_case(dom.trim())))
+                    });
+                    if rules.len() == before {
+                        return tool_err("未找到匹配的内网直通规则");
+                    }
+                    match lan_direct::replace_config(LanDirectConfig { enabled, rules }) {
+                        Ok(v) => tool_ok(v),
+                        Err(e) => tool_err(e),
+                    }
+                }
+                "toggle_rule" => {
+                    let Some(id) = args.get("rule_id").and_then(Value::as_str) else {
+                        return tool_err("`toggle_rule` 需要 `rule_id`");
+                    };
+                    let Some(rule_enabled) = args.get("enabled").and_then(Value::as_bool) else {
+                        return tool_err("`toggle_rule` 需要布尔字段 `enabled`");
+                    };
+                    let cur = lan_direct::status_json();
+                    let enabled = cur["enabled"].as_bool().unwrap_or(true);
+                    let mut rules: Vec<LanDirectRule> =
+                        serde_json::from_value(cur["rules"].clone()).unwrap_or_default();
+                    let Some(target) = rules.iter_mut().find(|r| r.id == id) else {
+                        return tool_err(format!("未找到规则 `{id}`"));
+                    };
+                    target.enabled = rule_enabled;
+                    match lan_direct::replace_config(LanDirectConfig { enabled, rules }) {
+                        Ok(v) => tool_ok(v),
+                        Err(e) => tool_err(e),
+                    }
+                }
+                "upsert_rule" => {
+                    let Some(domain) = args
+                        .get("domain")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return tool_err("`upsert_rule` 缺少 `domain`（如 `nas.example.com` 或 `*.example.com`）");
+                    };
+                    let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("static_ip") {
+                        "lan_dns" => LanMode::LanDns,
+                        _ => LanMode::StaticIp,
+                    };
+                    let lan_ip = args
+                        .get("lan_ip")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_owned();
+                    let dns_server = args
+                        .get("dns_server")
+                        .and_then(Value::as_str)
+                        .unwrap_or("auto")
+                        .trim()
+                        .to_owned();
+                    let cur = lan_direct::status_json();
+                    let global_enabled = cur["enabled"].as_bool().unwrap_or(true);
+                    let mut rules: Vec<LanDirectRule> =
+                        serde_json::from_value(cur["rules"].clone()).unwrap_or_default();
+                    let bind_gw = args
+                        .get("bind_current_gateway")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let cur_gw_ip = cur["network"]["gateway_ip"].as_str().map(str::to_owned);
+                    let cur_gw_mac = cur["network"]["gateway_mac"].as_str().map(str::to_owned);
+
+                    let rule_id = args
+                        .get("rule_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            rules
+                                .iter()
+                                .find(|r| r.domain.eq_ignore_ascii_case(domain))
+                                .map(|r| r.id.clone())
+                        })
+                        .unwrap_or_else(|| slugify_id("lan", domain));
+
+                    let new_rule = LanDirectRule {
+                        id: rule_id.clone(),
+                        name: args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or(domain)
+                            .to_owned(),
+                        enabled: args.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                        domain: domain.to_owned(),
+                        include_subdomains: args
+                            .get("include_subdomains")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                        mode,
+                        lan_ip,
+                        probe_port: args
+                            .get("probe_port")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok()),
+                        override_port: args
+                            .get("override_port")
+                            .and_then(Value::as_u64)
+                            .and_then(|p| u16::try_from(p).ok()),
+                        dns_server,
+                        require_private_ip: args
+                            .get("require_private_ip")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        verify_tcp: args
+                            .get("verify_tcp")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(true),
+                        timeout_ms: args
+                            .get("timeout_ms")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(220),
+                        guard_gateway_ip: args
+                            .get("guard_gateway_ip")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| bind_gw.then_some(cur_gw_ip).flatten()),
+                        guard_gateway_mac: args
+                            .get("guard_gateway_mac")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| bind_gw.then_some(cur_gw_mac).flatten()),
+                        guard_subnet: args
+                            .get("guard_subnet")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                    };
+
+                    if let Some(existing) = rules.iter_mut().find(|r| r.id == rule_id) {
+                        *existing = new_rule;
+                    } else {
+                        rules.push(new_rule);
+                    }
+
+                    match lan_direct::replace_config(LanDirectConfig {
+                        enabled: global_enabled,
+                        rules,
+                    }) {
+                        Ok(_) => tool_ok(lan_direct::probe_rules(Some(&rule_id))),
+                        Err(e) => tool_err(e),
+                    }
+                }
+                other => tool_err(format!("未知 action: `{other}`")),
+            }
         }
 
         "lemonvpn_trace_route" => {
@@ -1559,6 +1763,7 @@ fn execute_tool(name: &str, args: &Value, allow_writes: bool) -> Value {
             let flush_dns = args.get("flush_dns").and_then(Value::as_bool).unwrap_or(true);
             let flush_fakeip = args.get("flush_fakeip").and_then(Value::as_bool).unwrap_or(false);
             let close_conns = args.get("close_connections").and_then(Value::as_bool).unwrap_or(false);
+            let clear_requests = args.get("clear_requests").and_then(Value::as_bool).unwrap_or(false);
             let domain = args.get("domain").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
 
             let dns_result = if flush_dns {
@@ -1606,11 +1811,18 @@ fn execute_tool(name: &str, args: &Value, allow_writes: bool) -> Value {
                 Vec::new()
             };
 
+            let requests_cleared = if clear_requests {
+                crate::flows::clear()
+            } else {
+                0
+            };
+
             tool_ok(json!({
                 "dns_cache": dns_result,
                 "fakeip": fakeip_result,
                 "connections_closed_count": closed_ids.len(),
                 "connections_closed": closed_ids,
+                "requests_cleared_count": requests_cleared,
             }))
         }
 
@@ -1738,6 +1950,18 @@ fn resource_definitions() -> Vec<Value> {
             "description": "Recent WARN and ERROR records from the engine log ring.",
             "mimeType": "application/json",
         }),
+        json!({
+            "uri": "lemonvpn://requests",
+            "name": "LemonVPN Recent Requests",
+            "description": "Recent active, completed, blocked, and failed requests with process/client, matched rule, outbound chain, bytes, timing, and error details.",
+            "mimeType": "application/json",
+        }),
+        json!({
+            "uri": "lemonvpn://lan_direct",
+            "name": "LemonVPN Smart LAN Direct Rules",
+            "description": "Split-Horizon / Smart LAN Direct rules, probe statuses, and current physical network gateway/MAC info.",
+            "mimeType": "application/json",
+        }),
     ]
 }
 
@@ -1759,6 +1983,8 @@ fn read_resource(uri: &str) -> Result<Value, String> {
         "lemonvpn://logs/warnings" => json!({
             "records": logs::store().recent_values(logs::Level::Warn, 100, None),
         }),
+        "lemonvpn://requests" => crate::flows::recent_json(100, "all", None),
+        "lemonvpn://lan_direct" => crate::dns::lan_direct::status_json(),
         _ => return Err(format!("Unknown resource URI: {uri}")),
     };
     let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
@@ -1796,7 +2022,7 @@ fn build_prompt(name: &str, args: &Value) -> Result<Value, String> {
                 .filter(|s| !s.is_empty());
             let instruction = if let Some(t) = target {
                 format!(
-                    "请帮我排查为什么目标 `{t}` 在 LemonVPN 中连接异常或分流不符合预期：\n1. 调用 `lemonvpn_diagnose` 检查当前路由模式（是否为全局模式）、内核与 DNS 健康状态及最近告警日志；\n2. 调用 `lemonvpn_trace_route` 对 `{t}` 执行 DNS + Fake-IP + 路由规则追踪模拟；\n3. 调用 `lemonvpn_list_connections` 搜索 `{t}` 查看实际活跃连接及所走出站；\n4. 给出明确结论，并在需要时用 `lemonvpn_upsert_dispatch_rule` 修正规则并清理缓存。"
+                    "请帮我排查为什么目标 `{t}` 在 LemonVPN 中连接异常或分流不符合预期：\n1. 调用 `lemonvpn_diagnose` 检查当前路由模式（是否为全局模式）、内核与 DNS 健康状态及最近告警日志；\n2. 调用 `lemonvpn_trace_route` 对 `{t}` 执行 DNS + Fake-IP + 路由规则追踪模拟；\n3. 调用 `lemonvpn_list_requests` 和 `lemonvpn_list_connections` 搜索 `{t}` 查看近期请求（含已结束短连接、拨号耗时、报错原因）与当前活跃连接；\n4. 给出明确结论，并在需要时用 `lemonvpn_upsert_dispatch_rule` 修正规则并清理缓存。"
                 )
             } else {
                 "请调用 `lemonvpn_diagnose` 和 `lemonvpn_get_logs` 全面检查当前 LemonVPN 的运行状态、分流规则、策略组健康度与近期告警，指出问题并给出修复操作。".to_owned()
@@ -1854,6 +2080,20 @@ fn tool_definitions() -> Vec<Value> {
                     "level": { "type": "string", "enum": ["debug", "info", "warn", "error"], "description": "最低日志级别，默认 info" },
                     "limit": { "type": "integer", "description": "返回条数上限（1..256，默认 100）" },
                     "contains": { "type": "string", "description": "按目标模块、消息或字段子串不区分大小写过滤（如域名、NotFound、upstream_eof）" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lemonvpn_list_requests",
+            "description": "查看近期所有网络请求记录（包含已完成的短连接、进行中、被拦截、拨号/转发失败请求），展示客户端进程/IP、协议标签（HTTPS/HTTP/QUIC/DNS/UDP/TCP）、命中规则、出站链路、上下行流量、拨号耗时、远端 IP 与失败报错原因。",
+            "annotations": { "readOnlyHint": true, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "state": { "type": "string", "enum": ["all", "active", "closed", "failed", "blocked", "dialing"], "description": "请求状态过滤，默认 all" },
+                    "search": { "type": "string", "description": "按域名、目标地址、客户端进程/IP、命中规则、出站或报错文本过滤" },
+                    "limit": { "type": "integer", "description": "最大返回条数（1..500，默认 100）" }
                 },
                 "additionalProperties": false
             }
@@ -2051,6 +2291,7 @@ fn tool_definitions() -> Vec<Value> {
                     "flush_dns": { "type": "boolean", "description": "是否刷新 DNS 缓存，默认 true" },
                     "flush_fakeip": { "type": "boolean", "description": "是否刷新 Fake-IP 池，默认 false" },
                     "close_connections": { "type": "boolean", "description": "是否关闭匹配的活跃连接以打断浏览器长连接复用，默认 false" },
+                    "clear_requests": { "type": "boolean", "description": "是否同时清空历史请求记录队列，默认 false" },
                     "domain": { "type": "string", "description": "可选：仅针对某个域名（含其子域名）清理 DNS 缓存与活跃连接" }
                 },
                 "additionalProperties": false
@@ -2067,6 +2308,36 @@ fn tool_definitions() -> Vec<Value> {
                     "action": { "type": "string", "enum": ["get_config", "validate_config", "update_config", "set_tun", "set_lan_sharing"] },
                     "content": { "type": "string", "description": "`validate_config` 或 `update_config` 时传入完整的 config.dae 文本" },
                     "enabled": { "type": "boolean", "description": "`set_tun` 或 `set_lan_sharing` 时的目标开关状态" }
+                },
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "lemonvpn_manage_lan_direct",
+            "description": "管理「内网直通（智能内外网切换 / Split-DNS）」规则：当域名挂了 Cloudflare 等公网反代但服务同时在局域网内时，在局域网内自动解析并强制直连内网 IP，离开局域网或探测不可达时自动回退公网 CF 解析与原分流规则。",
+            "annotations": { "readOnlyHint": false, "destructiveHint": false },
+            "inputSchema": {
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "probe", "upsert_rule", "delete_rule", "toggle_rule", "set_global_enabled"] },
+                    "rule_id": { "type": "string", "description": "规则 ID（编辑、删除、开关或单独检测时可选）" },
+                    "name": { "type": "string", "description": "规则备注名称，如 `家里 NAS`" },
+                    "domain": { "type": "string", "description": "匹配域名，支持精确域名 `nas.example.com` 或泛域名 `*.example.com`" },
+                    "include_subdomains": { "type": "boolean", "description": "是否同时匹配根域名与所有子域名，默认 false" },
+                    "mode": { "type": "string", "enum": ["static_ip", "lan_dns"], "description": "`static_ip`（直接指定内网 IP 并探测）或 `lan_dns`（优先查局域网 DNS 私网记录）" },
+                    "lan_ip": { "type": "string", "description": "`static_ip` 模式下的内网目标 IP，如 `192.168.0.6`" },
+                    "probe_port": { "type": "integer", "description": "可选：指定可达性探测 TCP 端口（不填则自动跟随访问端口或探测 443/80）" },
+                    "override_port": { "type": "integer", "description": "可选：内网目标端口重写（如外网 443 映射到内网 8443）" },
+                    "dns_server": { "type": "string", "description": "`lan_dns` 模式下的内网 DNS 服务器，`auto` 为当前网卡网关/DHCP DNS，或填如 `192.168.0.1`" },
+                    "require_private_ip": { "type": "boolean", "description": "`lan_dns` 模式下是否要求返回私网 IP 才走内网直通，默认 true" },
+                    "verify_tcp": { "type": "boolean", "description": "`lan_dns` 模式下是否探测返回的内网 IP 端口可达，默认 true" },
+                    "timeout_ms": { "type": "integer", "description": "内网探测超时毫秒数（50..3000，默认 220）" },
+                    "bind_current_gateway": { "type": "boolean", "description": "是否一键绑定当前局域网网关 IP 与 MAC 地址防止外部同网段误判" },
+                    "guard_gateway_ip": { "type": "string", "description": "可选：限定网关 IP" },
+                    "guard_gateway_mac": { "type": "string", "description": "可选：限定网关硬件 MAC（如 `aa:bb:cc:11:22:33`）" },
+                    "guard_subnet": { "type": "string", "description": "可选：限定本机所属网段 CIDR（如 `192.168.0.0/24`）" },
+                    "enabled": { "type": "boolean", "description": "启用状态" }
                 },
                 "additionalProperties": false
             }
@@ -2117,12 +2388,12 @@ mod tests {
         let notif = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         assert!(dispatch_jsonrpc_payload(notif, true).is_none());
 
-        // tools/list returns all 18 tools
+        // tools/list returns all 20 tools
         let list_req = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
         let list_resp: Value =
             serde_json::from_str(&dispatch_jsonrpc_payload(list_req, true).unwrap()).unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 18);
+        assert_eq!(tools.len(), 20);
 
         // Read-only mode blocks write tools while allowing read-only tools and get_config
         let blocked_write = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"lemonvpn_upsert_dispatch_rule","arguments":{"condition":"domain(suffix: \"example.com\")","outbound":"direct"}}}"#;

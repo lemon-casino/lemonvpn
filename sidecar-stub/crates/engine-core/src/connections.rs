@@ -243,9 +243,9 @@ impl Live {
         flow: Option<&crate::flows::Guard>,
     ) {
         let id = open().entries.get(&self.key).map(|entry| entry.id.clone());
-        let linked = id
-            .as_deref()
-            .and_then(|id| flow.and_then(|flow| flow.link_connection(id)));
+        let linked = id.as_deref().and_then(|id| {
+            flow.and_then(|flow| flow.link_connection(id, Some(Arc::clone(&self.counters))))
+        });
         let route = Route {
             process: decision.process.clone(),
             answer_ips: Arc::clone(&decision.answer_ips),

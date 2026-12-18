@@ -16,6 +16,98 @@ pub fn addresses() -> io::Result<Vec<Address>> {
     Ok(addresses)
 }
 
+pub fn default_gateway_v4() -> Option<(String, Ipv4Addr)> {
+    #[cfg(windows)]
+    {
+        windows_default_gateway_v4()
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let snap = crate::network::snapshot(false).ok()?;
+        let route = snap.routes.ipv4?;
+        let gw: Ipv4Addr = route.gateway.parse().ok()?;
+        Some((route.interface, gw))
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+fn windows_default_gateway_v4() -> Option<(String, Ipv4Addr)> {
+    use windows_sys::Win32::{
+        Foundation::ERROR_BUFFER_OVERFLOW,
+        NetworkManagement::{
+            IpHelper::{
+                GetAdaptersAddresses, GAA_FLAG_INCLUDE_GATEWAYS, GAA_FLAG_SKIP_ANYCAST,
+                GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST, IF_TYPE_TUNNEL,
+                IP_ADAPTER_ADDRESSES_LH,
+            },
+            Ndis::IfOperStatusUp,
+        },
+        Networking::WinSock::{AF_INET, SOCKADDR_IN},
+    };
+    let mut size = 16384u32;
+    let mut buffer = vec![0u64; size as usize / 8];
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                GAA_FLAG_INCLUDE_GATEWAYS
+                    | GAA_FLAG_SKIP_ANYCAST
+                    | GAA_FLAG_SKIP_MULTICAST
+                    | GAA_FLAG_SKIP_DNS_SERVER,
+                std::ptr::null(),
+                buffer.as_mut_ptr().cast(),
+                &mut size,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buffer.resize(size as usize / 8 + 1, 0);
+            continue;
+        }
+        if rc != 0 {
+            return None;
+        }
+        let mut best: Option<(u32, String, Ipv4Addr)> = None;
+        let mut current = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !current.is_null() {
+            let adapter = unsafe { &*current };
+            let name = wide(adapter.FriendlyName);
+            let desc = wide(adapter.Description).to_ascii_lowercase();
+            let tunnel = adapter.IfType == IF_TYPE_TUNNEL
+                || name.eq_ignore_ascii_case("LemonVPN")
+                || desc.contains("wintun");
+            if adapter.OperStatus == IfOperStatusUp
+                && !tunnel
+                && adapter.PhysicalAddressLength > 0
+                && !adapter.FirstGatewayAddress.is_null()
+            {
+                let gw_entry = unsafe { &*adapter.FirstGatewayAddress };
+                let sock = gw_entry.Address;
+                if !sock.lpSockaddr.is_null()
+                    && sock.iSockaddrLength as usize >= std::mem::size_of::<SOCKADDR_IN>()
+                    && unsafe { (*sock.lpSockaddr).sa_family } == AF_INET
+                {
+                    let addr = unsafe { &*sock.lpSockaddr.cast::<SOCKADDR_IN>() };
+                    let ip = Ipv4Addr::from(unsafe { addr.sin_addr.S_un.S_addr }.to_ne_bytes());
+                    if !ip.is_unspecified()
+                        && best
+                            .as_ref()
+                            .map_or(true, |(metric, _, _)| adapter.Ipv4Metric < *metric)
+                    {
+                        best = Some((adapter.Ipv4Metric, name, ip));
+                    }
+                }
+            }
+            current = adapter.Next;
+        }
+        return best.map(|(_, name, ip)| (name, ip));
+    }
+    None
+}
+
 #[cfg(windows)]
 fn enumerate() -> io::Result<Vec<Address>> {
     use windows_sys::Win32::{

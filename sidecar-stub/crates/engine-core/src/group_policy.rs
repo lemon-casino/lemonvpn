@@ -1656,6 +1656,7 @@ mod tests {
             chain: vec![],
             dependencies: vec![],
             target: config::Target::Node(Box::new(n.clone())),
+            lan_override: None,
             rule_id: "infrastructure".into(),
             generation: String::new(),
             expression: String::new(),

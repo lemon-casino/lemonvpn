@@ -6,17 +6,18 @@
 //! (process name, kernel verdict, trace steps) stay null or disabled.
 
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::config::Decision;
+use crate::config::{Decision, Target};
+use crate::connections::{target_address, Counters};
 use crate::json;
 use crate::state;
 
-pub const MAX_FLOWS: usize = 256;
-pub const RETENTION: Duration = Duration::from_secs(300);
+pub const MAX_FLOWS: usize = 1024;
+pub const RETENTION: Duration = Duration::from_secs(1800);
 
 const STATES: [&str; 8] = [
     "observed", "routing", "dialing", "active", "closed", "blocked", "failed", "unknown",
@@ -24,9 +25,13 @@ const STATES: [&str; 8] = [
 
 pub struct Flow {
     pub process: Option<crate::platform::process::ProcessInfo>,
+    pub seq: u64,
     pub id: String,
     pub revision: u64,
     pub network: &'static str,
+    pub port: u16,
+    pub via: &'static str,
+    pub http_method: Option<String>,
     pub state: &'static str,
     pub outbound: String,
     pub chain: Vec<String>,
@@ -40,6 +45,14 @@ pub struct Flow {
     pub dst: String,
     pub domain: Option<String>,
     pub connection_id: Option<String>,
+    pub counters: Option<Arc<Counters>>,
+    pub initial_upload: u64,
+    pub decision_ms: Option<u64>,
+    pub dial_ms: Option<u64>,
+    pub remote_ip: Option<String>,
+    pub relay_endpoint: Option<String>,
+    pub error: Option<String>,
+    pub failure_stage: Option<&'static str>,
 }
 
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +66,14 @@ fn store() -> MutexGuard<'static, VecDeque<Flow>> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+fn relay_endpoint(target: &Target) -> Option<String> {
+    match target {
+        Target::Node(node) => Some(target_address(&node.host, node.port)),
+        Target::Chain { nodes, .. } => nodes.last().map(|node| target_address(&node.host, node.port)),
+        Target::Direct | Target::Block => None,
+    }
+}
+
 fn new_flow(
     src: SocketAddr,
     host: &str,
@@ -61,15 +82,21 @@ fn new_flow(
     domain_source: Option<&'static str>,
     decision: &Decision,
 ) -> Flow {
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+    let remote_ip = decision
+        .answer_ips
+        .first()
+        .map(ToString::to_string)
+        .or_else(|| host.parse::<IpAddr>().ok().map(|ip| ip.to_string()));
     Flow {
         process: decision.process.clone(),
-        id: format!(
-            "flow-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ),
+        seq,
+        id: format!("flow-{}-{seq}", std::process::id()),
         revision: 1,
         network: "tcp",
+        port,
+        via: "unknown",
+        http_method: None,
         state: "dialing",
         outbound: decision.outbound.clone(),
         chain: decision.selection_path(),
@@ -80,9 +107,17 @@ fn new_flow(
         started_at: SystemTime::now(),
         ended_at: None,
         src: src.to_string(),
-        dst: crate::connections::target_address(host, port),
+        dst: target_address(host, port),
         domain: domain.map(str::to_owned),
         connection_id: None,
+        counters: None,
+        initial_upload: 0,
+        decision_ms: None,
+        dial_ms: None,
+        remote_ip,
+        relay_endpoint: relay_endpoint(&decision.target),
+        error: None,
+        failure_stage: None,
     }
 }
 
@@ -158,11 +193,41 @@ pub fn blocked(
     domain_source: Option<&'static str>,
     decision: &Decision,
 ) {
+    blocked_with(
+        src,
+        host,
+        port,
+        domain,
+        domain_source,
+        decision,
+        "unknown",
+        None,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn blocked_with(
+    src: SocketAddr,
+    host: &str,
+    port: u16,
+    domain: Option<&str>,
+    domain_source: Option<&'static str>,
+    decision: &Decision,
+    via: &'static str,
+    http_method: Option<&str>,
+    decision_ms: Option<u64>,
+) {
     if !crate::control::recording_active("record_flows") {
         return;
     }
     let mut flow = new_flow(src, host, port, domain, domain_source, decision);
+    flow.via = via;
+    flow.http_method = http_method.map(str::to_owned);
+    flow.decision_ms = decision_ms;
     flow.state = "blocked";
+    flow.failure_stage = Some("rule");
+    flow.error = Some("blocked_by_rule".to_owned());
     flow.ended_at = Some(SystemTime::now());
     flow.revision = 2;
     push(flow);
@@ -185,6 +250,7 @@ pub(crate) fn begin_udp(src: SocketAddr, host: &str, port: u16, decision: &Decis
     );
     if let Some(flow) = store().iter_mut().find(|f| f.id == guard.id) {
         flow.network = "udp";
+        flow.via = "socks5-udp";
     }
     guard
 }
@@ -202,37 +268,114 @@ pub(crate) fn blocked_udp(src: SocketAddr, host: &str, port: u16, decision: &Dec
         decision,
     );
     flow.network = "udp";
+    flow.via = "socks5-udp";
     flow.state = "blocked";
+    flow.failure_stage = Some("rule");
+    flow.error = Some("blocked_by_rule".to_owned());
     flow.ended_at = Some(SystemTime::now());
     flow.revision = 2;
     push(flow);
 }
 
 impl Guard {
-    pub(crate) fn id(&self)->&str{&self.id}
-    pub(crate) fn link_connection(&self, id: &str) -> Option<(String, Option<&'static str>)> {
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub fn set_inbound(
+        &self,
+        via: &'static str,
+        http_method: Option<&str>,
+        decision_ms: Option<u64>,
+    ) {
+        if self.finished || self.id.is_empty() {
+            return;
+        }
+        let mut flows = store();
+        if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
+            flow.via = via;
+            if let Some(method) = http_method {
+                flow.http_method = Some(method.to_owned());
+            }
+            if let Some(ms) = decision_ms {
+                flow.decision_ms = Some(ms);
+            }
+        }
+    }
+
+    pub fn record_dial(&self, dial_ms: u64, direct_peer: Option<SocketAddr>) {
+        if self.finished || self.id.is_empty() {
+            return;
+        }
+        let mut flows = store();
+        if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
+            flow.dial_ms = Some(dial_ms);
+            if let Some(peer) = direct_peer {
+                if !peer.ip().is_loopback() || flow.remote_ip.is_none() {
+                    flow.remote_ip = Some(peer.ip().to_string());
+                }
+            }
+        }
+    }
+
+    pub fn add_initial_upload(&self, bytes: u64) {
+        if self.finished || self.id.is_empty() || bytes == 0 {
+            return;
+        }
+        let mut flows = store();
+        if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
+            flow.initial_upload = flow.initial_upload.saturating_add(bytes);
+        }
+    }
+
+    pub(crate) fn link_connection(
+        &self,
+        id: &str,
+        counters: Option<Arc<Counters>>,
+    ) -> Option<(String, Option<&'static str>)> {
         let mut flows = store();
         let flow = flows
             .iter_mut()
             .find(|flow| !self.finished && flow.id == self.id)?;
         flow.connection_id = Some(id.to_owned());
+        if counters.is_some() {
+            flow.counters = counters;
+        }
         flow.state = "active";
         flow.revision += 1;
         Some((flow.id.clone(), flow.domain_source))
     }
 
     pub fn finish(mut self, state: &'static str) {
-        self.close(state);
+        self.close(state, None, None);
     }
 
-    fn close(&mut self, state: &'static str) {
+    pub fn fail(mut self, stage: &'static str, error: impl Into<String>) {
+        self.close("failed", Some(stage), Some(error.into()));
+    }
+
+    fn close(
+        &mut self,
+        state: &'static str,
+        stage: Option<&'static str>,
+        error: Option<String>,
+    ) {
         if self.finished {
             return;
         }
         self.finished = true;
+        if self.id.is_empty() {
+            return;
+        }
         let mut flows = store();
         if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
             flow.state = state;
+            if let Some(stage) = stage {
+                flow.failure_stage = Some(stage);
+            }
+            if let Some(error) = error {
+                flow.error = Some(error);
+            }
             flow.ended_at = Some(SystemTime::now());
             flow.revision += 1;
         }
@@ -241,7 +384,7 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.close("closed");
+        self.close("closed", None, None);
     }
 }
 
@@ -350,6 +493,82 @@ pub(crate) fn list_page(
     ))
 }
 
+pub fn clear() -> usize {
+    let mut flows = store();
+    let count = flows.len();
+    flows.clear();
+    drop(flows);
+    DROPPED.store(0, Ordering::Relaxed);
+    if let Some(snapshots) = SNAPSHOTS.get() {
+        snapshots.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+    count
+}
+
+pub fn recent_json(limit: usize, state_filter: &str, search: Option<&str>) -> serde_json::Value {
+    crate::control::record_demand("record_flows");
+    let needle = search
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let mut flows = store();
+    prune_records(&mut flows, 0);
+    let total = flows.len();
+    let items: Vec<serde_json::Value> = flows
+        .iter()
+        .rev()
+        .filter(|flow| {
+            let state_ok = state_filter.is_empty()
+                || state_filter == "all"
+                || flow.state == state_filter;
+            let search_ok = needle.as_ref().is_none_or(|q| {
+                flow.dst.to_ascii_lowercase().contains(q)
+                    || flow.src.to_ascii_lowercase().contains(q)
+                    || flow.outbound.to_ascii_lowercase().contains(q)
+                    || flow.rule_expression.to_ascii_lowercase().contains(q)
+                    || flow
+                        .domain
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(q))
+                    || flow
+                        .process
+                        .as_ref()
+                        .and_then(|p| p.name.as_deref())
+                        .is_some_and(|p| p.to_ascii_lowercase().contains(q))
+                    || flow
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(q))
+            });
+            state_ok && search_ok
+        })
+        .take(limit.clamp(1, 500))
+        .map(|flow| {
+            let mut val = flow_json(flow);
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "input".to_owned(),
+                    serde_json::json!({
+                        "src": flow.src,
+                        "dst": flow.dst,
+                        "domain": flow.domain,
+                        "domain_source": flow.domain_source,
+                        "pid": flow.process.as_ref().and_then(|p| p.pid),
+                        "process_path": flow.process.as_ref().and_then(|p| p.path.as_deref()),
+                    }),
+                );
+            }
+            val
+        })
+        .collect();
+    serde_json::json!({
+        "total_retained": total,
+        "returned": items.len(),
+        "dropped_records": DROPPED.load(Ordering::Relaxed),
+        "requests": items,
+    })
+}
+
 pub fn detail(id: &str) -> Option<String> {
     crate::control::record_demand("record_flows");
     let mut flows = store();
@@ -362,6 +581,49 @@ pub fn detail(id: &str) -> Option<String> {
     ))
 }
 
+fn protocol_tag(flow: &Flow) -> &'static str {
+    if flow.via == "http-connect" {
+        return "HTTPS";
+    }
+    if flow.via == "http-forward" {
+        return "HTTP";
+    }
+    if flow.network == "udp" {
+        return match flow.port {
+            53 | 853 => "DNS",
+            443 | 8443 => "QUIC",
+            _ => "UDP",
+        };
+    }
+    match flow.port {
+        443 | 8443 => "HTTPS",
+        80 | 8080 => "HTTP",
+        53 => "DNS",
+        _ => "TCP",
+    }
+}
+
+fn upload_bytes(flow: &Flow) -> u64 {
+    flow.initial_upload.saturating_add(
+        flow.counters
+            .as_ref()
+            .map_or(0, |counters| counters.upload.load(Ordering::Relaxed)),
+    )
+}
+
+fn download_bytes(flow: &Flow) -> u64 {
+    flow.counters
+        .as_ref()
+        .map_or(0, |counters| counters.download.load(Ordering::Relaxed))
+}
+
+fn duration_ms(flow: &Flow) -> u64 {
+    let end = flow.ended_at.unwrap_or_else(SystemTime::now);
+    end.duration_since(flow.started_at)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 fn input(flow: &Flow) -> String {
     format!(
         "\"input\":{}",
@@ -371,14 +633,46 @@ fn input(flow: &Flow) -> String {
     )
 }
 
+fn flow_json(flow: &Flow) -> serde_json::Value {
+    serde_json::json!({
+        "id": flow.id,
+        "seq": flow.seq,
+        "instance_id": state::instance_id(),
+        "revision": flow.revision,
+        "network": flow.network,
+        "protocol_tag": protocol_tag(flow),
+        "via": flow.via,
+        "http_method": flow.http_method,
+        "state": flow.state,
+        "pname": flow.process.as_ref().and_then(|process| process.name.as_deref()),
+        "connection_id": flow.connection_id,
+        "outbound": flow.outbound,
+        "chain": flow.chain,
+        "chain_source": "evaluation",
+        "rule_id": flow.rule_id,
+        "rule_generation_id": flow.rule_generation,
+        "rule_expression": flow.rule_expression,
+        "rule_source": "userspace",
+        "ingress": null,
+        "domain_source": flow.domain_source,
+        "observed_by": "userspace",
+        "started_at": state::iso8601(flow.started_at),
+        "ended_at": flow.ended_at.map(state::iso8601),
+        "duration_ms": duration_ms(flow),
+        "upload_bytes": upload_bytes(flow),
+        "download_bytes": download_bytes(flow),
+        "decision_ms": flow.decision_ms,
+        "dial_ms": flow.dial_ms,
+        "remote_ip": flow.remote_ip,
+        "relay_endpoint": flow.relay_endpoint,
+        "error": flow.error,
+        "failure_stage": flow.failure_stage,
+        "trace_status": "disabled"
+    })
+}
+
 fn fields(flow: &Flow) -> String {
-    let body = serde_json::json!({
-        "id":flow.id,"instance_id":state::instance_id(),"revision":flow.revision,"network":flow.network,"state":flow.state,
-        "pname":flow.process.as_ref().and_then(|process|process.name.as_deref()),"connection_id":flow.connection_id,"outbound":flow.outbound,"chain":flow.chain,"chain_source":"evaluation",
-        "rule_id":flow.rule_id,"rule_generation_id":flow.rule_generation,"rule_expression":flow.rule_expression,"rule_source":"userspace",
-        "ingress":null,"domain_source":flow.domain_source,"observed_by":"userspace","started_at":state::iso8601(flow.started_at),
-        "ended_at":flow.ended_at.map(state::iso8601),"trace_status":"disabled"
-    }).to_string();
+    let body = flow_json(flow).to_string();
     body[1..body.len() - 1].to_owned()
 }
 
@@ -408,6 +702,7 @@ mod tests {
             chain: Vec::new(),
             dependencies: Vec::new(),
             target: crate::config::Target::Direct,
+            lan_override: None,
             rule_id: "traffic:0".into(),
             generation: "generation-test".into(),
             expression: "domain(full: example.com) -> direct".into(),
@@ -431,7 +726,7 @@ mod tests {
         );
         let dialing = list("tcp", "dialing", None, 100).unwrap();
         assert!(dialing.contains(r#""state":"dialing""#), "{dialing}");
-        assert!(guard.link_connection("test-connection").is_some());
+        assert!(guard.link_connection("test-connection", None).is_some());
         let active = list("tcp", "active", None, 100).unwrap();
         assert!(active.contains(r#""state":"active""#), "{active}");
         assert!(

@@ -426,11 +426,38 @@ fn relay_flow(
     dial: Dial,
 ) {
     let target_str = target.ip().to_string();
+    let decide_started = std::time::Instant::now();
     let decision = crate::config::decide_connection(&target_str, target.port(), Some(src), "tcp");
+    let decision_ms = decide_started.elapsed().as_millis() as u64;
+    if decision.blocked() {
+        crate::flows::blocked_with(
+            src,
+            &target_str,
+            target.port(),
+            None,
+            None,
+            &decision,
+            "tun",
+            None,
+            Some(decision_ms),
+        );
+        abort_socket(&core, handle);
+        finish_flow(&core, handle);
+        return;
+    }
+    let _flow = crate::flows::begin(src, &target_str, target.port(), None, None, &decision);
+    _flow.set_inbound("tun", None, Some(decision_ms));
+    let dial_started = std::time::Instant::now();
     let outbound = match dial(&target_str, target.port(), &decision) {
-        Ok(stream) => stream,
-        Err(_) => {
-            crate::flows::blocked(src, &target_str, target.port(), None, None, &decision);
+        Ok(stream) => {
+            let direct_peer = matches!(decision.target, crate::config::Target::Direct)
+                .then(|| stream.peer_addr().ok())
+                .flatten();
+            _flow.record_dial(dial_started.elapsed().as_millis() as u64, direct_peer);
+            stream
+        }
+        Err(err) => {
+            _flow.fail("dial", err.to_string());
             abort_socket(&core, handle);
             finish_flow(&core, handle);
             return;
@@ -450,7 +477,6 @@ fn relay_flow(
         }
     }
 
-    let _flow = crate::flows::begin(src, &target_str, target.port(), None, None, &decision);
     let meter = crate::outbounds::Meter::open(&decision);
     let bytes = meter.handle();
     let _open = OpenCount::new();

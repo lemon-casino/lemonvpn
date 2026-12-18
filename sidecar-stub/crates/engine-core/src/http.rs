@@ -204,22 +204,46 @@ fn handle_inner(
             return respond(&mut client, 400, r#"{"error":"bad_connect_target"}"#);
         };
         let peer = client.peer_addr().ok();
+        let decide_started = std::time::Instant::now();
         let decision = config::decide_connection(&host, port, peer, "tcp");
+        let decision_ms = decide_started.elapsed().as_millis() as u64;
         let domain = domain_of(&host);
         let domain_source = domain.map(|_| "explicit");
         if decision.blocked() {
             if let Some(peer) = peer {
-                flows::blocked(peer, &host, port, domain, domain_source, &decision);
+                flows::blocked_with(
+                    peer,
+                    &host,
+                    port,
+                    domain,
+                    domain_source,
+                    &decision,
+                    "http-connect",
+                    Some("CONNECT"),
+                    Some(decision_ms),
+                );
             }
             return respond(&mut client, 403, r#"{"error":"blocked_by_rule"}"#);
         }
-        let flow =
-            peer.map(|peer| flows::begin(peer, &host, port, domain, domain_source, &decision));
+        let flow = peer.map(|peer| {
+            let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
+            guard.set_inbound("http-connect", Some("CONNECT"), Some(decision_ms));
+            guard
+        });
+        let dial_started = std::time::Instant::now();
         let upstream = match proxy::connect_inbound(&decision, &host, port, lan) {
-            Ok(stream) => stream,
+            Ok(stream) => {
+                if let Some(flow) = &flow {
+                    let direct_peer = matches!(decision.target, config::Target::Direct)
+                        .then(|| stream.peer_addr().ok())
+                        .flatten();
+                    flow.record_dial(dial_started.elapsed().as_millis() as u64, direct_peer);
+                }
+                stream
+            }
             Err(err) => {
                 if let Some(flow) = flow {
-                    flow.finish("failed");
+                    flow.fail("dial", err.to_string());
                 }
                 log_dial_failure("http-connect", &host, port, &decision.outbound, &err);
                 return respond(
@@ -246,21 +270,46 @@ fn handle_inner(
         return respond(&mut client, 400, r#"{"error":"absolute_uri_required"}"#);
     };
     let peer = client.peer_addr().ok();
+    let decide_started = std::time::Instant::now();
     let decision = config::decide_connection(&host, port, peer, "tcp");
+    let decision_ms = decide_started.elapsed().as_millis() as u64;
     let domain = domain_of(&host);
     let domain_source = domain.map(|_| "http_host");
     if decision.blocked() {
         if let Some(peer) = peer {
-            flows::blocked(peer, &host, port, domain, domain_source, &decision);
+            flows::blocked_with(
+                peer,
+                &host,
+                port,
+                domain,
+                domain_source,
+                &decision,
+                "http-forward",
+                Some(&method),
+                Some(decision_ms),
+            );
         }
         return respond(&mut client, 403, r#"{"error":"blocked_by_rule"}"#);
     }
-    let flow = peer.map(|peer| flows::begin(peer, &host, port, domain, domain_source, &decision));
+    let flow = peer.map(|peer| {
+        let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
+        guard.set_inbound("http-forward", Some(&method), Some(decision_ms));
+        guard
+    });
+    let dial_started = std::time::Instant::now();
     let upstream = match proxy::connect_inbound(&decision, &host, port, lan) {
-        Ok(stream) => stream,
+        Ok(stream) => {
+            if let Some(flow) = &flow {
+                let direct_peer = matches!(decision.target, config::Target::Direct)
+                    .then(|| stream.peer_addr().ok())
+                    .flatten();
+                flow.record_dial(dial_started.elapsed().as_millis() as u64, direct_peer);
+            }
+            stream
+        }
         Err(err) => {
             if let Some(flow) = flow {
-                flow.finish("failed");
+                flow.fail("dial", err.to_string());
             }
             log_dial_failure("http-forward", &host, port, &decision.outbound, &err);
             return respond(
@@ -310,6 +359,9 @@ fn handle_inner(
     // The request line and headers never pass through the counted tunnel, so
     // charge them here; a body still in the socket is counted by the tunnel.
     state::add_upload(request.len() as u64);
+    if let Some(flow) = &flow {
+        flow.add_initial_upload(request.len() as u64);
+    }
 
     proxy::tunnel(client, upstream, flow, &decision, (&host, port), stop)
 }

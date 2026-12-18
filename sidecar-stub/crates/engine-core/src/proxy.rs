@@ -118,6 +118,11 @@ pub(crate) fn connect_inbound(
     if !lan {
         return connect(decision, host, port);
     }
+    if let Some(addr) = decision.lan_override {
+        if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+            return dial(&addr.ip().to_string(), addr.port());
+        }
+    }
     // LAN users must never tunnel into the loopback management API. Resolve
     // direct destinations once and pin the checked address against rebinding.
     let permitted = |ip: IpAddr| match ip {
@@ -172,6 +177,11 @@ pub(crate) fn connect_inbound(
 }
 
 pub(crate) fn lan_datagram_target(decision: &config::Decision, host: &str) -> io::Result<String> {
+    if let Some(addr) = decision.lan_override {
+        if !addr.ip().is_loopback() && !addr.ip().is_unspecified() {
+            return Ok(addr.ip().to_string());
+        }
+    }
     let permitted = |ip: IpAddr| match ip {
         IpAddr::V4(v) => !v.is_private() && !v.is_loopback() && !v.is_link_local() && !v.is_multicast() && !v.is_broadcast() && v.octets()[0] != 0 && v.octets()[0] < 224,
         IpAddr::V6(v) => !v.is_unspecified() && !v.is_loopback() && !v.is_multicast() && !v.is_unique_local() && !v.is_unicast_link_local() && v.to_ipv4_mapped().is_none(),
@@ -308,7 +318,13 @@ pub fn connect(decision: &config::Decision, host: &str, port: u16) -> io::Result
     if let config::Target::Chain{nodes,..}=&decision.target {if !crate::group_policy::chain_ready(nodes,"tcp",true){return Err(io::Error::new(io::ErrorKind::NotConnected,"链路处于失败退避期，稍后自动恢复"));}}
     let started = Instant::now();
     let result = match &decision.target {
-        config::Target::Direct => dial(host, port),
+        config::Target::Direct => {
+            if let Some(addr) = decision.lan_override {
+                dial(&addr.ip().to_string(), addr.port())
+            } else {
+                dial(host, port)
+            }
+        }
         config::Target::Block => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "blocked by rule",
@@ -554,9 +570,6 @@ pub fn tunnel(
     let result = download.and(upload);
     if !cancelled && !client_disconnected && (result.is_err() || no_response) {
         outbounds::record_error(decision);
-        if let Some(flow) = flow.take() {
-            flow.finish("failed");
-        }
         let kind = first_error
             .map(|(_, kind)| kind)
             .or_else(|| result.as_ref().err().map(io::Error::kind))
@@ -566,6 +579,16 @@ pub fn tunnel(
             || if no_response { "upstream_eof" } else { "relay" },
             |(stage, _)| stage.as_str(),
         );
+        if let Some(flow) = flow.take() {
+            let detail = if !download_error.is_empty() {
+                format!("{kind} ({failure_stage}: {download_error})")
+            } else if !upload_error.is_empty() {
+                format!("{kind} ({failure_stage}: {upload_error})")
+            } else {
+                format!("{kind} ({failure_stage})")
+            };
+            flow.fail(failure_stage, detail);
+        }
         crate::logs::warn(
             "engine::tunnel",
             "连接转发失败。",

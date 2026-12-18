@@ -1013,6 +1013,9 @@ impl Datagram {
                 return Ok(relay);
             }
         };
+        if let (None, Some(addr)) = (node, decision.lan_override) {
+            return Self::open_target(None, None, &addr.ip().to_string(), addr.port());
+        }
         Self::open_target(node, None, host, port)
     }
 

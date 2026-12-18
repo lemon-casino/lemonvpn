@@ -393,6 +393,7 @@ pub struct Decision {
     pub chain: Vec<String>,
     pub(crate) dependencies: Vec<String>,
     pub target: Target,
+    pub(crate) lan_override: Option<SocketAddr>,
     pub rule_id: String,
     pub generation: String,
     pub expression: String,
@@ -982,6 +983,23 @@ pub(crate) fn decide_connection_for(
     input.source_port = source.map(|source| source.port());
     input.process = process.as_ref();
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if let Some(hit) = crate::dns::lan_direct::resolve_for_connection(&host, port) {
+        let generation = current().generation.clone();
+        let target_addr = SocketAddr::new(hit.ip, hit.effective_port);
+        return Decision {
+            epoch: crate::connections::route_epoch_for(&[], network),
+            answer_ips: Arc::from([hit.ip]),
+            process,
+            outbound: "direct".to_owned(),
+            chain: Vec::new(),
+            dependencies: Vec::new(),
+            target: Target::Direct,
+            lan_override: Some(target_addr),
+            rule_id: format!("lan-direct:{}", hit.rule_id),
+            generation,
+            expression: format!("lan_direct({} -> {target_addr}) -> direct", hit.pattern),
+        };
+    }
     input.host=&host;
     for _ in 0..3 {
         let snapshot=current();let generation=snapshot.generation.clone();let rules=&snapshot.rules;
@@ -1342,6 +1360,7 @@ fn decision_for_rule(config:&Config,rule:&Rule,input:&RoutingInput<'_>,advance:b
         chain,
         dependencies,
         target,
+        lan_override: None,
         rule_id: rule.id.clone(),
         generation: config.generation.clone(),
         expression: rule.expression.clone(),
@@ -1859,6 +1878,7 @@ pub(crate) fn infrastructure_decision(
         chain,
         dependencies,
         target,
+        lan_override: None,
         rule_id: "infrastructure".into(),
         generation: config.generation.clone(),
         expression: format!("DNS/download via {name}"),

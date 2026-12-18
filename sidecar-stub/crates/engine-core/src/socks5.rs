@@ -133,19 +133,42 @@ fn handle_inner(
     }
 
     let peer = client.peer_addr().ok();
+    let decide_started = Instant::now();
     let decision = config::decide_connection_for(&host, port, peer, "tcp", process, bridged);
+    let decision_ms = decide_started.elapsed().as_millis() as u64;
     let domain = is_domain.then_some(host.as_str());
     let domain_source = domain.map(|_| "explicit");
     if decision.blocked() {
         if let Some(peer) = peer {
-            flows::blocked(peer, &host, port, domain, domain_source, &decision);
+            flows::blocked_with(
+                peer,
+                &host,
+                port,
+                domain,
+                domain_source,
+                &decision,
+                "socks5",
+                None,
+                Some(decision_ms),
+            );
         }
         return reply(&mut client, REP_CONNECTION_NOT_ALLOWED);
     }
-    let flow = peer.map(|peer| flows::begin(peer, &host, port, domain, domain_source, &decision));
+    let flow = peer.map(|peer| {
+        let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
+        guard.set_inbound("socks5", None, Some(decision_ms));
+        guard
+    });
 
+    let dial_started = Instant::now();
     match proxy::connect_inbound(&decision, &host, port, lan) {
         Ok(upstream) => {
+            if let Some(flow) = &flow {
+                let direct_peer = matches!(decision.target, config::Target::Direct)
+                    .then(|| upstream.peer_addr().ok())
+                    .flatten();
+                flow.record_dial(dial_started.elapsed().as_millis() as u64, direct_peer);
+            }
             if crate::control::suspended() {
                 if let Some(flow) = flow {
                     flow.finish("blocked");
@@ -162,7 +185,7 @@ fn handle_inner(
         }
         Err(err) => {
             if let Some(flow) = flow {
-                flow.finish("failed");
+                flow.fail("dial", err.to_string());
             }
             let kind = format!("{:?}", err.kind());
             let target_addr = crate::connections::target_address(&host, port);
@@ -283,6 +306,7 @@ fn udp_associate(
                     if flows.len() >= 128 {
                         break;
                     }
+                    let decide_started = Instant::now();
                     let decision = config::decide_connection_for(
                         &host,
                         port,
@@ -291,6 +315,7 @@ fn udp_associate(
                         process.clone(),
                         bridged,
                     );
+                    let decision_ms = decide_started.elapsed().as_millis() as u64;
                     if decision.blocked() {
                         flows::blocked_udp(from, &host, port, &decision);
                         break;
@@ -298,14 +323,20 @@ fn udp_associate(
                     let target = if lan {
                         match crate::proxy::lan_datagram_target(&decision, &host) { Ok(host)=>host, Err(_)=>break }
                     } else { host.clone() };
+                    let dial_started = Instant::now();
                     let relay = match crate::compat::Datagram::open(&decision, &target, port) {
                         Ok(r) => r,
-                        Err(_) => {
+                        Err(err) => {
+                            let failed_flow = flows::begin_udp(from, &host, port, &decision);
+                            failed_flow.set_inbound("socks5-udp", None, Some(decision_ms));
+                            failed_flow.fail("dial", err.to_string());
                             crate::outbounds::record_error(&decision);
                             break;
                         }
                     };
                     let flow = flows::begin_udp(from, &host, port, &decision);
+                    flow.set_inbound("socks5-udp", None, Some(decision_ms));
+                    flow.record_dial(dial_started.elapsed().as_millis() as u64, None);
                     let meter = crate::outbounds::Meter::open(&decision);
                     crate::state::connection_opened();
                     let live = crate::connections::Live::udp(from, &host, port);

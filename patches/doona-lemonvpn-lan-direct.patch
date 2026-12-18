@@ -1,0 +1,824 @@
+diff --git a/src/ui/styles/lan-direct.css b/src/ui/styles/lan-direct.css
+new file mode 100644
+index 00000000..283e68d5
+--- /dev/null
++++ b/src/ui/styles/lan-direct.css
+@@ -0,0 +1,172 @@
++/* Smart LAN Direct (Split-Horizon DNS & Automatic Hairpin Fallback) */
++
++.rp-landir-env {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px 16px;
++  padding: 10px 14px;
++  border-radius: var(--rp-r-md, 10px);
++  background: var(--rp-fill);
++  border: 1px solid var(--rp-line);
++  font-size: 12.5px;
++}
++
++.rp-landir-env-item {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++}
++
++.rp-landir-env-key {
++  color: var(--rp-subtle);
++}
++
++.rp-landir-env-val {
++  font-family: var(--rp-mono, monospace);
++  font-weight: 600;
++}
++
++.rp-landir-list {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++.rp-landir-item {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 12px 16px;
++  padding: 13px 16px;
++  border-radius: var(--rp-r-lg, 14px);
++  background: var(--rp-surface);
++  border: 1px solid var(--rp-line);
++  transition: border-color 120ms var(--rp-ease);
++}
++
++.rp-landir-item[data-disabled] {
++  opacity: 0.62;
++}
++
++.rp-landir-item-main {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-width: 240px;
++  flex: 1;
++}
++
++.rp-landir-item-top {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px;
++}
++
++.rp-landir-domain {
++  font-size: 14.5px;
++  font-weight: 700;
++  font-family: var(--rp-mono, monospace);
++}
++
++.rp-landir-name {
++  font-size: 12.5px;
++  color: var(--rp-subtle);
++}
++
++.rp-landir-meta {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  gap: 8px 14px;
++  font-size: 12.5px;
++  color: var(--rp-subtle);
++}
++
++.rp-landir-target {
++  font-family: var(--rp-mono, monospace);
++  color: var(--rp-text);
++  font-weight: 600;
++}
++
++.rp-landir-status {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  padding: 2px 9px;
++  border-radius: 999px;
++  font-size: 11.5px;
++  font-weight: 600;
++  border: 1px solid var(--rp-line);
++  background: var(--rp-fill);
++}
++
++.rp-landir-status[data-state='lan_active'] {
++  background: color-mix(in srgb, var(--rp-positive) 16%, var(--rp-surface));
++  border-color: color-mix(in srgb, var(--rp-positive) 45%, var(--rp-line));
++  color: var(--rp-positive-text);
++}
++
++.rp-landir-status[data-state='fallback_public'] {
++  background: color-mix(in srgb, var(--rp-info) 14%, var(--rp-surface));
++  border-color: color-mix(in srgb, var(--rp-info) 38%, var(--rp-line));
++  color: var(--rp-info-text);
++}
++
++.rp-landir-dot {
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: var(--rp-subtle);
++}
++
++.rp-landir-status[data-state='lan_active'] .rp-landir-dot {
++  background: var(--rp-positive);
++}
++
++.rp-landir-status[data-state='fallback_public'] .rp-landir-dot {
++  background: var(--rp-info);
++}
++
++.rp-landir-reason {
++  font-size: 11.5px;
++  color: var(--rp-subtle);
++}
++
++.rp-landir-actions {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++}
++
++.rp-landir-form {
++  display: flex;
++  flex-direction: column;
++  gap: 14px;
++}
++
++.rp-landir-grid2 {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
++  gap: 12px;
++}
++
++.rp-landir-guard-box {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding: 12px;
++  border-radius: var(--rp-r-md, 10px);
++  background: var(--rp-fill);
++  border: 1px solid var(--rp-line);
++}
++
++.rp-landir-guard-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
+diff --git a/src/features/dns/LanDirect.tsx b/src/features/dns/LanDirect.tsx
+new file mode 100644
+index 00000000..d73242f7
+--- /dev/null
++++ b/src/features/dns/LanDirect.tsx
+@@ -0,0 +1,640 @@
++import '../../ui/styles/lan-direct.css';
++import {useCallback, useMemo, useState} from 'react';
++import {getApi} from '../../api/index';
++import type {Capabilities} from '../../api/model';
++import {useT} from '../../i18n';
++import {useResource} from '../../store/resource';
++import {
++  Badge,
++  Button,
++  Card,
++  Empty,
++  ErrorMessage,
++  InlineAlert,
++  ModalDialog,
++  Segmented,
++  SkeletonBody,
++  Switch,
++  TextField,
++  Toolbar,
++  toast
++} from '../../ui/ui';
++
++export type LanDirectMode = 'static_ip' | 'lan_dns';
++
++export type LanDirectRuntime = {
++  state: 'lan_active' | 'fallback_public' | 'idle';
++  resolved_ip: string | null;
++  latency_ms: number | null;
++  reason: string | null;
++  checked_at: string | null;
++};
++
++export type LanDirectRule = {
++  id: string;
++  name: string;
++  enabled: boolean;
++  domain: string;
++  include_subdomains: boolean;
++  mode: LanDirectMode;
++  lan_ip: string;
++  probe_port: number | null;
++  override_port: number | null;
++  dns_server: string;
++  require_private_ip: boolean;
++  verify_tcp: boolean;
++  timeout_ms: number;
++  guard_gateway_ip: string | null;
++  guard_gateway_mac: string | null;
++  guard_subnet: string | null;
++  runtime?: LanDirectRuntime;
++};
++
++export type LanDirectNetwork = {
++  interface: string | null;
++  gateway_ip: string | null;
++  gateway_mac: string | null;
++  local_ipv4s: string[];
++  suggested_subnet: string | null;
++  local_dns_servers: string[];
++};
++
++export type LanDirectStatus = {
++  observed_at: string;
++  revision: string;
++  enabled: boolean;
++  rules: LanDirectRule[];
++  network: LanDirectNetwork;
++};
++
++type RuleDraft = {
++  id: string;
++  name: string;
++  enabled: boolean;
++  domain: string;
++  include_subdomains: boolean;
++  mode: LanDirectMode;
++  lan_ip: string;
++  probe_port: string;
++  override_port: string;
++  dns_server: string;
++  require_private_ip: boolean;
++  verify_tcp: boolean;
++  timeout_ms: string;
++  guard_gateway_ip: string;
++  guard_gateway_mac: string;
++  guard_subnet: string;
++};
++
++export function lanDirectAvailable(resources: Capabilities['resources'] | undefined): boolean {
++  return Boolean((resources as Record<string, {available?: boolean}> | undefined)?.['x-lan-direct']?.available);
++}
++
++function emptyDraft(): RuleDraft {
++  return {
++    id: '',
++    name: '',
++    enabled: true,
++    domain: '',
++    include_subdomains: false,
++    mode: 'static_ip',
++    lan_ip: '',
++    probe_port: '',
++    override_port: '',
++    dns_server: 'auto',
++    require_private_ip: true,
++    verify_tcp: true,
++    timeout_ms: '220',
++    guard_gateway_ip: '',
++    guard_gateway_mac: '',
++    guard_subnet: ''
++  };
++}
++
++function draftFromRule(rule: LanDirectRule): RuleDraft {
++  return {
++    id: rule.id,
++    name: rule.name,
++    enabled: rule.enabled,
++    domain: rule.domain,
++    include_subdomains: rule.include_subdomains,
++    mode: rule.mode,
++    lan_ip: rule.lan_ip ?? '',
++    probe_port: rule.probe_port ? String(rule.probe_port) : '',
++    override_port: rule.override_port ? String(rule.override_port) : '',
++    dns_server: rule.dns_server || 'auto',
++    require_private_ip: rule.require_private_ip,
++    verify_tcp: rule.verify_tcp,
++    timeout_ms: String(rule.timeout_ms || 220),
++    guard_gateway_ip: rule.guard_gateway_ip ?? '',
++    guard_gateway_mac: rule.guard_gateway_mac ?? '',
++    guard_subnet: rule.guard_subnet ?? ''
++  };
++}
++
++function parseOptionalPort(raw: string): number | null {
++  const s = raw.trim();
++  if (!s) return null;
++  const n = Number(s);
++  if (!Number.isInteger(n) || n < 1 || n > 65535) return NaN;
++  return n;
++}
++
++export function LanDirect() {
++  const t = useT();
++  const api = getApi();
++
++  const resource = useResource<LanDirectStatus>(
++    {
++      key: ['lanDirect' as never],
++      every: 0,
++      followEvents: false,
++      fetch: signal => {
++        const rt = api.rulesRuntime;
++        if (!rt) throw new Error('rulesRuntime unavailable');
++        return rt<LanDirectStatus>('GET', '/api/v1/dns/lan-direct', undefined, signal);
++      }
++    },
++    {enabled: true}
++  );
++
++  const [saving, setSaving] = useState(false);
++  const [probingId, setProbingId] = useState<string | null>(null);
++  const [draft, setDraft] = useState<RuleDraft | null>(null);
++  const [formError, setFormError] = useState<string | null>(null);
++
++  const data = resource.data;
++  const rules = useMemo(() => data?.rules ?? [], [data]);
++  const net = data?.network;
++
++  const persist = useCallback(
++    async (nextEnabled: boolean, nextRules: LanDirectRule[], probeRuleId?: string) => {
++      const rt = api.rulesRuntime;
++      if (!rt) return;
++      setSaving(true);
++      try {
++        await rt<LanDirectStatus>('PUT', '/api/v1/dns/lan-direct', {
++          enabled: nextEnabled,
++          rules: nextRules
++        });
++        if (probeRuleId) {
++          await rt<LanDirectStatus>('POST', '/api/v1/dns/lan-direct/probe', {rule_id: probeRuleId});
++        }
++        await resource.refetch();
++      } finally {
++        setSaving(false);
++      }
++    },
++    [api, resource]
++  );
++
++  const handleGlobalToggle = useCallback(
++    async (nextEnabled: boolean) => {
++      try {
++        await persist(nextEnabled, rules);
++        toast('info', nextEnabled ? t('lanDirect.enabledToast') : t('lanDirect.disabledToast'));
++      } catch (e) {
++        toast('negative', e instanceof Error ? e.message : String(e));
++      }
++    },
++    [persist, rules, t]
++  );
++
++  const handleRuleToggle = useCallback(
++    async (id: string, nextEnabled: boolean) => {
++      const nextRules = rules.map(r => (r.id === id ? {...r, enabled: nextEnabled} : r));
++      try {
++        await persist(data?.enabled ?? true, nextRules, nextEnabled ? id : undefined);
++      } catch (e) {
++        toast('negative', e instanceof Error ? e.message : String(e));
++      }
++    },
++    [data?.enabled, persist, rules]
++  );
++
++  const handleDelete = useCallback(
++    async (id: string) => {
++      const nextRules = rules.filter(r => r.id !== id);
++      try {
++        await persist(data?.enabled ?? true, nextRules);
++        toast('info', t('lanDirect.deletedToast'));
++      } catch (e) {
++        toast('negative', e instanceof Error ? e.message : String(e));
++      }
++    },
++    [data?.enabled, persist, rules, t]
++  );
++
++  const handleProbe = useCallback(
++    async (ruleId?: string) => {
++      const rt = api.rulesRuntime;
++      if (!rt) return;
++      setProbingId(ruleId ?? '__all__');
++      try {
++        await rt<LanDirectStatus>('POST', '/api/v1/dns/lan-direct/probe', ruleId ? {rule_id: ruleId} : {});
++        await resource.refetch();
++        toast('info', t('lanDirect.probedToast'));
++      } catch (e) {
++        toast('negative', e instanceof Error ? e.message : String(e));
++      } finally {
++        setProbingId(null);
++      }
++    },
++    [api, resource, t]
++  );
++
++  const openCreate = () => {
++    setFormError(null);
++    setDraft(emptyDraft());
++  };
++
++  const openEdit = (rule: LanDirectRule) => {
++    setFormError(null);
++    setDraft(draftFromRule(rule));
++  };
++
++  const bindCurrentNetwork = () => {
++    if (!draft || !net) return;
++    setDraft({
++      ...draft,
++      guard_gateway_ip: net.gateway_ip ?? draft.guard_gateway_ip,
++      guard_gateway_mac: net.gateway_mac ?? draft.guard_gateway_mac,
++      guard_subnet: !net.gateway_mac && net.suggested_subnet ? net.suggested_subnet : draft.guard_subnet
++    });
++  };
++
++  const clearNetworkGuard = () => {
++    if (!draft) return;
++    setDraft({
++      ...draft,
++      guard_gateway_ip: '',
++      guard_gateway_mac: '',
++      guard_subnet: ''
++    });
++  };
++
++  const submitDraft = async (close: () => void) => {
++    if (!draft) return;
++    const domain = draft.domain.trim();
++    if (!domain) {
++      setFormError(t('lanDirect.errDomainRequired'));
++      return;
++    }
++    if (draft.mode === 'static_ip' && !draft.lan_ip.trim()) {
++      setFormError(t('lanDirect.errIpRequired'));
++      return;
++    }
++    const probePort = parseOptionalPort(draft.probe_port);
++    const overridePort = parseOptionalPort(draft.override_port);
++    if (Number.isNaN(probePort) || Number.isNaN(overridePort)) {
++      setFormError(t('lanDirect.errInvalidPort'));
++      return;
++    }
++    const timeoutNum = Number(draft.timeout_ms.trim() || '220');
++    if (!Number.isFinite(timeoutNum) || timeoutNum < 50 || timeoutNum > 3000) {
++      setFormError(t('lanDirect.errInvalidTimeout'));
++      return;
++    }
++
++    const ruleId = draft.id || `lan_${Date.now()}`;
++    const built: LanDirectRule = {
++      id: ruleId,
++      name: draft.name.trim() || domain,
++      enabled: draft.enabled,
++      domain,
++      include_subdomains: draft.include_subdomains,
++      mode: draft.mode,
++      lan_ip: draft.mode === 'static_ip' ? draft.lan_ip.trim() : '',
++      probe_port: probePort,
++      override_port: overridePort,
++      dns_server: draft.mode === 'lan_dns' ? draft.dns_server.trim() || 'auto' : 'auto',
++      require_private_ip: draft.require_private_ip,
++      verify_tcp: draft.verify_tcp,
++      timeout_ms: Math.round(timeoutNum),
++      guard_gateway_ip: draft.guard_gateway_ip.trim() || null,
++      guard_gateway_mac: draft.guard_gateway_mac.trim() || null,
++      guard_subnet: draft.guard_subnet.trim() || null
++    };
++
++    const exists = rules.some(r => r.id === ruleId);
++    const nextRules = exists ? rules.map(r => (r.id === ruleId ? built : r)) : [...rules, built];
++
++    setFormError(null);
++    try {
++      await persist(data?.enabled ?? true, nextRules, built.enabled ? ruleId : undefined);
++      toast('positive', t('lanDirect.savedToast'));
++      setDraft(null);
++      close();
++    } catch (e) {
++      setFormError(e instanceof Error ? e.message : String(e));
++    }
++  };
++
++  return (
++    <div className="rp-col">
++      <ErrorMessage error={resource.error} onRetry={resource.refetch} />
++
++      <Card
++        title={t('lanDirect.title')}
++        note={t('lanDirect.subtitle')}
++        aside={
++          <Switch
++            aria-label={t('lanDirect.enableGlobal')}
++            isSelected={data?.enabled ?? true}
++            isDisabled={saving || !data}
++            onChange={handleGlobalToggle}
++          >
++            {t('lanDirect.enableGlobal')}
++          </Switch>
++        }
++      >
++        {resource.loading && !data ? (
++          <SkeletonBody shape="rows" count={4} label={t('lanDirect.loading')} />
++        ) : (
++          <div className="rp-col">
++            {net && (
++              <div className="rp-landir-env">
++                <span className="rp-landir-env-item">
++                  <span className="rp-landir-env-key">{t('lanDirect.envNic')}:</span>
++                  <span className="rp-landir-env-val">{net.interface ?? '—'}</span>
++                </span>
++                <span className="rp-landir-env-item">
++                  <span className="rp-landir-env-key">{t('lanDirect.envLocalIp')}:</span>
++                  <span className="rp-landir-env-val">{net.local_ipv4s.join(', ') || '—'}</span>
++                </span>
++                <span className="rp-landir-env-item">
++                  <span className="rp-landir-env-key">{t('lanDirect.envGateway')}:</span>
++                  <span className="rp-landir-env-val">{net.gateway_ip ?? '—'}</span>
++                </span>
++                <span className="rp-landir-env-item">
++                  <span className="rp-landir-env-key">{t('lanDirect.envGatewayMac')}:</span>
++                  <span className="rp-landir-env-val">{net.gateway_mac ?? '—'}</span>
++                </span>
++                <span className="rp-landir-env-item">
++                  <span className="rp-landir-env-key">{t('lanDirect.envLanDns')}:</span>
++                  <span className="rp-landir-env-val">{net.local_dns_servers.join(', ') || '—'}</span>
++                </span>
++              </div>
++            )}
++
++            <Toolbar>
++              <span className="rp-note rp-grow">{t('lanDirect.howItWorks')}</span>
++              <Button
++                isPending={probingId === '__all__'}
++                isDisabled={!rules.length || probingId !== null}
++                onPress={() => handleProbe()}
++              >
++                {t('lanDirect.probeAll')}
++              </Button>
++              <Button accent onPress={openCreate}>
++                {t('lanDirect.addRule')}
++              </Button>
++            </Toolbar>
++
++            {rules.length === 0 ? (
++              <Empty>{t('lanDirect.empty')}</Empty>
++            ) : (
++              <div className="rp-landir-list">
++                {rules.map(rule => {
++                  const rt = rule.runtime;
++                  const state = rt?.state ?? 'idle';
++                  const hasGuard = Boolean(rule.guard_gateway_mac || rule.guard_gateway_ip || rule.guard_subnet);
++                  return (
++                    <div key={rule.id} className="rp-landir-item" data-disabled={!rule.enabled ? '' : undefined}>
++                      <div className="rp-landir-item-main">
++                        <div className="rp-landir-item-top">
++                          <span className="rp-landir-domain">{rule.domain}</span>
++                          {rule.include_subdomains && <Badge>{t('lanDirect.subdomainsBadge')}</Badge>}
++                          {rule.name && rule.name !== rule.domain && <span className="rp-landir-name">({rule.name})</span>}
++                          <span className="rp-landir-status" data-state={state}>
++                            <span className="rp-landir-dot" />
++                            {state === 'lan_active'
++                              ? t('lanDirect.statusActive', {
++                                  ip: rt?.resolved_ip ?? rule.lan_ip,
++                                  ms: rt?.latency_ms ?? 0
++                                })
++                              : state === 'fallback_public'
++                                ? t('lanDirect.statusFallback')
++                                : t('lanDirect.statusIdle')}
++                          </span>
++                        </div>
++
++                        <div className="rp-landir-meta">
++                          <span>
++                            {rule.mode === 'static_ip' ? t('lanDirect.modeStaticLabel') : t('lanDirect.modeDnsLabel')}:{' '}
++                            <span className="rp-landir-target">
++                              {rule.mode === 'static_ip'
++                                ? `${rule.lan_ip}${rule.override_port ? `:${rule.override_port}` : ''}`
++                                : rule.dns_server === 'auto'
++                                  ? t('lanDirect.dnsAuto')
++                                  : rule.dns_server}
++                            </span>
++                          </span>
++                          {rule.probe_port && (
++                            <span>
++                              {t('lanDirect.probePortShort')}: <span className="rp-landir-target">{rule.probe_port}</span>
++                            </span>
++                          )}
++                          <span>
++                            {t('lanDirect.timeoutShort')}: {rule.timeout_ms} ms
++                          </span>
++                          {hasGuard && (
++                            <span>
++                              {t('lanDirect.guardBoundShort')}:{' '}
++                              <span className="rp-landir-target">
++                                {[rule.guard_gateway_mac, rule.guard_gateway_ip, rule.guard_subnet].filter(Boolean).join(' · ')}
++                              </span>
++                            </span>
++                          )}
++                        </div>
++
++                        {state === 'fallback_public' && rt?.reason && <div className="rp-landir-reason">{rt.reason}</div>}
++                      </div>
++
++                      <div className="rp-landir-actions">
++                        <Button
++                          small
++                          quiet
++                          isPending={probingId === rule.id}
++                          isDisabled={probingId !== null}
++                          onPress={() => handleProbe(rule.id)}
++                        >
++                          {t('lanDirect.probeOne')}
++                        </Button>
++                        <Button small quiet onPress={() => openEdit(rule)}>
++                          {t('lanDirect.editBtn')}
++                        </Button>
++                        <Button small quiet negative onPress={() => handleDelete(rule.id)}>
++                          {t('ui.delete')}
++                        </Button>
++                        <Switch
++                          aria-label={rule.domain}
++                          isSelected={rule.enabled}
++                          isDisabled={saving}
++                          onChange={next => handleRuleToggle(rule.id, next)}
++                        />
++                      </div>
++                    </div>
++                  );
++                })}
++              </div>
++            )}
++          </div>
++        )}
++      </Card>
++
++      <ModalDialog
++        isOpen={draft !== null}
++        onOpenChange={open => {
++          if (!open) setDraft(null);
++        }}
++        title={draft?.id ? t('lanDirect.editTitle') : t('lanDirect.addTitle')}
++        scrollBody
++        footer={close => (
++          <>
++            <Button quiet onPress={close}>
++              {t('ui.cancel')}
++            </Button>
++            <Button accent isPending={saving} onPress={() => submitDraft(close)}>
++              {t('lanDirect.saveBtn')}
++            </Button>
++          </>
++        )}
++      >
++        {draft && (
++          <div className="rp-landir-form">
++            {formError && <InlineAlert tone="negative">{formError}</InlineAlert>}
++
++            <div className="rp-landir-grid2">
++              <TextField
++                label={t('lanDirect.fieldDomain')}
++                value={draft.domain}
++                onChange={v => setDraft({...draft, domain: v})}
++                placeholder="nas.example.com / *.example.com"
++              />
++              <TextField
++                label={t('lanDirect.fieldName')}
++                value={draft.name}
++                onChange={v => setDraft({...draft, name: v})}
++                placeholder={t('lanDirect.fieldNamePlaceholder')}
++              />
++            </div>
++
++            <Switch
++              isSelected={draft.include_subdomains}
++              onChange={v => setDraft({...draft, include_subdomains: v})}
++            >
++              {t('lanDirect.fieldIncludeSubdomains')}
++            </Switch>
++
++            <Segmented
++              fill
++              label={t('lanDirect.fieldMode')}
++              value={draft.mode}
++              onChange={m => setDraft({...draft, mode: m === 'lan_dns' ? 'lan_dns' : 'static_ip'})}
++              items={[
++                ['static_ip', t('lanDirect.modeStaticTab')],
++                ['lan_dns', t('lanDirect.modeDnsTab')]
++              ]}
++            />
++
++            {draft.mode === 'static_ip' ? (
++              <div className="rp-landir-grid2">
++                <TextField
++                  label={t('lanDirect.fieldLanIp')}
++                  value={draft.lan_ip}
++                  onChange={v => setDraft({...draft, lan_ip: v})}
++                  placeholder="192.168.0.6"
++                />
++                <TextField
++                  label={t('lanDirect.fieldOverridePort')}
++                  value={draft.override_port}
++                  onChange={v => setDraft({...draft, override_port: v})}
++                  placeholder={t('lanDirect.fieldOverridePortHint')}
++                />
++                <TextField
++                  label={t('lanDirect.fieldProbePort')}
++                  value={draft.probe_port}
++                  onChange={v => setDraft({...draft, probe_port: v})}
++                  placeholder={t('lanDirect.fieldProbePortHint')}
++                />
++                <TextField
++                  label={t('lanDirect.fieldTimeout')}
++                  value={draft.timeout_ms}
++                  onChange={v => setDraft({...draft, timeout_ms: v})}
++                  placeholder="220"
++                />
++              </div>
++            ) : (
++              <>
++                <div className="rp-landir-grid2">
++                  <TextField
++                    label={t('lanDirect.fieldDnsServer')}
++                    value={draft.dns_server}
++                    onChange={v => setDraft({...draft, dns_server: v})}
++                    placeholder="auto / 192.168.0.1"
++                  />
++                  <TextField
++                    label={t('lanDirect.fieldTimeout')}
++                    value={draft.timeout_ms}
++                    onChange={v => setDraft({...draft, timeout_ms: v})}
++                    placeholder="220"
++                  />
++                </div>
++                <Switch
++                  isSelected={draft.require_private_ip}
++                  onChange={v => setDraft({...draft, require_private_ip: v})}
++                >
++                  {t('lanDirect.fieldRequirePrivateIp')}
++                </Switch>
++                <Switch
++                  isSelected={draft.verify_tcp}
++                  onChange={v => setDraft({...draft, verify_tcp: v})}
++                >
++                  {t('lanDirect.fieldVerifyTcp')}
++                </Switch>
++              </>
++            )}
++
++            <div className="rp-landir-guard-box">
++              <div className="rp-landir-guard-head">
++                <span style={{fontWeight: 600, fontSize: 13}}>{t('lanDirect.guardTitle')}</span>
++                <div className="rp-cluster">
++                  <Button small onPress={bindCurrentNetwork}>
++                    {t('lanDirect.bindCurrentBtn')}
++                  </Button>
++                  {(draft.guard_gateway_ip || draft.guard_gateway_mac || draft.guard_subnet) && (
++                    <Button small quiet onPress={clearNetworkGuard}>
++                      {t('lanDirect.clearGuardBtn')}
++                    </Button>
++                  )}
++                </div>
++              </div>
++              <span className="rp-note">{t('lanDirect.guardHelp')}</span>
++              <div className="rp-landir-grid2">
++                <TextField
++                  label={t('lanDirect.fieldGuardMac')}
++                  value={draft.guard_gateway_mac}
++                  onChange={v => setDraft({...draft, guard_gateway_mac: v})}
++                  placeholder={net?.gateway_mac ?? 'aa:bb:cc:11:22:33'}
++                />
++                <TextField
++                  label={t('lanDirect.fieldGuardGwIp')}
++                  value={draft.guard_gateway_ip}
++                  onChange={v => setDraft({...draft, guard_gateway_ip: v})}
++                  placeholder={net?.gateway_ip ?? '192.168.0.1'}
++                />
++                <TextField
++                  label={t('lanDirect.fieldGuardSubnet')}
++                  value={draft.guard_subnet}
++                  onChange={v => setDraft({...draft, guard_subnet: v})}
++                  placeholder={net?.suggested_subnet ?? '192.168.0.0/24'}
++                />
++              </div>
++            </div>
++          </div>
++        )}
++      </ModalDialog>
++    </div>
++  );
++}

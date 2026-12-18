@@ -17,6 +17,8 @@ use crate::state;
 
 #[path = "dns_bootstrap.rs"]
 mod bootstrap;
+#[path = "lan_direct.rs"]
+pub mod lan_direct;
 pub(crate) fn clear_bootstrap_failures(domain: Option<&str>) -> io::Result<usize> { bootstrap::clear(domain) }
 pub(crate) fn bootstrap_statistics() -> serde_json::Value { bootstrap::statistics() }
 
@@ -72,7 +74,7 @@ pub const RECORD_TYPES: &[&str] = &[
 #[derive(Clone, Debug)]
 pub(crate) struct Answer {
     name: String,
-    kind: &'static str,
+    pub(crate) kind: &'static str,
     ttl: u32,
     pub(crate) data: String,
 }
@@ -212,6 +214,26 @@ pub(crate) fn forward_wire(query: &[u8]) -> io::Result<Vec<u8>> {
     }
     let kind = type_name(u16::from_be_bytes([query[end], query[end + 1]]));
     if kind==Some("AAAA") && !crate::dns_settings::current()?.ipv6_enabled { return empty_reply(query,0); }
+    if let Some(kind_str) = kind {
+        let lan_started = Instant::now();
+        if let Some(resolved_ip) = lan_direct::resolve_for_dns(&name, kind_str) {
+            let response = lan_direct::synthesize_dns_wire_reply(query, resolved_ip, 15)?;
+            if let Ok((status, answers)) = parse_response(&response) {
+                record(
+                    None,
+                    &name,
+                    kind_str,
+                    &status,
+                    false,
+                    Some("lan-direct"),
+                    lan_started.elapsed().as_millis() as u64,
+                    &answers,
+                    serde_json::json!({"source": "lan-direct", "rule": name}),
+                );
+            }
+            return Ok(response);
+        }
+    }
     let generation = config::generation();
     let routed = config::dns_route_for(&name, kind);
     let action = routed.as_ref().map(|(action, _)| action);
@@ -438,6 +460,35 @@ fn lookup(
     use_cache: bool,
 ) -> io::Result<Lookup> {
     let name = canonical(domain)?;
+    if forced_upstream.is_none() {
+        let lan_started = Instant::now();
+        if let Some(resolved_ip) = lan_direct::resolve_for_dns(&name, kind) {
+            let code = type_code(kind).ok_or_else(|| invalid("未知 DNS 类型"))?;
+            let query = encode_query(QUERY_ID.fetch_add(1, Ordering::Relaxed), &name, code)?;
+            let response = lan_direct::synthesize_dns_wire_reply(&query, resolved_ip, 15)?;
+            let (status, answers) = parse_response(&response)?;
+            STEPS.with(|steps| {
+                let mut s = steps.borrow_mut();
+                s.clear();
+                s.push(serde_json::json!({
+                    "pool": "lan-direct",
+                    "response_action": "accept",
+                    "endpoint": "lan-direct",
+                    "addresses": resolved_ip.into_iter().collect::<Vec<_>>(),
+                }));
+            });
+            CACHE_SOURCE.with(|s| *s.borrow_mut() = "lan-direct");
+            return Ok(Lookup {
+                status,
+                answers,
+                cached: false,
+                entry_id: None,
+                upstream: Some("lan-direct".to_owned()),
+                route: serde_json::json!({"source": "lan-direct", "rule": name}),
+                elapsed_ms: lan_started.elapsed().as_millis() as u64,
+            });
+        }
+    }
     let routed = config::dns_route_for(&name, Some(kind));
     let route = request_route(forced_upstream.is_some(), routed.as_ref());
     let forced_action = forced_upstream.map(|name| config::DnsAction::Named(name.to_owned()));
