@@ -1,6 +1,9 @@
 //! Local interface enumeration only; never opens a connection or changes routes.
 use serde::Serialize;
-use std::{io, net::Ipv4Addr};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr},
+};
 
 #[derive(Clone, Serialize)]
 pub struct Address {
@@ -8,8 +11,74 @@ pub struct Address {
     pub address: Ipv4Addr,
 }
 
+#[derive(Clone, Debug)]
+struct SubnetEntry {
+    interface: String,
+    address: Ipv4Addr,
+    prefix_len: u8,
+    if_index: u32,
+}
+
+/// True for RFC1918 private, link-local, CGNAT/mesh (`100.64/10`), and IPv6 ULA / link-local
+/// destinations (excluding loopback, unspecified, and multicast).
+pub fn is_lan_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+        return false;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        }
+        IpAddr::V6(v6) => {
+            v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.to_ipv4_mapped().is_some_and(|v4| is_lan_ip(IpAddr::V4(v4)))
+        }
+    }
+}
+
+/// Finds the active non-tunnel physical interface whose directly connected IPv4 subnet
+/// contains `ip` (longest prefix match), returning `(interface_name, if_index)`.
+pub fn interface_for_ip(ip: IpAddr) -> Option<(String, u32)> {
+    let target = match ip {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped()?,
+    };
+    if target.is_loopback() || target.is_unspecified() {
+        return None;
+    }
+    let entries = enumerate_subnets().ok()?;
+    let target_u32 = u32::from(target);
+    let mut best: Option<(u8, String, u32)> = None;
+    for entry in entries {
+        if !(1..=32).contains(&entry.prefix_len) {
+            continue;
+        }
+        let mask = if entry.prefix_len == 32 {
+            u32::MAX
+        } else {
+            !0u32 << (32 - entry.prefix_len)
+        };
+        if (u32::from(entry.address) & mask) == (target_u32 & mask) {
+            if best.as_ref().map_or(true, |(best_plen, _, _)| entry.prefix_len > *best_plen) {
+                best = Some((entry.prefix_len, entry.interface, entry.if_index));
+            }
+        }
+    }
+    best.map(|(_, iface, idx)| (iface, idx))
+}
+
 pub fn addresses() -> io::Result<Vec<Address>> {
-    let mut addresses = enumerate()?;
+    let mut addresses: Vec<Address> = enumerate_subnets()?
+        .into_iter()
+        .map(|entry| Address {
+            interface: entry.interface,
+            address: entry.address,
+        })
+        .collect();
     addresses.retain(|entry| entry.address.is_private());
     addresses.sort_by_key(|entry| (entry.address, entry.interface.clone()));
     addresses.dedup_by_key(|entry| entry.address);
@@ -109,7 +178,7 @@ fn windows_default_gateway_v4() -> Option<(String, Ipv4Addr)> {
 }
 
 #[cfg(windows)]
-fn enumerate() -> io::Result<Vec<Address>> {
+fn enumerate_subnets() -> io::Result<Vec<SubnetEntry>> {
     use windows_sys::Win32::{
         Foundation::ERROR_BUFFER_OVERFLOW,
         NetworkManagement::{
@@ -150,6 +219,7 @@ fn enumerate() -> io::Result<Vec<Address>> {
                 || wide(adapter.Description)
                     .to_ascii_lowercase()
                     .contains("wintun");
+            let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
             if adapter.OperStatus == IfOperStatusUp && !tunnel {
                 let mut unicast = adapter.FirstUnicastAddress;
                 while !unicast.is_null() {
@@ -162,9 +232,16 @@ fn enumerate() -> io::Result<Vec<Address>> {
                         let address = unsafe { &*socket.lpSockaddr.cast::<SOCKADDR_IN>() };
                         let ip =
                             Ipv4Addr::from(unsafe { address.sin_addr.S_un.S_addr }.to_ne_bytes());
-                        output.push(Address {
+                        let prefix_len = if entry.OnLinkPrefixLength <= 32 && entry.OnLinkPrefixLength > 0 {
+                            entry.OnLinkPrefixLength
+                        } else {
+                            24
+                        };
+                        output.push(SubnetEntry {
                             interface: name.clone(),
                             address: ip,
+                            prefix_len,
+                            if_index,
                         });
                     }
                     unicast = entry.Next;
@@ -190,7 +267,7 @@ fn wide(pointer: *const u16) -> String {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-fn enumerate() -> io::Result<Vec<Address>> {
+fn enumerate_subnets() -> io::Result<Vec<SubnetEntry>> {
     let mut head = std::ptr::null_mut();
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
@@ -218,13 +295,28 @@ fn enumerate() -> io::Result<Vec<Address>> {
             let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
                 .to_string_lossy()
                 .into_owned();
-            if !name.to_ascii_lowercase().starts_with("tun")
+            let lower = name.to_ascii_lowercase();
+            if !lower.starts_with("tun")
+                && !lower.starts_with("utun")
                 && !name.eq_ignore_ascii_case("LemonVPN")
             {
                 let address = unsafe { &*entry.ifa_addr.cast::<libc::sockaddr_in>() };
-                output.push(Address {
+                let ip = Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes());
+                let prefix_len = if !entry.ifa_netmask.is_null()
+                    && unsafe { (*entry.ifa_netmask).sa_family as i32 } == libc::AF_INET
+                {
+                    let nm = unsafe { &*entry.ifa_netmask.cast::<libc::sockaddr_in>() };
+                    let mask_ip = Ipv4Addr::from(nm.sin_addr.s_addr.to_ne_bytes());
+                    u32::from(mask_ip).leading_ones() as u8
+                } else {
+                    24
+                };
+                let if_index = unsafe { libc::if_nametoindex(entry.ifa_name) };
+                output.push(SubnetEntry {
                     interface: name,
-                    address: Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes()),
+                    address: ip,
+                    prefix_len,
+                    if_index,
                 });
             }
         }
@@ -234,6 +326,6 @@ fn enumerate() -> io::Result<Vec<Address>> {
 }
 
 #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-fn enumerate() -> io::Result<Vec<Address>> {
+fn enumerate_subnets() -> io::Result<Vec<SubnetEntry>> {
     Ok(Vec::new())
 }

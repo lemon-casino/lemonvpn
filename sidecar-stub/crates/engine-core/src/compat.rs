@@ -108,6 +108,12 @@ pub(crate) fn flush_tun_dns()->io::Result<()> {
     if let Some(bridge)=TUN.lock().unwrap().as_ref(){if let Err(e)=bridge.flush_dns(){errors.push(e.to_string());}}
     if errors.is_empty(){Ok(())}else{Err(io::Error::other(errors.join("；")))}
 }
+pub(crate) fn flush_tun_fake_ip() -> io::Result<()> {
+    if let Some(bridge) = TUN.lock().unwrap().as_ref() {
+        bridge.flush_fake_ip()?;
+    }
+    Ok(())
+}
 
 fn base_config(
     entries: &BTreeMap<String, (Value, u16)>,

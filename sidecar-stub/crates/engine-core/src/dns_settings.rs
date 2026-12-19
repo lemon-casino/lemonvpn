@@ -30,6 +30,20 @@ fn compose(
 ) -> Result<DnsSettings, String> {
     base.address_rules.clear();
     base.domain_sets.clear();
+    let lan_direct_entries = crate::dns::lan_direct::real_ip_domain_entries();
+    if !lan_direct_entries.is_empty() {
+        let id = "lan-direct-realip".to_owned();
+        base.domain_sets
+            .push(crate::platform::dns_settings::DomainSet {
+                id: id.clone(),
+                entries: lan_direct_entries,
+            });
+        base.address_rules
+            .push(crate::platform::dns_settings::AddressRule {
+                set_id: id,
+                mode: "real-ip".to_owned(),
+            });
+    }
     for (policy, condition) in &snapshot.policies {
         if policy.address_mode == "inherit" {
             continue;

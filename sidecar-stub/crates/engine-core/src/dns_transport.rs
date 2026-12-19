@@ -555,13 +555,33 @@ fn direct_udp(address: SocketAddr, query: &[u8], timeout: Duration) -> io::Resul
     } else {
         SocketAddr::from(([0u8; 4], 0))
     };
-    let socket = if scoped_link_local(&address) {
-        std::net::UdpSocket::bind(local)
-    } else {
-        crate::platform::current().bind_udp(local)
-    }?;
-    socket.connect(address)?;
-    socket.send(query)?;
+    let open_and_send = || -> io::Result<std::net::UdpSocket> {
+        let socket = if scoped_link_local(&address) {
+            std::net::UdpSocket::bind(local)
+        } else {
+            crate::platform::current().bind_udp_for(local, Some(address))
+        }?;
+        socket.connect(address)?;
+        socket.send(query)?;
+        Ok(socket)
+    };
+    let socket = match open_and_send() {
+        Ok(sock) => sock,
+        Err(err) => {
+            #[cfg(target_os = "macos")]
+            if err.raw_os_error() == Some(libc::EHOSTUNREACH)
+                && crate::platform::lan::is_lan_ip(address.ip())
+                && budget.remaining().is_ok_and(|r| r >= Duration::from_millis(200))
+            {
+                std::thread::sleep(Duration::from_millis(120));
+                open_and_send()?
+            } else {
+                return Err(err);
+            }
+            #[cfg(not(target_os = "macos"))]
+            return Err(err);
+        }
+    };
     let mut reply = vec![0; 65535];
     let count = crate::io_budget::recv_udp(&socket, &mut reply)?;
     reply.truncate(count);

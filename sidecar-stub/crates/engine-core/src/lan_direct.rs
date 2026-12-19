@@ -548,20 +548,72 @@ fn check_network_guards(rule: &LanDirectRule, env: &LocalEnv) -> Result<(), Stri
     Ok(())
 }
 
-fn probe_physical_tcp(ip: IpAddr, ports: &[u16], timeout: Duration) -> Result<u64, String> {
+#[cfg(target_os = "macos")]
+fn is_macos_host_unreach_error(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EHOSTUNREACH) || err.kind() == io::ErrorKind::HostUnreachable
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_host_unreach_text(text: &str) -> bool {
+    text.contains("os error 65")
+        || text.contains("No route to host")
+        || text.contains("HostUnreachable")
+}
+
+#[cfg(target_os = "macos")]
+fn annotate_macos_lnp_error(base: String) -> String {
+    let installed = crate::platform::service_macos::installed();
+    let needs_update = installed && crate::platform::service_macos::update_required();
+    if needs_update {
+        format!(
+            "{base}（macOS 本地网络权限拦截了引擎子进程：请在「设置 → TUN 模式」点击修复/更新服务以启用系统守护进程免权限直通，或在 macOS「系统设置 → 隐私与安全性 → 本地网络」将 LemonVPN 关闭后重开）"
+        )
+    } else {
+        format!(
+            "{base}（macOS 本地网络权限拦截：请在 macOS「系统设置 → 隐私与安全性 → 本地网络」将 LemonVPN 关闭后重新开启，或在「设置 → TUN 模式」安装系统服务）"
+        )
+    }
+}
+
+fn probe_physical_tcp(
+    ip: IpAddr,
+    ports: &[u16],
+    timeout: Duration,
+    preferred_iface: Option<&str>,
+) -> Result<u64, String> {
+    let _ = preferred_iface;
     let started = Instant::now();
     if ports.is_empty() {
         return Ok(0);
     }
     if ports.len() == 1 {
         let addr = SocketAddr::new(ip, ports[0]);
-        return crate::platform::current()
-            .connect_tcp(addr, timeout)
-            .map(|sock| {
+        return match crate::platform::current().connect_tcp(addr, timeout) {
+            Ok(sock) => {
                 let _ = sock.shutdown(std::net::Shutdown::Both);
-                started.elapsed().as_millis() as u64
-            })
-            .map_err(|e| format!("内网 TCP 探测 {addr} 不可达: {e}"));
+                Ok(started.elapsed().as_millis() as u64)
+            }
+            Err(e) => {
+                #[cfg(target_os = "macos")]
+                if is_macos_host_unreach_error(&e) {
+                    let iface = crate::platform::lan::interface_for_ip(ip)
+                        .map(|(n, _)| n)
+                        .or_else(|| preferred_iface.map(str::to_owned));
+                    if let Some(daemon_res) = crate::platform::service_macos::lan_probe_tcp(
+                        ip,
+                        ports,
+                        timeout,
+                        iface.as_deref(),
+                    ) {
+                        return daemon_res;
+                    }
+                    return Err(annotate_macos_lnp_error(format!(
+                        "内网 TCP 探测 {addr} 不可达: {e}"
+                    )));
+                }
+                Err(format!("内网 TCP 探测 {addr} 不可达: {e}"))
+            }
+        };
     }
     let (tx, rx) = std::sync::mpsc::channel();
     let mut spawned = 0usize;
@@ -575,7 +627,13 @@ fn probe_physical_tcp(ip: IpAddr, ports: &[u16], timeout: Duration) -> Result<u6
                 if let Ok(sock) = &res {
                     let _ = sock.shutdown(std::net::Shutdown::Both);
                 }
-                let _ = sender.send((addr, res.is_ok(), res.err().map(|e| e.to_string())));
+                let raw_code = res.as_ref().err().and_then(io::Error::raw_os_error);
+                let _ = sender.send((
+                    addr,
+                    res.is_ok(),
+                    raw_code,
+                    res.err().map(|e| e.to_string()),
+                ));
             })
             .is_ok()
         {
@@ -584,15 +642,37 @@ fn probe_physical_tcp(ip: IpAddr, ports: &[u16], timeout: Duration) -> Result<u6
     }
     drop(tx);
     let mut last_err = "内网端口未响应".to_owned();
+    #[cfg(target_os = "macos")]
+    let mut saw_host_unreach = false;
     let deadline = Instant::now() + timeout + Duration::from_millis(30);
     for _ in 0..spawned {
         let left = deadline.saturating_duration_since(Instant::now());
         match rx.recv_timeout(left) {
-            Ok((_, true, _)) => return Ok(started.elapsed().as_millis() as u64),
-            Ok((addr, false, Some(e))) => last_err = format!("内网探测 {addr} 失败: {e}"),
-            Ok((_, false, None)) => {}
+            Ok((_, true, _, _)) => return Ok(started.elapsed().as_millis() as u64),
+            Ok((addr, false, raw_code, Some(e))) => {
+                #[cfg(target_os = "macos")]
+                if raw_code == Some(libc::EHOSTUNREACH) || is_macos_host_unreach_text(&e) {
+                    saw_host_unreach = true;
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = raw_code;
+                last_err = format!("内网探测 {addr} 失败: {e}");
+            }
+            Ok((_, false, _, None)) => {}
             Err(_) => break,
         }
+    }
+    #[cfg(target_os = "macos")]
+    if saw_host_unreach {
+        let iface = crate::platform::lan::interface_for_ip(ip)
+            .map(|(n, _)| n)
+            .or_else(|| preferred_iface.map(str::to_owned));
+        if let Some(daemon_res) =
+            crate::platform::service_macos::lan_probe_tcp(ip, ports, timeout, iface.as_deref())
+        {
+            return daemon_res;
+        }
+        return Err(annotate_macos_lnp_error(last_err));
     }
     Err(last_err)
 }
@@ -629,7 +709,36 @@ fn query_lan_dns_private_ip(
             timeout_ms,
             ..Default::default()
         };
-        match crate::dns_transport::exchange_local(&resolver, &query, server) {
+        let raw_reply = match crate::dns_transport::exchange_local(&resolver, &query, server) {
+            Ok(reply) => Ok(reply),
+            Err(e) => {
+                #[cfg(target_os = "macos")]
+                if is_macos_host_unreach_error(&e) || is_macos_host_unreach_text(&e.to_string()) {
+                    let iface = crate::platform::lan::interface_for_ip(server.ip())
+                        .map(|(n, _)| n)
+                        .or_else(|| env.interface.clone());
+                    match crate::platform::service_macos::lan_dns_query(
+                        server,
+                        &query,
+                        timeout,
+                        iface.as_deref(),
+                    ) {
+                        Some(Ok(reply)) => Ok(reply),
+                        Some(Err(daemon_err)) => Err(daemon_err),
+                        None => Err(annotate_macos_lnp_error(format!(
+                            "查询内网 DNS ({server}) 失败: {e}"
+                        ))),
+                    }
+                } else {
+                    Err(format!("查询内网 DNS ({server}) 失败: {e}"))
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Err(format!("查询内网 DNS ({server}) 失败: {e}"))
+                }
+            }
+        };
+        match raw_reply {
             Ok(reply) => match super::parse_response(&reply) {
                 Ok((status, answers)) => {
                     let ips: Vec<IpAddr> = answers
@@ -656,7 +765,7 @@ fn query_lan_dns_private_ip(
                 }
                 Err(e) => last_err = format!("解析内网 DNS ({server}) 响应失败: {e}"),
             },
-            Err(e) => last_err = format!("查询内网 DNS ({server}) 失败: {e}"),
+            Err(err_msg) => last_err = err_msg,
         }
     }
     Err(last_err)
@@ -725,7 +834,7 @@ fn evaluate_rule(
 
     let outcome = match rule.mode {
         LanMode::StaticIp => match rule.lan_ip.parse::<IpAddr>() {
-            Ok(ip) => match probe_physical_tcp(ip, &probe_ports, timeout) {
+            Ok(ip) => match probe_physical_tcp(ip, &probe_ports, timeout, env.interface.as_deref()) {
                 Ok(ms) => ProbeOutcome::Reachable { ip, latency_ms: ms },
                 Err(reason) => ProbeOutcome::Fallback { reason },
             },
@@ -736,7 +845,7 @@ fn evaluate_rule(
         LanMode::LanDns => match query_lan_dns_private_ip(rule, host, &env, timeout) {
             Ok((ip, dns_ms)) => {
                 if rule.verify_tcp {
-                    match probe_physical_tcp(ip, &probe_ports, timeout) {
+                    match probe_physical_tcp(ip, &probe_ports, timeout, env.interface.as_deref()) {
                         Ok(tcp_ms) => ProbeOutcome::Reachable {
                             ip,
                             latency_ms: dns_ms.saturating_add(tcp_ms),
@@ -934,6 +1043,76 @@ pub fn status_json() -> Value {
     })
 }
 
+/// Projects enabled LAN-Direct rules (without `override_port`) into Mihomo classical
+/// domain entries (`DOMAIN,...` / `DOMAIN-SUFFIX,...`) so TUN Fake-IP resolves them
+/// in `real-ip` mode via `dns::forward_wire`, returning the real LAN IP directly to
+/// local browsers and CLI tools instead of allocating a Fake-IP `198.18.x.x`.
+pub fn real_ip_domain_entries() -> Vec<String> {
+    let rules = {
+        let store = lock_store();
+        if !store.config.enabled {
+            return Vec::new();
+        }
+        store
+            .config
+            .rules
+            .iter()
+            .filter(|r| r.enabled && r.override_port.is_none())
+            .map(|r| (r.domain.clone(), r.include_subdomains))
+            .collect::<Vec<_>>()
+    };
+    project_real_ip_entries(&rules)
+}
+
+fn project_real_ip_entries(rules: &[(String, bool)]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |entry: String| {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    };
+    for (domain, include_subdomains) in rules {
+        let pat = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        if pat.is_empty() || pat.contains([',', '\r', '\n', '\0']) {
+            continue;
+        }
+        if let Some(base) = pat.strip_prefix("*.") {
+            if base.is_empty() {
+                continue;
+            }
+            if *include_subdomains {
+                push_unique(format!("DOMAIN-SUFFIX,{base}"));
+            } else {
+                let mut escaped = String::with_capacity(base.len() + 8);
+                for ch in base.chars() {
+                    if matches!(ch, '.' | '-' | '+' | '*' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\') {
+                        escaped.push('\\');
+                    }
+                    escaped.push(ch);
+                }
+                push_unique(format!("DOMAIN-REGEX,^[^.]+\\.{escaped}$"));
+            }
+        } else if let Some(base) = pat.strip_prefix('.') {
+            if !base.is_empty() {
+                push_unique(format!("DOMAIN-SUFFIX,{base}"));
+            }
+        } else if *include_subdomains {
+            push_unique(format!("DOMAIN-SUFFIX,{pat}"));
+        } else {
+            push_unique(format!("DOMAIN,{pat}"));
+        }
+    }
+    out
+}
+
+fn sync_tun_dns_and_fakeip() {
+    if let Ok(effective) = crate::dns_settings::effective() {
+        let _ = crate::compat::apply_dns_settings(&effective);
+    }
+    let _ = crate::compat::flush_tun_fake_ip();
+    let _ = super::flush_all();
+}
+
 pub fn replace_config(mut next: LanDirectConfig) -> Result<Value, String> {
     if next.rules.len() > 256 {
         return Err("内网直通规则数量最多支持 256 条".to_owned());
@@ -963,7 +1142,7 @@ pub fn replace_config(mut next: LanDirectConfig) -> Result<Value, String> {
         store.cache.clear();
         store.last_status.clear();
     }
-    let _ = super::flush_all();
+    sync_tun_dns_and_fakeip();
     Ok(status_json())
 }
 
@@ -992,6 +1171,7 @@ pub fn probe_rules(rule_id: Option<&str>) -> Value {
         let port = rule.probe_port.or(rule.override_port).unwrap_or(0);
         let _ = evaluate_rule(&rule, &sample_host, port, true);
     }
+    let _ = crate::compat::flush_tun_fake_ip();
     let _ = super::flush_all();
     status_json()
 }
@@ -1096,5 +1276,35 @@ mod tests {
             ..home_env
         };
         assert!(check_network_guards(&good_rule, &cafe_env).is_err());
+    }
+
+    #[test]
+    fn projects_lan_direct_rules_into_valid_fakeip_realip_entries() {
+        let entries = project_real_ip_entries(&[
+            ("gitlab.verydao.com".into(), false),
+            ("verydao.com".into(), true),
+            ("*.nas.local".into(), false),
+            ("*.home.example.com".into(), true),
+        ]);
+        assert_eq!(
+            entries,
+            vec![
+                "DOMAIN,gitlab.verydao.com",
+                "DOMAIN-SUFFIX,verydao.com",
+                "DOMAIN-REGEX,^[^.]+\\.nas\\.local$",
+                "DOMAIN-SUFFIX,home.example.com",
+            ]
+        );
+        // Verify DnsSettings validation accepts the generated DomainSet without error!
+        let mut ds = crate::platform::dns_settings::DnsSettings::default();
+        ds.domain_sets.push(crate::platform::dns_settings::DomainSet {
+            id: "lan-direct-realip".into(),
+            entries,
+        });
+        ds.address_rules.push(crate::platform::dns_settings::AddressRule {
+            set_id: "lan-direct-realip".into(),
+            mode: "real-ip".into(),
+        });
+        assert!(ds.validated().is_ok());
     }
 }

@@ -2,6 +2,9 @@
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
     "targets": ["app", "dmg"],
+    "macOS": {
+      "infoPlist": "Info.plist"
+    },
     "resources": {
       "binaries/rules-dns.LICENSE.txt": "rules-dns.LICENSE.txt",
       "binaries/lemonvpn-kernel": "lemonvpn-kernel",

@@ -190,6 +190,21 @@ fn set_unicast_if(socket: &socket2::Socket, index: u32, ipv6:bool) -> io::Result
     Ok(())
 }
 
+fn physical_index_for(target: Option<IpAddr>) -> io::Result<u32> {
+    let default_idx = physical_index()?;
+    if default_idx == 0 {
+        return Ok(0);
+    }
+    if let Some(ip) = target {
+        if let Some((_, idx)) = crate::lan::interface_for_ip(ip) {
+            if idx != 0 {
+                return Ok(idx);
+            }
+        }
+    }
+    Ok(default_idx)
+}
+
 /// Opens `addr` with an `IP_UNICAST_IF` binding while TUN mode is on, so the
 /// engine's outbound traffic uses the physical interface. Plain connect when
 /// TUN is off.
@@ -197,7 +212,7 @@ pub(crate) fn connect_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<Tcp
     if addr.ip().is_loopback() {
         return TcpStream::connect_timeout(&addr, timeout);
     }
-    let index = physical_index()?;
+    let index = physical_index_for(Some(addr.ip()))?;
     if index == 0 {
         return TcpStream::connect_timeout(&addr, timeout);
     }
@@ -220,10 +235,14 @@ pub(crate) fn connect_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<Tcp
 /// Binds a UDP socket on the physical interface while TUN mode is on.
 /// IPv6 is left alone: the TUN routes are IPv4-only.
 pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_for(local, None)
+}
+
+pub(crate) fn bind_udp_for(local: SocketAddr, remote: Option<SocketAddr>) -> io::Result<UdpSocket> {
     if local.ip().is_loopback() {
         return UdpSocket::bind(local);
     }
-    let index = physical_index()?;
+    let index = physical_index_for(remote.map(|r| r.ip()))?;
     if index == 0 {
         return UdpSocket::bind(local);
     }

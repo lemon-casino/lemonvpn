@@ -132,6 +132,11 @@ pub trait Platform: Send + Sync {
         UdpSocket::bind(local)
     }
 
+    /// Called for external UDP sockets targeting a known remote peer (such as LAN DNS).
+    fn bind_udp_for(&self, local: SocketAddr, _remote: Option<SocketAddr>) -> io::Result<UdpSocket> {
+        self.bind_udp(local)
+    }
+
     fn tun_supported(&self) -> bool {
         false
     }
@@ -201,6 +206,13 @@ impl Platform for NativePlatform {
         #[cfg(windows)] { windows::bind_udp(local) }
         #[cfg(target_os = "macos")] { darwin::bind_udp(local) }
         #[cfg(target_os = "linux")] { linux::bind_udp(local) }
+    }
+
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    fn bind_udp_for(&self, local: SocketAddr, remote: Option<SocketAddr>) -> io::Result<UdpSocket> {
+        #[cfg(windows)] { windows::bind_udp_for(local, remote) }
+        #[cfg(target_os = "macos")] { darwin::bind_udp_for(local, remote) }
+        #[cfg(target_os = "linux")] { linux::bind_udp_for(local, remote) }
     }
 
     fn tun_supported(&self) -> bool {

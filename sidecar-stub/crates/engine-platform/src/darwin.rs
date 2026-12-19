@@ -75,15 +75,33 @@ fn set_bound_if(socket: &Socket, index: u32, ipv6: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Opens `addr` with an `IP_BOUND_IF` pin while TUN mode is on, so the
-/// engine's outbound traffic uses the physical interface. Plain connect when
-/// TUN is off.
-pub(crate) fn connect_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
-    if addr.ip().is_loopback() {
-        return TcpStream::connect_timeout(&addr, timeout);
+fn physical_index_for(target: Option<std::net::IpAddr>, ipv6: bool) -> io::Result<u32> {
+    if !CAPTURE.load(Ordering::Acquire) {
+        return Ok(0);
     }
-    let index = physical_index(addr.is_ipv6())?;
-    if index == 0 {
+    if let Some(ip) = target {
+        if let Some((_, idx)) = crate::lan::interface_for_ip(ip) {
+            if idx != 0 {
+                return Ok(idx);
+            }
+        }
+    }
+    physical_index(ipv6)
+}
+
+pub(crate) fn interface_index_by_name(name: &str) -> u32 {
+    let Ok(cstr) = CString::new(name.trim()) else {
+        return 0;
+    };
+    unsafe { if_nametoindex(cstr.as_ptr()) }
+}
+
+pub(crate) fn connect_tcp_with_index(
+    addr: SocketAddr,
+    timeout: Duration,
+    index: u32,
+) -> io::Result<TcpStream> {
+    if addr.ip().is_loopback() || index == 0 {
         return TcpStream::connect_timeout(&addr, timeout);
     }
     let socket = Socket::new(
@@ -102,14 +120,56 @@ pub(crate) fn connect_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<Tcp
     Ok(TcpStream::from(socket))
 }
 
+/// Opens `addr` with an `IP_BOUND_IF` pin while TUN mode is on, so the
+/// engine's outbound traffic uses the physical interface. Plain connect when
+/// TUN is off. On macOS Sequoia+, retries rapid `EHOSTUNREACH (65)` drops on
+/// LAN targets with a fresh socket descriptor so XNU NECP picks up async
+/// `nesessionmanager` Local Network Privacy allow rules.
+pub(crate) fn connect_tcp(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    if addr.ip().is_loopback() {
+        return TcpStream::connect_timeout(&addr, timeout);
+    }
+    let index = physical_index_for(Some(addr.ip()), addr.is_ipv6())?;
+    if !crate::lan::is_lan_ip(addr.ip()) {
+        return connect_tcp_with_index(addr, timeout, index);
+    }
+    let overall_start = std::time::Instant::now();
+    let retry_delays = [Duration::from_millis(120), Duration::from_millis(240)];
+    let mut attempt = 0usize;
+    loop {
+        let elapsed = overall_start.elapsed();
+        let remaining = timeout.saturating_sub(elapsed);
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "连接超时"));
+        }
+        let step_start = std::time::Instant::now();
+        match connect_tcp_with_index(addr, remaining, index) {
+            Ok(stream) => return Ok(stream),
+            Err(err) => {
+                let is_fast_necp_drop = err.raw_os_error() == Some(libc::EHOSTUNREACH)
+                    && step_start.elapsed() < Duration::from_millis(100);
+                if is_fast_necp_drop && attempt < retry_delays.len() {
+                    let wait = retry_delays[attempt];
+                    if overall_start.elapsed() + wait + Duration::from_millis(80) < timeout {
+                        std::thread::sleep(wait);
+                        attempt += 1;
+                        continue;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Binds a UDP socket on the physical interface while TUN mode is on. IPv6
 /// matters here: the macOS service routes capture both families.
 pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<UdpSocket> {
-    if local.ip().is_loopback() {
-        return UdpSocket::bind(local);
-    }
-    let index = physical_index(local.is_ipv6())?;
-    if index == 0 {
+    bind_udp_for(local, None)
+}
+
+pub(crate) fn bind_udp_with_index(local: SocketAddr, index: u32) -> io::Result<UdpSocket> {
+    if local.ip().is_loopback() || index == 0 {
         return UdpSocket::bind(local);
     }
     let socket = Socket::new(
@@ -120,4 +180,12 @@ pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<UdpSocket> {
     set_bound_if(&socket, index, local.is_ipv6())?;
     socket.bind(&local.into())?;
     Ok(UdpSocket::from(socket))
+}
+
+pub(crate) fn bind_udp_for(local: SocketAddr, remote: Option<SocketAddr>) -> io::Result<UdpSocket> {
+    if local.ip().is_loopback() {
+        return UdpSocket::bind(local);
+    }
+    let index = physical_index_for(remote.map(|r| r.ip()), local.is_ipv6())?;
+    bind_udp_with_index(local, index)
 }

@@ -240,6 +240,172 @@ pub fn request(value: &Value) -> io::Result<Value> {
     Ok(response)
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    for pair in bytes.chunks_exact(2) {
+        out.push((val(pair[0])? << 4) | val(pair[1])?);
+    }
+    Some(out)
+}
+
+fn resolve_lan_if_index(
+    target: std::net::IpAddr,
+    requested_iface: Option<&str>,
+    tun_running: bool,
+) -> u32 {
+    if let Some((_, idx)) = crate::lan::interface_for_ip(target) {
+        if idx != 0 {
+            return idx;
+        }
+    }
+    if let Some(iface) = requested_iface.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = iface.to_ascii_lowercase();
+        if !lower.starts_with("utun") && !lower.starts_with("tun") && !lower.starts_with("lo") {
+            let idx = crate::darwin::interface_index_by_name(iface);
+            if idx != 0 {
+                return idx;
+            }
+        }
+    }
+    if tun_running {
+        if let Ok(iface) = crate::network::interface(target.is_ipv6()) {
+            return crate::darwin::interface_index_by_name(&iface);
+        }
+    }
+    0
+}
+
+fn request_fast(value: &Value, budget: Duration) -> Option<io::Result<Value>> {
+    if !installed() || update_required() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(SOCKET).ok()?;
+    let deadline = Instant::now() + budget;
+    let mut uid = u32::MAX;
+    let mut gid = u32::MAX;
+    if unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 || uid != 0 {
+        return None;
+    }
+    let res = (|| -> io::Result<Value> {
+        send(&mut stream, value, deadline)?;
+        let response = receive(&mut stream, deadline)?;
+        let mut ack = [1];
+        let _ = transfer(&mut stream, &mut ack, true, deadline);
+        if response.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(err(response
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("TUN 服务请求失败")));
+        }
+        Ok(response)
+    })();
+    Some(res)
+}
+
+/// Local-Network-Privacy-exempt LAN TCP reachability probe executed by the root
+/// LaunchDaemon (`org.lemonvpn.tun`, TN3179 root daemon exemption) when user-space
+/// probes hit `EHOSTUNREACH (os error 65)`. Strictly bounded to non-loopback LAN IPs.
+pub fn lan_probe_tcp(
+    ip: std::net::IpAddr,
+    ports: &[u16],
+    timeout: Duration,
+    interface: Option<&str>,
+) -> Option<Result<u64, String>> {
+    if !crate::lan::is_lan_ip(ip) || ports.is_empty() {
+        return None;
+    }
+    let timeout_ms = timeout.as_millis().clamp(50, 1200) as u64;
+    let port_list: Vec<u16> = ports.iter().copied().filter(|&p| p > 0).take(4).collect();
+    if port_list.is_empty() {
+        return None;
+    }
+    let payload = json!({
+        "action": "lan_probe_tcp",
+        "ip": ip.to_string(),
+        "ports": port_list,
+        "timeout_ms": timeout_ms,
+        "interface": interface.unwrap_or(""),
+    });
+    let resp = request_fast(&payload, Duration::from_millis(timeout_ms + 800))?;
+    match resp {
+        Ok(val) => {
+            if val.get("reachable").and_then(Value::as_bool) == Some(true) {
+                let ms = val.get("latency_ms").and_then(Value::as_u64).unwrap_or(1);
+                Some(Ok(ms))
+            } else {
+                let reason = val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("内网端口未响应")
+                    .to_owned();
+                Some(Err(reason))
+            }
+        }
+        Err(_) => None,
+    }
+}
+
+/// Local-Network-Privacy-exempt LAN DNS query executed by the root LaunchDaemon
+/// (`org.lemonvpn.tun`) when user-space UDP queries to a private LAN DNS server
+/// hit `EHOSTUNREACH (os error 65)`. Strictly bounded to private LAN DNS servers.
+pub fn lan_dns_query(
+    server: std::net::SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+    interface: Option<&str>,
+) -> Option<Result<Vec<u8>, String>> {
+    if !crate::lan::is_lan_ip(server.ip()) || !(12..=512).contains(&query.len()) {
+        return None;
+    }
+    let timeout_ms = timeout.as_millis().clamp(50, 1200) as u64;
+    let payload = json!({
+        "action": "lan_dns_query",
+        "server": server.to_string(),
+        "query_hex": hex_encode(query),
+        "timeout_ms": timeout_ms,
+        "interface": interface.unwrap_or(""),
+    });
+    let resp = request_fast(&payload, Duration::from_millis(timeout_ms + 800))?;
+    match resp {
+        Ok(val) => {
+            if let Some(hex) = val.get("reply_hex").and_then(Value::as_str) {
+                hex_decode(hex)
+                    .map(Ok)
+                    .or_else(|| Some(Err("内网 DNS 响应解码失败".to_owned())))
+            } else {
+                Some(Err(val
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("内网 DNS 未响应")
+                    .to_owned()))
+            }
+        }
+        Err(_) => None,
+    }
+}
+
 fn peer_pid(stream: &UnixStream) -> io::Result<u32> {
     use std::os::unix::io::AsRawFd;
     let mut pid: i32 = 0;
@@ -389,6 +555,101 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
                     }
                 });
                 Ok(json!({"ok":true,"enabled":enabled,"recovering":recovering,"dns_settings_version":3}))
+            }
+            "lan_probe_tcp" => {
+                let tun_running = session.is_some();
+                drop(session);
+                let ip: std::net::IpAddr = value
+                    .get("ip")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|&ip| crate::lan::is_lan_ip(ip))
+                    .ok_or_else(|| err("仅允许探测局域网私网目标"))?;
+                let ports: Vec<u16> = value
+                    .get("ports")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| err("缺少探测端口"))?
+                    .iter()
+                    .filter_map(Value::as_u64)
+                    .filter_map(|p| u16::try_from(p).ok())
+                    .filter(|&p| p > 0)
+                    .take(4)
+                    .collect();
+                if ports.is_empty() {
+                    return Err(err("探测端口为空"));
+                }
+                let timeout_ms = value
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(400)
+                    .clamp(50, 1200);
+                let iface = value.get("interface").and_then(Value::as_str);
+                let if_index = resolve_lan_if_index(ip, iface, tun_running);
+                let timeout = Duration::from_millis(timeout_ms);
+                let started = Instant::now();
+                let mut last_err = String::from("内网端口未响应");
+                for port in ports {
+                    let addr = std::net::SocketAddr::new(ip, port);
+                    match crate::darwin::connect_tcp_with_index(addr, timeout, if_index) {
+                        Ok(sock) => {
+                            let _ = sock.shutdown(std::net::Shutdown::Both);
+                            let ms = started.elapsed().as_millis() as u64;
+                            return Ok(json!({"ok":true,"reachable":true,"port":port,"latency_ms":ms}));
+                        }
+                        Err(e) => {
+                            last_err = format!("内网探测 {addr} 失败: {e}");
+                        }
+                    }
+                }
+                Ok(json!({"ok":true,"reachable":false,"error":last_err}))
+            }
+            "lan_dns_query" => {
+                let tun_running = session.is_some();
+                drop(session);
+                let server: std::net::SocketAddr = value
+                    .get("server")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse().ok())
+                    .filter(|s: &std::net::SocketAddr| crate::lan::is_lan_ip(s.ip()))
+                    .ok_or_else(|| err("仅允许查询局域网私网 DNS"))?;
+                let query = value
+                    .get("query_hex")
+                    .and_then(Value::as_str)
+                    .filter(|s| s.len() <= 1024)
+                    .and_then(hex_decode)
+                    .filter(|q| (12..=512).contains(&q.len()) && (q[2] & 0x80) == 0)
+                    .ok_or_else(|| err("无效的 DNS 查询载荷"))?;
+                let timeout_ms = value
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(400)
+                    .clamp(50, 1200);
+                let iface = value.get("interface").and_then(Value::as_str);
+                let if_index = resolve_lan_if_index(server.ip(), iface, tun_running);
+                let local: std::net::SocketAddr = if server.is_ipv6() {
+                    "[::]:0".parse().unwrap()
+                } else {
+                    "0.0.0.0:0".parse().unwrap()
+                };
+                let timeout = Duration::from_millis(timeout_ms);
+                let reply_res = (|| -> io::Result<Vec<u8>> {
+                    let sock = crate::darwin::bind_udp_with_index(local, if_index)?;
+                    sock.set_read_timeout(Some(timeout))?;
+                    sock.set_write_timeout(Some(timeout))?;
+                    sock.connect(server)?;
+                    sock.send(&query)?;
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.recv(&mut buf)?;
+                    if n < 12 || buf[0..2] != query[0..2] {
+                        return Err(err("内网 DNS 响应事务 ID 不匹配"));
+                    }
+                    buf.truncate(n);
+                    Ok(buf)
+                })();
+                match reply_res {
+                    Ok(reply) => Ok(json!({"ok":true,"reply_hex":hex_encode(&reply)})),
+                    Err(e) => Ok(json!({"ok":true,"error":format!("查询内网 DNS ({server}) 失败: {e}")})),
+                }
             }
             _ => Err(err("未知服务操作")),
         }

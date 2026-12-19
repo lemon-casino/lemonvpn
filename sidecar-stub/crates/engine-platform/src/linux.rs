@@ -54,9 +54,14 @@ pub(crate) fn external_tun(enabled: bool) -> io::Result<()> {
     CAPTURE.store(enabled, Ordering::Release);
     Ok(())
 }
-fn protect(socket: &Socket, ipv6: bool) -> io::Result<()> {
+fn protect_for(socket: &Socket, target: Option<std::net::IpAddr>, ipv6: bool) -> io::Result<()> {
     if CAPTURE.load(Ordering::Acquire) {
-        let interface = crate::network::interface(ipv6)?;
+        let interface = target
+            .and_then(crate::lan::interface_for_ip)
+            .map(|(iface, _)| iface)
+            .filter(|s| !s.is_empty())
+            .map(Ok)
+            .unwrap_or_else(|| crate::network::interface(ipv6))?;
         socket.bind_device(Some(interface.as_bytes()))?;
     }
     Ok(())
@@ -70,14 +75,17 @@ pub(crate) fn connect_tcp(address: SocketAddr, timeout: Duration) -> io::Result<
         Type::STREAM,
         Some(Protocol::TCP),
     )?;
-    protect(&socket, address.is_ipv6())?;
+    protect_for(&socket, Some(address.ip()), address.is_ipv6())?;
     socket.connect_timeout(&address.into(), timeout)?;
     Ok(socket.into())
 }
 pub(crate) fn bind_udp(local: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_for(local, None)
+}
+pub(crate) fn bind_udp_for(local: SocketAddr, remote: Option<SocketAddr>) -> io::Result<UdpSocket> {
     let socket = Socket::new(Domain::for_address(local), Type::DGRAM, Some(Protocol::UDP))?;
     if !local.ip().is_loopback() {
-        protect(&socket, local.is_ipv6())?;
+        protect_for(&socket, remote.map(|r| r.ip()), local.is_ipv6())?;
     }
     socket.bind(&local.into())?;
     Ok(socket.into())

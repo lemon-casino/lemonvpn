@@ -4,11 +4,15 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
   readdirSync,
+  rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, resolve } from 'node:path';
@@ -145,6 +149,94 @@ function verifyArchitecture(path, target) {
   }
 }
 
+function signMacosBundleAndPackageDmg(app, sourceDmg, destDmg, components) {
+  const plist = join(app, 'Contents/Info.plist');
+  ensure(existsSync(plist), 'Missing Info.plist in macOS bundle');
+  const desc = command('/usr/bin/plutil', ['-extract', 'NSLocalNetworkUsageDescription', 'raw', '-o', '-', plist]).stdout.trim();
+  ensure(desc.length > 0, 'Missing NSLocalNetworkUsageDescription in macOS bundle Info.plist');
+
+  // Inside-out ad-hoc signing WITHOUT --deep: binds Info.plist and unifies
+  // CFBundleIdentifier (`org.lemonvpn.desktop`) across the main executable and
+  // sidecar helper for macOS Sequoia+ Local Network Privacy (TN3179), while
+  // leaving Contents/Resources/lemonvpn-kernel bit-for-bit identical to its
+  // pinned SHA256 verified by lemonvpn-service.
+  const sidecar = join(app, 'Contents/MacOS/lemonvpn-engine-stub');
+  ensure(existsSync(sidecar), 'Missing bundled sidecar in Contents/MacOS/lemonvpn-engine-stub');
+  command('/usr/bin/codesign', [
+    '--force',
+    '--sign',
+    '-',
+    '--identifier',
+    'org.lemonvpn.desktop.engine',
+    sidecar,
+  ]);
+  command('/usr/bin/codesign', [
+    '--force',
+    '--sign',
+    '-',
+    '--identifier',
+    'org.lemonvpn.desktop',
+    app,
+  ]);
+  command('/usr/bin/codesign', ['--verify', '--strict', '--verbose=2', app]);
+  ensure(
+    digest(join(app, 'Contents/Resources', kernelBinaryName(process.env.BUILD_TARGET))) === components.kernel,
+    'Bundled macOS kernel SHA256 changed after bundle signing',
+  );
+  ensure(
+    digest(join(app, 'Contents/Resources/lemonvpn-service')) === components.service,
+    'Bundled macOS service SHA256 changed after bundle signing',
+  );
+
+  const scratch = mkdtempSync(join(tmpdir(), 'lemonvpn-dmg-'));
+  try {
+    const rwDmg = join(scratch, 'rw.dmg');
+    const mountDir = join(scratch, 'mnt');
+    mkdirSync(mountDir, { recursive: true });
+    let updatedInPlace = false;
+    const conv = command('/usr/bin/hdiutil', ['convert', sourceDmg, '-format', 'UDRW', '-o', rwDmg], true);
+    if (conv.status === 0 && existsSync(rwDmg)) {
+      const att = command(
+        '/usr/bin/hdiutil',
+        ['attach', rwDmg, '-nobrowse', '-noautoopen', '-mountpoint', mountDir],
+        true,
+      );
+      if (att.status === 0) {
+        try {
+          rmSync(join(mountDir, 'LemonVPN.app'), { recursive: true, force: true });
+          command('/usr/bin/ditto', [app, join(mountDir, 'LemonVPN.app')]);
+          command('/bin/sync', [], true);
+          updatedInPlace = true;
+        } finally {
+          const det = command('/usr/bin/hdiutil', ['detach', mountDir], true);
+          if (det.status !== 0) command('/usr/bin/hdiutil', ['detach', '-force', mountDir], true);
+        }
+      }
+    }
+    if (updatedInPlace) {
+      command('/usr/bin/hdiutil', ['convert', rwDmg, '-format', 'UDZO', '-imagekey', 'zlib-level=9', '-ov', '-o', destDmg]);
+    } else {
+      const stageDir = join(scratch, 'stage');
+      mkdirSync(stageDir, { recursive: true });
+      command('/usr/bin/ditto', [app, join(stageDir, 'LemonVPN.app')]);
+      symlinkSync('/Applications', join(stageDir, 'Applications'));
+      command('/usr/bin/hdiutil', [
+        'create',
+        '-volname',
+        'LemonVPN',
+        '-srcfolder',
+        stageDir,
+        '-ov',
+        '-format',
+        'UDZO',
+        destDmg,
+      ]);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 function singlePackage(directory, extension, version) {
   const files = readdirSync(directory).filter((name) => name.endsWith(extension) && name.includes(version));
   ensure(files.length === 1, `Expected one ${extension} package for ${version} in ${directory}, got ${files.length}`);
@@ -197,9 +289,12 @@ function collect() {
     copy(singlePackage(join(bundles, 'appimage'), '.AppImage', context.version), '.AppImage');
   }
   if (target.platform === 'macos') {
-    copy(singlePackage(join(bundles, 'dmg'), '.dmg', context.version), '.dmg');
     const app = join(bundles, 'macos/LemonVPN.app');
     ensure(statSync(app).isDirectory(), 'Missing macOS application bundle');
+    const sourceDmg = singlePackage(join(bundles, 'dmg'), '.dmg', context.version);
+    const destDmg = join(output, stem + '.dmg');
+    signMacosBundleAndPackageDmg(app, sourceDmg, destDmg, components);
+    record(destDmg);
     const tar = join(output, stem + '.app.tar.gz');
     const result = spawnSync('tar', ['-czf', tar, '-C', dirname(app), basename(app)], {
       env: { ...process.env, COPYFILE_DISABLE: '1' },
