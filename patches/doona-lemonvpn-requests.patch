@@ -1,9 +1,9 @@
 diff --git a/src/ui/styles/requests.css b/src/ui/styles/requests.css
 new file mode 100644
-index 00000000..aae0ad60
+index 00000000..97006df0
 --- /dev/null
 +++ b/src/ui/styles/requests.css
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,662 @@
 +/* Surge-inspired 3-pane Requests Workbench (Left Client/Host Rail + Stream Table + Bottom Inspector) */
 +
 +.rp-req-workbench {
@@ -378,6 +378,161 @@ index 00000000..aae0ad60
 +}
 +
 +/* Bottom Collapsible Inspector Pane */
++.rp-req-row td {
++  padding: 6px 8px;
++  border-bottom: 1px solid color-mix(in srgb, var(--rp-line) 55%, transparent);
++  white-space: nowrap;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  vertical-align: middle;
++  height: 34px;
++  box-sizing: border-box;
++}
++
++.rp-req-spacer td {
++  padding: 0 !important;
++  border: 0 !important;
++  background: transparent !important;
++  pointer-events: none;
++}
++
++.rp-req-status-code {
++  display: inline-block;
++  font-size: 10.5px;
++  font-weight: 700;
++  font-variant-numeric: tabular-nums;
++  padding: 1px 5px;
++  border-radius: 4px;
++  margin-left: 5px;
++  background: var(--rp-fill);
++  color: var(--rp-subtle);
++}
++
++.rp-req-status-code[data-code='2'] {
++  background: color-mix(in srgb, #10b981 18%, var(--rp-surface));
++  color: #047857;
++}
++
++.rp-req-status-code[data-code='3'] {
++  background: color-mix(in srgb, #0ea5e9 18%, var(--rp-surface));
++  color: #0369a1;
++}
++
++.rp-req-status-code[data-code='4'],
++.rp-req-status-code[data-code='5'] {
++  background: color-mix(in srgb, var(--rp-negative) 18%, var(--rp-surface));
++  color: var(--rp-negative-text);
++}
++
++.rp-req-http-grid {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
++  gap: 10px;
++}
++
++.rp-req-kv-list {
++  display: flex;
++  flex-direction: column;
++  gap: 3px;
++  margin-top: 4px;
++  max-height: 140px;
++  overflow-y: auto;
++}
++
++.rp-req-kv-row {
++  display: grid;
++  grid-template-columns: minmax(90px, 34%) minmax(0, 1fr);
++  gap: 8px;
++  font-size: 11.5px;
++  font-family: var(--rp-mono, monospace);
++  line-height: 1.4;
++}
++
++.rp-req-kv-k {
++  color: var(--rp-subtle);
++  font-weight: 600;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.rp-req-kv-v {
++  color: var(--rp-text);
++  overflow-wrap: anywhere;
++}
++
++.rp-req-pre {
++  margin: 4px 0 0;
++  padding: 8px 10px;
++  background: var(--rp-fill);
++  border: 1px solid var(--rp-line);
++  border-radius: var(--rp-r-sm, 8px);
++  font-family: var(--rp-mono, monospace);
++  font-size: 11.5px;
++  line-height: 1.45;
++  white-space: pre-wrap;
++  overflow-wrap: anywhere;
++  max-height: 180px;
++  overflow-y: auto;
++}
++
++.rp-req-note-box {
++  background: color-mix(in srgb, var(--rp-fill) 70%, var(--rp-surface));
++  border: 1px solid var(--rp-line);
++  border-radius: var(--rp-r-md, 10px);
++  padding: 10px 12px;
++  font-size: 12.5px;
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++.rp-req-note-title {
++  font-weight: 700;
++  color: var(--rp-text);
++}
++
++.rp-req-dns-list {
++  display: grid;
++  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
++  gap: 8px;
++}
++
++.rp-req-recomputed {
++  font-size: 10px;
++  padding: 0 4px;
++  border-radius: 3px;
++  background: color-mix(in srgb, #f59e0b 18%, var(--rp-surface));
++  color: #b45309;
++  flex: none;
++}
++
++.rp-req-mode-badge {
++  display: inline-flex;
++  align-items: center;
++  gap: 4px;
++  font-size: 11.5px;
++  font-weight: 600;
++  padding: 3px 8px;
++  border-radius: 999px;
++  border: 1px solid var(--rp-line);
++  background: var(--rp-fill);
++  color: var(--rp-text);
++  flex: none;
++}
++
++.rp-req-mode-badge[data-mode='global'] {
++  border-color: color-mix(in srgb, #8b5cf6 45%, var(--rp-line));
++  background: color-mix(in srgb, #8b5cf6 14%, var(--rp-surface));
++  color: #6d28d9;
++}
++
++.rp-req-mode-badge[data-mode='direct'] {
++  border-color: color-mix(in srgb, #10b981 45%, var(--rp-line));
++  background: color-mix(in srgb, #10b981 14%, var(--rp-surface));
++  color: #047857;
++}
++
 +.rp-req-inspector {
 +  flex: none;
 +  border-top: 2px solid var(--rp-line);
@@ -386,7 +541,7 @@ index 00000000..aae0ad60
 +  display: flex;
 +  flex-direction: column;
 +  gap: 10px;
-+  max-height: 270px;
++  max-height: 320px;
 +  overflow-y: auto;
 +}
 +
@@ -513,10 +668,10 @@ index 00000000..aae0ad60
 +}
 diff --git a/src/features/requests/requestsView.ts b/src/features/requests/requestsView.ts
 new file mode 100644
-index 00000000..d60b0913
+index 00000000..de129a5c
 --- /dev/null
 +++ b/src/features/requests/requestsView.ts
-@@ -0,0 +1,449 @@
+@@ -0,0 +1,497 @@
 +import {isBuiltinOutbound} from '../../dae/vocab';
 +import type {FlowSummary} from '../../api/model';
 +import {addressPort, chainPath, connectionStates, nodeLabel, sourceIp, type OutboundNames} from '../../api/selectors';
@@ -530,6 +685,8 @@ index 00000000..d60b0913
 +  protocol_tag?: string;
 +  via?: string;
 +  http_method?: string | null;
++  http_status?: number | null;
++  has_http_preview?: boolean;
 +  device_name?: string | null;
 +  duration_ms?: number;
 +  upload_bytes?: number;
@@ -540,6 +697,46 @@ index 00000000..d60b0913
 +  relay_endpoint?: string | null;
 +  error?: string | null;
 +  failure_stage?: string | null;
++};
++
++export type HttpPreviewData = {
++  request_url: string | null;
++  request_version: string | null;
++  request_headers: Array<[string, string]>;
++  request_body_preview: string | null;
++  request_body_truncated: boolean;
++  status_code: number | null;
++  status_line: string | null;
++  response_headers: Array<[string, string]>;
++  content_type: string | null;
++  response_body_bytes: number;
++  response_body_preview: string | null;
++  response_body_truncated: boolean;
++  response_body_binary: boolean;
++};
++
++export type FlowDnsAnswer = {
++  name: string;
++  type: string;
++  ttl: number;
++  data: string;
++};
++
++export type FlowDnsRecord = {
++  seq: number;
++  at: string;
++  qtype: string;
++  status: string;
++  cached: boolean;
++  upstream: string | null;
++  elapsed_ms: number;
++  route?: Record<string, unknown>;
++  answers: FlowDnsAnswer[];
++};
++
++export type ExtendedFlowDetail = ExtendedFlowSummary & {
++  http_preview?: HttpPreviewData | null;
++  dns_records?: FlowDnsRecord[];
 +};
 +
 +export type ProtocolTag = 'HTTPS' | 'HTTP' | 'QUIC' | 'DNS' | 'UDP' | 'TCP';
@@ -582,6 +779,9 @@ index 00000000..d60b0913
 +  protocol: ProtocolTag;
 +  via: string;
 +  httpMethod: string | null;
++  httpStatus: number | null;
++  hasHttpPreview: boolean;
++  recomputed: boolean;
 +  ruleBadge: RuleBadgeView;
 +  ruleId: string | null;
 +  outbound: string | null;
@@ -907,6 +1107,9 @@ index 00000000..d60b0913
 +      protocol,
 +      via: flow.via ?? flow.network,
 +      httpMethod: flow.http_method ?? null,
++      httpStatus: typeof flow.http_status === 'number' ? flow.http_status : null,
++      hasHttpPreview: Boolean(flow.has_http_preview),
++      recomputed: Boolean(flow.rule_generation_id !== null && generation && flow.rule_generation_id !== generation),
 +      ruleBadge,
 +      ruleId: flow.rule_generation_id !== null && flow.rule_generation_id === generation ? flow.rule_id : null,
 +      outbound: flow.outbound,
@@ -1058,18 +1261,20 @@ index 00000000..aefc2041
 +});
 diff --git a/src/features/requests/Requests.tsx b/src/features/requests/Requests.tsx
 new file mode 100644
-index 00000000..ea5d8e41
+index 00000000..1d558c5f
 --- /dev/null
 +++ b/src/features/requests/Requests.tsx
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,856 @@
 +import '../../ui/styles/requests.css';
-+import {useCallback, useMemo, useState} from 'react';
++import {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 +import {getApi} from '../../api/index';
 +import {offered} from '../../api/capabilities';
++import {outboundLabel} from '../../api/selectors';
 +import {useLang, useT} from '../../i18n';
 +import {href, within} from '../../shell/route';
 +import type {PageProps, RoutePath} from '../../shell/routes';
-+import {useCapabilities, useFlowDemand, useFlows, useGroups, useOutboundNames, useRules} from '../../store';
++import {useCapabilities, useFlow, useFlowDemand, useFlows, useGroups, useOutboundNames, useRules} from '../../store';
++import Copy from '../../ui/icons/Copy';
 +import Download from '../../ui/icons/Download';
 +import {NodeName} from '../../ui/NodeName';
 +import {
@@ -1088,21 +1293,41 @@ index 00000000..ea5d8e41
 +  exportName,
 +  toast
 +} from '../../ui/ui';
++import {Coverage} from '../shared/Coverage';
++import {coverageView} from '../shared/coverageView';
 +import {effectiveRules} from '../flows/effectiveRules';
++import {flowsThrough, pinnedLabel} from '../flows/map';
 +import {outboundTag, recordingSettingsHref, ruleHref} from '../shared/link';
 +import {OutboundTag} from '../shared/OutboundTag';
 +import {useRulesRuntime} from '../shared/resources/common';
 +import {RuleDialog} from '../shared/RuleDialog';
++import {useCopyRecord} from '../shared/useCopyRecord';
++import {useAppliedMode} from '../shared/useMode';
 +import {useQuickRule} from '../shared/useQuickRule';
-+import {buildFacets, buildRequestRows, type ExtendedFlowSummary, type RequestRowView} from './requestsView';
++import {
++  buildFacets,
++  buildRequestRows,
++  type ExtendedFlowDetail,
++  type ExtendedFlowSummary,
++  type RequestRowView
++} from './requestsView';
 +
 +type StateBucket = 'all' | 'active' | 'done' | 'error';
 +type ProtoBucket = 'all' | 'HTTPS' | 'HTTP' | 'TCP' | 'UDP';
-+type InspectorTab = 'general' | 'timing';
++type InspectorTab = 'general' | 'timing' | 'dns' | 'http';
 +
-+export function Requests({go, query, routeName = 'activity'}: PageProps & {routeName?: RoutePath}) {
++const ROW_HEIGHT = 34;
++const OVERSCAN = 8;
++
++function httpStatusGroup(code: number | null): string | undefined {
++  if (!code) return undefined;
++  return String(Math.floor(code / 100));
++}
++
++export function Requests({go, query, routeName = 'flows'}: PageProps & {routeName?: RoutePath}) {
 +  const t = useT();
 +  const lang = useLang();
++  const copy = useCopyRecord();
 +  const capabilities = useCapabilities();
 +  const resources = capabilities.data?.resources;
 +  useFlowDemand(resources);
@@ -1112,21 +1337,42 @@ index 00000000..ea5d8e41
 +  const [sidebarMode, setSidebarMode] = useState<'client' | 'host'>('client');
 +  const [selectedFacet, setSelectedFacet] = useState<string | null>(null);
 +  const [search, setSearch] = useState('');
++  const deferredSearch = useDeferredValue(search);
 +  const [stateBucket, setStateBucket] = useState<StateBucket>('all');
 +  const [protoBucket, setProtoBucket] = useState<ProtoBucket>('all');
 +  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('general');
 +
++  // Virtual scrolling window state
++  const tableWrapRef = useRef<HTMLDivElement | null>(null);
++  const [scrollTop, setScrollTop] = useState(0);
++  const [viewportHeight, setViewportHeight] = useState(460);
++
++  useEffect(() => {
++    const el = tableWrapRef.current;
++    if (!el) return;
++    const update = () => setViewportHeight(el.clientHeight || 460);
++    update();
++    if (typeof ResizeObserver === 'undefined') return;
++    const observer = new ResizeObserver(update);
++    observer.observe(el);
++    return () => observer.disconnect();
++  }, []);
++
 +  const params = useMemo(() => new URLSearchParams(query), [query]);
 +  const selectedId = params.get('id');
 +  const connectionFilter = params.get('connection_id') ?? undefined;
++  const pinnedPath = params.get('path');
 +
 +  const flowsEnabled = offered(resources, 'flows', {whileLoading: true});
 +  const resource = useFlows({connection_id: connectionFilter, network: 'all', state: 'all'}, flowsEnabled, paused);
++  const flowDetailResource = useFlow(selectedId);
++  const flowDetail = (flowDetailResource.data ?? null) as ExtendedFlowDetail | null;
 +
 +  const rulesListed = offered(resources, 'rules', {whileLoading: false});
 +  const rules = useRules(rulesListed);
 +  const listedRules = useMemo(() => effectiveRules(rules.data), [rules.data]);
 +  const runtimeRules = useRulesRuntime();
++  const appliedMode = useAppliedMode().applied;
 +  const providerNames = useMemo(() => {
 +    const map = new Map<string, string>();
 +    for (const p of runtimeRules.data?.document.providers ?? []) {
@@ -1143,17 +1389,22 @@ index 00000000..ea5d8e41
 +  const groups = useGroups(offered(resources, 'groups', {whileLoading: false})).data;
 +  const quickRule = useQuickRule(go);
 +
++  const scopedFlows = useMemo(() => {
++    const all = (resource.data?.flows ?? []) as ExtendedFlowSummary[];
++    return pinnedPath ? (flowsThrough(all, pinnedPath, listedRules) as ExtendedFlowSummary[]) : all;
++  }, [resource.data, pinnedPath, listedRules]);
++
 +  const allRows = useMemo(
 +    () =>
 +      buildRequestRows(
-+        (resource.data?.flows ?? []) as ExtendedFlowSummary[],
++        scopedFlows,
 +        listedRules?.generation_id ?? rules.data?.generation_id,
 +        names,
 +        providerNames,
 +        t,
 +        lang
 +      ),
-+    [resource.data, listedRules, rules.data, names, providerNames, t, lang]
++    [scopedFlows, listedRules, rules.data, names, providerNames, t, lang]
 +  );
 +
 +  const facets = useMemo(() => buildFacets(allRows, sidebarMode), [allRows, sidebarMode]);
@@ -1176,7 +1427,7 @@ index 00000000..ea5d8e41
 +  }, [allRows]);
 +
 +  const filteredRows = useMemo(() => {
-+    const needle = search.trim().toLowerCase();
++    const needle = deferredSearch.trim().toLowerCase();
 +    return allRows.filter(row => {
 +      if (activeFacet) {
 +        const key = sidebarMode === 'client' ? row.clientGroup : row.hostGroup;
@@ -1195,7 +1446,16 @@ index 00000000..ea5d8e41
 +      if (needle && !row.searchHaystack.includes(needle)) return false;
 +      return true;
 +    });
-+  }, [allRows, activeFacet, sidebarMode, stateBucket, protoBucket, search]);
++  }, [allRows, activeFacet, sidebarMode, stateBucket, protoBucket, deferredSearch]);
++
++  // Compute virtualized slice (renders only visible rows + overscan buffer)
++  const totalCount = filteredRows.length;
++  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
++  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2;
++  const endIndex = Math.min(totalCount, startIndex + visibleCount);
++  const visibleRows = useMemo(() => filteredRows.slice(startIndex, endIndex), [filteredRows, startIndex, endIndex]);
++  const topPad = startIndex * ROW_HEIGHT;
++  const bottomPad = Math.max(0, (totalCount - endIndex) * ROW_HEIGHT);
 +
 +  const selectRow = useCallback(
 +    (id: string | null) => {
@@ -1213,6 +1473,32 @@ index 00000000..ea5d8e41
 +    [allRows, selectedId]
 +  );
 +
++  const pinLabel = useMemo(
++    () =>
++      pinnedPath
++        ? t('flow.mapFilter', {
++            label: pinnedLabel(pinnedPath, listedRules?.rules ?? [], names, name => (name === null ? t('ui.unknown') : outboundLabel(name, t)))
++          })
++        : null,
++    [pinnedPath, listedRules, names, t]
++  );
++
++  const coverage = useMemo(
++    () => (resource.data ? coverageView(resource.data, t, lang) : null),
++    [resource.data, t, lang]
++  );
++
++  const modeBadge = useMemo(() => {
++    if (appliedMode.mode === 'global') {
++      const target = appliedMode.target ? ` · ${outboundLabel(appliedMode.target, t)}` : '';
++      return {mode: 'global' as const, label: `${t('req.modeGlobal')}${target}`};
++    }
++    if (appliedMode.mode === 'direct') {
++      return {mode: 'direct' as const, label: t('req.modeDirect')};
++    }
++    return {mode: 'rule' as const, label: t('req.modeRule')};
++  }, [appliedMode, t]);
++
 +  const handleClear = useCallback(async () => {
 +    setClearing(true);
 +    try {
@@ -1229,13 +1515,31 @@ index 00000000..ea5d8e41
 +  }, [resource, selectRow, t]);
 +
 +  const handleExportCsv = useCallback(() => {
-+    const header = csvLine(['ID', 'Time', 'State', 'Method', 'Client', 'Target', 'RuleKind', 'Rule', 'Outbound', 'UploadBytes', 'DownloadBytes', 'DurationMs', 'DialMs', 'RemoteIP', 'Error']);
++    const header = csvLine([
++      'ID',
++      'Time',
++      'State',
++      'Method',
++      'Status',
++      'Client',
++      'Target',
++      'RuleKind',
++      'Rule',
++      'Outbound',
++      'UploadBytes',
++      'DownloadBytes',
++      'DurationMs',
++      'DialMs',
++      'RemoteIP',
++      'Error'
++    ]);
 +    const lines = filteredRows.map(r =>
 +      csvLine([
 +        r.seq,
 +        r.startedAtText,
 +        r.state,
 +        r.protocol,
++        r.httpStatus ?? '',
 +        r.clientDisplay,
 +        r.dst,
 +        r.ruleBadge.kind,
@@ -1252,19 +1556,56 @@ index 00000000..ea5d8e41
 +    downloadFile(exportName('lemonvpn-requests', 'csv'), [header, ...lines].join('\r\n'), 'text/csv;charset=utf-8');
 +  }, [filteredRows]);
 +
++  const handleCopyJson = useCallback(() => {
++    if (!selectedRow) return;
++    const payload = {
++      id: selectedRow.id,
++      seq: selectedRow.seq,
++      state: selectedRow.state,
++      protocol: selectedRow.protocol,
++      via: selectedRow.via,
++      http_method: selectedRow.httpMethod,
++      http_status: selectedRow.httpStatus,
++      client: selectedRow.clientDisplay,
++      src: selectedRow.src,
++      dst: selectedRow.dst,
++      domain: selectedRow.domain,
++      outbound: selectedRow.outbound,
++      chain: selectedRow.chainText,
++      rule: selectedRow.ruleBadge.raw,
++      remote_ip: selectedRow.remoteIp,
++      relay_endpoint: selectedRow.relayEndpoint,
++      upload_bytes: selectedRow.uploadBytes,
++      download_bytes: selectedRow.downloadBytes,
++      decision_ms: selectedRow.decisionMs,
++      dial_ms: selectedRow.dialMs,
++      duration_ms: selectedRow.durationMs,
++      error: selectedRow.error,
++      failure_stage: selectedRow.failureStage,
++      dns_records: flowDetail?.dns_records ?? [],
++      http_preview: flowDetail?.http_preview ?? null
++    };
++    void copy(JSON.stringify(payload, null, 2));
++    toast('info', t('req.copiedJson'));
++  }, [copy, flowDetail, selectedRow, t]);
++
 +  const handleSidebarMode = (mode: string) => {
 +    setSidebarMode(mode === 'host' ? 'host' : 'client');
 +    setSelectedFacet(null);
++    if (tableWrapRef.current) tableWrapRef.current.scrollTop = 0;
++    setScrollTop(0);
 +  };
 +
 +  const recordingHref = resources?.runtime_settings.available ? recordingSettingsHref : null;
++  const httpPreview = flowDetail?.http_preview ?? null;
++  const dnsRecords = flowDetail?.dns_records ?? [];
 +
 +  return (
 +    <div className="rp-col">
 +      <ErrorMessage error={resource.error} onRetry={resource.refetch} />
 +
 +      <div className="rp-req-workbench">
-+        {/* Left Sidebar: Group by Client (Process / LAN IP) or Hostname */}
++        {/* Left Sidebar: Group by Client (Process / LAN Device) or Hostname */}
 +        <aside className="rp-req-sidebar" aria-label={t('req.sidebarLabel')}>
 +          <div className="rp-req-sidebar-head">
 +            <Segmented
@@ -1307,9 +1648,12 @@ index 00000000..ea5d8e41
 +          </div>
 +        </aside>
 +
-+        {/* Right Main Stream + Bottom Inspector */}
-+        <section className="rp-req-main" aria-label={t('activity.requestsTab')}>
++        {/* Right Main Stream + Bottom 4-Tab Inspector */}
++        <section className="rp-req-main" aria-label={t('nav.flows')}>
 +          <div className="rp-req-toolbar">
++            <span className="rp-req-mode-badge" data-mode={modeBadge.mode}>
++              {modeBadge.label}
++            </span>
 +            <TextField
 +              search
 +              label={t('ui.filter')}
@@ -1351,6 +1695,11 @@ index 00000000..ea5d8e41
 +                </button>
 +              ))}
 +            </div>
++            {pinLabel && (
++              <Button small quiet onPress={() => go(routeName, within(query, {path: null}))}>
++                {pinLabel} ×
++              </Button>
++            )}
 +            {connectionFilter && (
 +              <Button
 +                small
@@ -1362,6 +1711,7 @@ index 00000000..ea5d8e41
 +                {t('flow.clearConnectionFilter')}
 +              </Button>
 +            )}
++            {coverage && <Coverage view={coverage} />}
 +            <span className="rp-grow" />
 +            <Button small secondary={paused} onPress={() => setPaused(p => !p)}>
 +              {paused ? t('req.resume') : t('req.pause')}
@@ -1380,7 +1730,11 @@ index 00000000..ea5d8e41
 +            )}
 +          </div>
 +
-+          <div className="rp-req-table-wrap">
++          <div
++            ref={tableWrapRef}
++            className="rp-req-table-wrap"
++            onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
++          >
 +            {resource.loading && !resource.data ? (
 +              <div style={{padding: 16}}>
 +                <SkeletonBody shape="rows" count={8} label={t('req.loading')} />
@@ -1398,8 +1752,8 @@ index 00000000..ea5d8e41
 +                    <th style={{width: 78}}>{t('req.colTime')}</th>
 +                    <th style={{width: '15%'}}>{t('req.colClient')}</th>
 +                    <th style={{width: '21%'}}>{t('ui.target')}</th>
-+                    <th style={{width: '21%'}}>{t('ui.rule')}</th>
-+                    <th style={{width: '15%'}}>{t('req.colPolicy')}</th>
++                    <th style={{width: '20%'}}>{t('ui.rule')}</th>
++                    <th style={{width: '14%'}}>{t('req.colPolicy')}</th>
 +                    <th className="num" style={{width: 68}}>
 +                      {t('req.colUp')}
 +                    </th>
@@ -1409,11 +1763,16 @@ index 00000000..ea5d8e41
 +                    <th className="num" style={{width: 64}}>
 +                      {t('req.colDuration')}
 +                    </th>
-+                    <th style={{width: 66}}>{t('req.colMethod')}</th>
++                    <th style={{width: 82}}>{t('req.colMethod')}</th>
 +                  </tr>
 +                </thead>
 +                <tbody>
-+                  {filteredRows.map(row => {
++                  {topPad > 0 && (
++                    <tr className="rp-req-spacer" aria-hidden="true">
++                      <td colSpan={11} style={{height: topPad}} />
++                    </tr>
++                  )}
++                  {visibleRows.map(row => {
 +                    const isSelected = row.id === selectedRow?.id;
 +                    return (
 +                      <tr
@@ -1439,6 +1798,11 @@ index 00000000..ea5d8e41
 +                              {row.ruleBadge.kind}
 +                            </span>
 +                            {row.ruleBadge.detail && <span className="rp-req-rule-val">{row.ruleBadge.detail}</span>}
++                            {row.recomputed && (
++                              <span className="rp-req-recomputed" title={t('rule.sourceHelp.recomputed')}>
++                                {t('req.recomputed')}
++                              </span>
++                            )}
 +                          </span>
 +                        </td>
 +                        <td title={row.chainText ?? row.policyText}>
@@ -1451,16 +1815,26 @@ index 00000000..ea5d8e41
 +                          <span className="rp-req-proto" data-proto={row.protocol}>
 +                            {row.protocol}
 +                          </span>
++                          {row.httpStatus !== null && (
++                            <span className="rp-req-status-code" data-code={httpStatusGroup(row.httpStatus)}>
++                              {row.httpStatus}
++                            </span>
++                          )}
 +                        </td>
 +                      </tr>
 +                    );
 +                  })}
++                  {bottomPad > 0 && (
++                    <tr className="rp-req-spacer" aria-hidden="true">
++                      <td colSpan={11} style={{height: bottomPad}} />
++                    </tr>
++                  )}
 +                </tbody>
 +              </table>
 +            )}
 +          </div>
 +
-+          {/* Bottom Surge-Style Detail Inspector */}
++          {/* Bottom Surge-Style 4-Tab Detail Inspector */}
 +          {selectedRow && (
 +            <div className="rp-req-inspector" role="region" aria-label={t('req.inspectorLabel')}>
 +              <div className="rp-req-inspector-head">
@@ -1470,6 +1844,11 @@ index 00000000..ea5d8e41
 +                    <span className="rp-req-proto" data-proto={selectedRow.protocol}>
 +                      {selectedRow.protocol}
 +                    </span>
++                    {selectedRow.httpStatus !== null && (
++                      <span className="rp-req-status-code" data-code={httpStatusGroup(selectedRow.httpStatus)}>
++                        {selectedRow.httpStatus}
++                      </span>
++                    )}
 +                    <span className="rp-req-inspector-dst">{selectedRow.dst}</span>
 +                  </div>
 +                </div>
@@ -1478,6 +1857,11 @@ index 00000000..ea5d8e41
 +                    <Button small onPress={() => quickRule.open(selectedRow.seed)}>
 +                      {t('rule.add')}
 +                    </Button>
++                  )}
++                  {selectedRow.domain && (
++                    <Link appearance="button" small quiet href={href('dns', {tab: 'lanDirect'})}>
++                      {t('req.addLanDirect')}
++                    </Link>
 +                  )}
 +                  {(selectedRow.domain || selectedRow.remoteIp) && (
 +                    <Link
@@ -1497,7 +1881,13 @@ index 00000000..ea5d8e41
 +                      {t('flow.viewConnection')}
 +                    </Link>
 +                  )}
-+                  <Badge tone={selectedRow.failed ? 'negative' : selectedRow.tone === 'warn' ? 'warn' : undefined}>{selectedRow.stateLabel}</Badge>
++                  <Button small quiet onPress={handleCopyJson}>
++                    <Copy />
++                    {t('req.copyJson')}
++                  </Button>
++                  <Badge tone={selectedRow.failed ? 'negative' : selectedRow.tone === 'warn' ? 'warn' : undefined}>
++                    {selectedRow.stateLabel}
++                  </Badge>
 +                  <Button small quiet onPress={() => selectRow(null)}>
 +                    {t('ui.close')}
 +                  </Button>
@@ -1508,20 +1898,27 @@ index 00000000..ea5d8e41
 +                <Segmented
 +                  label={t('req.inspectorLabel')}
 +                  value={inspectorTab}
-+                  onChange={v => setInspectorTab(v === 'timing' ? 'timing' : 'general')}
++                  onChange={v => {
++                    if (v === 'timing' || v === 'dns' || v === 'http') setInspectorTab(v);
++                    else setInspectorTab('general');
++                  }}
 +                  items={[
 +                    ['general', t('req.tabGeneral')],
-+                    ['timing', t('req.tabTiming')]
++                    ['timing', t('req.tabTiming')],
++                    ['dns', t('req.tabDns')],
++                    ['http', t('req.tabHttp')]
 +                  ]}
 +                />
 +              </div>
 +
-+              {inspectorTab === 'general' ? (
++              {inspectorTab === 'general' && (
 +                <div className="rp-req-cards">
 +                  <div className="rp-req-card">
 +                    <span className="rp-req-card-title">{t('req.cardProtocolClient')}</span>
 +                    <span className="rp-req-card-line">
-+                      {selectedRow.httpMethod ? `${selectedRow.httpMethod} (${selectedRow.via})` : `${selectedRow.protocol} (${selectedRow.via})`}
++                      {selectedRow.httpMethod
++                        ? `${selectedRow.httpMethod} (${selectedRow.via})`
++                        : `${selectedRow.protocol} (${selectedRow.via})`}
 +                    </span>
 +                    <TextTooltip className="rp-req-card-muted" text={selectedRow.processPath ?? selectedRow.src}>
 +                      {selectedRow.pid ? `PID ${selectedRow.pid} · ${selectedRow.processPath ?? selectedRow.src}` : selectedRow.src}
@@ -1564,7 +1961,9 @@ index 00000000..ea5d8e41
 +                    </span>
 +                  </div>
 +                </div>
-+              ) : (
++              )}
++
++              {inspectorTab === 'timing' && (
 +                <>
 +                  {selectedRow.failed && (
 +                    <div className="rp-req-error-box">
@@ -1611,6 +2010,107 @@ index 00000000..ea5d8e41
 +                    </div>
 +                  </div>
 +                </>
++              )}
++
++              {inspectorTab === 'dns' && (
++                flowDetailResource.loading && !flowDetail ? (
++                  <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
++                ) : dnsRecords.length === 0 ? (
++                  <div className="rp-req-note-box">
++                    <span className="rp-req-card-muted">{t('req.dnsEmpty')}</span>
++                  </div>
++                ) : (
++                  <div className="rp-req-dns-list">
++                    {dnsRecords.map(rec => (
++                      <div key={`${rec.seq}-${rec.qtype}`} className="rp-req-card">
++                        <span className="rp-req-card-title">
++                          {rec.qtype} · {rec.status} · {rec.elapsed_ms} ms
++                          {rec.cached ? ` · ${t('req.dnsCached')}` : ''}
++                        </span>
++                        <span className="rp-req-card-muted">{rec.upstream ?? '—'}</span>
++                        {rec.answers.length === 0 ? (
++                          <span className="rp-req-card-muted">{t('req.dnsNoAnswers')}</span>
++                        ) : (
++                          <div className="rp-req-kv-list">
++                            {rec.answers.map((ans, idx) => (
++                              <div key={idx} className="rp-req-kv-row">
++                                <span className="rp-req-kv-k">
++                                  {ans.type} ({ans.ttl}s)
++                                </span>
++                                <span className="rp-req-kv-v">{ans.data}</span>
++                              </div>
++                            ))}
++                          </div>
++                        )}
++                      </div>
++                    ))}
++                  </div>
++                )
++              )}
++
++              {inspectorTab === 'http' && (
++                flowDetailResource.loading && !flowDetail ? (
++                  <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
++                ) : httpPreview ? (
++                  <>
++                    <div className="rp-req-http-grid">
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">{t('req.httpRequestSection')}</span>
++                        <span className="rp-req-card-line">
++                          {selectedRow.httpMethod ?? 'HTTP'} {httpPreview.request_url ?? selectedRow.dst}
++                        </span>
++                        <div className="rp-req-kv-list">
++                          {httpPreview.request_headers.map(([k, v], idx) => (
++                            <div key={idx} className="rp-req-kv-row">
++                              <span className="rp-req-kv-k">{k}</span>
++                              <span className="rp-req-kv-v">{v}</span>
++                            </div>
++                          ))}
++                        </div>
++                      </div>
++
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">{t('req.httpResponseSection')}</span>
++                        <span className="rp-req-card-line">{httpPreview.status_line ?? '—'}</span>
++                        <div className="rp-req-kv-list">
++                          {httpPreview.response_headers.map(([k, v], idx) => (
++                            <div key={idx} className="rp-req-kv-row">
++                              <span className="rp-req-kv-k">{k}</span>
++                              <span className="rp-req-kv-v">{v}</span>
++                            </div>
++                          ))}
++                        </div>
++                      </div>
++                    </div>
++                    <span className="rp-req-card-muted">{t('req.httpHeadersRedacted')}</span>
++                    {(httpPreview.response_body_preview || httpPreview.response_body_binary) && (
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">
++                          {t('req.httpBodyLabel')}
++                          {httpPreview.response_body_truncated
++                            ? ` · ${t('req.httpBodyTruncated', {bytes: httpPreview.response_body_bytes})}`
++                            : ''}
++                        </span>
++                        {httpPreview.response_body_binary ? (
++                          <span className="rp-req-card-muted">
++                            {t('req.httpBodyBinary', {bytes: httpPreview.response_body_bytes})}
++                          </span>
++                        ) : (
++                          <pre className="rp-req-pre">{httpPreview.response_body_preview}</pre>
++                        )}
++                      </div>
++                    )}
++                  </>
++                ) : (
++                  <div className="rp-req-note-box">
++                    <span className="rp-req-note-title">
++                      {selectedRow.protocol === 'HTTPS' ? t('req.httpEncryptedTitle') : t('req.httpNoPayloadTitle')}
++                    </span>
++                    <span className="rp-req-card-muted">
++                      {selectedRow.protocol === 'HTTPS' ? t('req.httpEncryptedHint') : t('req.httpNoPayloadHint')}
++                    </span>
++                  </div>
++                )
 +              )}
 +            </div>
 +          )}

@@ -361,9 +361,12 @@ fn handle_inner(
     state::add_upload(request.len() as u64);
     if let Some(flow) = &flow {
         flow.add_initial_upload(request.len() as u64);
+        let cleaned_req = String::from_utf8_lossy(&request);
+        flow.record_http_request(&target, &version, &cleaned_req);
     }
+    let response_tap = flow.as_ref().and_then(|f| f.response_tap());
 
-    proxy::tunnel(client, upstream, flow, &decision, (&host, port), stop)
+    proxy::tunnel_with_tap(client, upstream, flow, &decision, (&host, port), stop, response_tap)
 }
 
 /// A target is a domain only when it is not already an IP literal; the flow

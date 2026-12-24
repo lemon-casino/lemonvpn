@@ -810,6 +810,47 @@ fn answers_json(answers: &[Answer]) -> String {
         .join(",")
 }
 
+pub(crate) fn latest_for_domain(domain: &str) -> serde_json::Value {
+    let target = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    if target.is_empty() {
+        return serde_json::json!([]);
+    }
+    let resolver = store();
+    let items: Vec<serde_json::Value> = resolver
+        .log
+        .iter()
+        .rev()
+        .filter(|record| record.domain == target)
+        .take(6)
+        .map(|record| {
+            let answers: Vec<serde_json::Value> = record
+                .answers
+                .iter()
+                .map(|a| {
+                    serde_json::json!({
+                        "name": a.name,
+                        "type": a.kind,
+                        "ttl": a.ttl,
+                        "data": a.data,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "seq": record.seq,
+                "at": state::iso8601(record.at),
+                "qtype": record.kind,
+                "status": record.status,
+                "cached": record.cached,
+                "upstream": record.upstream,
+                "elapsed_ms": record.elapsed_ms,
+                "route": record.route,
+                "answers": answers,
+            })
+        })
+        .collect();
+    serde_json::Value::Array(items)
+}
+
 pub fn log_json(query: &str) -> Result<String, (u16, &'static str, String)> {
     crate::control::record_demand("record_dns_log");
     let limit = limit_param(query, 100, MAX_PAGE)?;

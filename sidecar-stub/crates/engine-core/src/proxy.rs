@@ -404,7 +404,20 @@ pub fn tunnel(
     inbound_stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> io::Result<()> {
     let peer = client.peer_addr().ok();
-    tunnel_with_peer(client, upstream, peer, flow, decision, target, inbound_stop)
+    tunnel_with_peer_and_tap(client, upstream, peer, flow, decision, target, inbound_stop, None)
+}
+
+pub(crate) fn tunnel_with_tap(
+    client: TcpStream,
+    upstream: TcpStream,
+    flow: Option<flows::Guard>,
+    decision: &config::Decision,
+    target: (&str, u16),
+    inbound_stop: Option<&std::sync::atomic::AtomicBool>,
+    response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
+) -> io::Result<()> {
+    let peer = client.peer_addr().ok();
+    tunnel_with_peer_and_tap(client, upstream, peer, flow, decision, target, inbound_stop, response_tap)
 }
 
 pub(crate) fn tunnel_with_peer(
@@ -415,6 +428,20 @@ pub(crate) fn tunnel_with_peer(
     decision: &config::Decision,
     target: (&str, u16),
     inbound_stop: Option<&std::sync::atomic::AtomicBool>,
+) -> io::Result<()> {
+    tunnel_with_peer_and_tap(client, upstream, peer, flow, decision, target, inbound_stop, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tunnel_with_peer_and_tap(
+    client: TcpStream,
+    upstream: TcpStream,
+    peer: Option<SocketAddr>,
+    flow: Option<flows::Guard>,
+    decision: &config::Decision,
+    target: (&str, u16),
+    inbound_stop: Option<&std::sync::atomic::AtomicBool>,
+    response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
 ) -> io::Result<()> {
     let mut flow = flow;
     let flow_id = flow.as_ref().map(|flow| flow.id().to_owned()).unwrap_or_default();
@@ -473,6 +500,7 @@ pub(crate) fn tunnel_with_peer(
         upload: true,
         relay: Arc::clone(&relay),
         feedback: None,
+        response_tap: None,
     };
     let mut upstream_write = RelayWriter {
         inner: upstream.try_clone()?,
@@ -509,6 +537,7 @@ pub(crate) fn tunnel_with_peer(
         upload: false,
         relay: Arc::clone(&relay),
         feedback: feedback.clone(),
+        response_tap: response_tap.clone(),
     };
     let mut client_write = RelayWriter {
         inner: client,
@@ -517,6 +546,11 @@ pub(crate) fn tunnel_with_peer(
         stall: None,
     };
     let download = io::copy(&mut upstream_read, &mut client_write);
+    if let Some(tap) = &response_tap {
+        if let Ok(mut guard) = tap.lock() {
+            guard.finalize();
+        }
+    }
     let download_error = download.as_ref().err().map(|e| format!("{:?}", e.kind())).unwrap_or_default();
     let cancelled = relay.external_stop();
     // Preserve the health signal for a clean upstream EOF before a response
@@ -896,6 +930,7 @@ struct Counted {
     upload: bool,
     relay: Arc<RelayState>,
     feedback: Option<Feedback>,
+    response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
 }
 #[derive(Clone)]
 enum Feedback {
@@ -964,6 +999,13 @@ impl Read for Counted {
                     outbound.upload(count as u64);
                 } else {
                     outbound.download(count as u64);
+                }
+            }
+            if !self.upload {
+                if let Some(tap) = &self.response_tap {
+                    if let Ok(mut guard) = tap.try_lock() {
+                        guard.push(&buf[..count]);
+                    }
                 }
             }
         }
