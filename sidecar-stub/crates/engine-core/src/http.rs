@@ -228,6 +228,9 @@ fn handle_inner(
         let flow = peer.map(|peer| {
             let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
             guard.set_inbound("http-connect", Some("CONNECT"), Some(decision_ms));
+            if lan {
+                guard.mark_lan();
+            }
             guard
         });
         let dial_started = std::time::Instant::now();
@@ -263,6 +266,9 @@ fn handle_inner(
         );
         client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")?;
         client.flush()?;
+        if !lan && port == 443 && domain.is_some() && crate::mitm::should_intercept(&host) {
+            return crate::mitm::relay_tls_http(client, upstream, peer, flow, &decision, &host, port, stop);
+        }
         return proxy::tunnel(client, upstream, flow, &decision, (&host, port), stop);
     }
 
@@ -294,6 +300,9 @@ fn handle_inner(
     let flow = peer.map(|peer| {
         let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
         guard.set_inbound("http-forward", Some(&method), Some(decision_ms));
+        if lan {
+            guard.mark_lan();
+        }
         guard
     });
     let dial_started = std::time::Instant::now();
@@ -328,29 +337,9 @@ fn handle_inner(
         Some(logs::fields(&[("via", "http-forward")])),
     );
 
-    // Origin-form for the upstream; everything after the request line is
-    // forwarded untouched, including the body still sitting in the socket.
-    let rewritten = format!("{method} {path} {version}\r\n");
-    // Never forward LAN proxy credentials to the destination server.
-    let cleaned = text
-        .split("\r\n")
-        .skip(1)
-        .filter(|line| {
-            !line.split_once(':').is_some_and(|(name, _)| {
-                name.eq_ignore_ascii_case("Proxy-Authorization")
-                    || name.eq_ignore_ascii_case("Proxy-Connection")
-            })
-        })
-        .collect::<Vec<_>>()
-        .join("\r\n");
-    let rest = if lan {
-        cleaned.as_bytes()
-    } else {
-        &headers[line_end + 2..]
-    };
-    let mut request = Vec::with_capacity(rewritten.len() + rest.len());
-    request.extend_from_slice(rewritten.as_bytes());
-    request.extend_from_slice(rest);
+    // read_headers leaves the entire body in the socket.
+    let mut request = format!("{method} {path} {version}\r\n").into_bytes();
+    append_origin_headers(&mut request, &headers[line_end + 2..]);
 
     let mut upstream_write = upstream.try_clone()?;
     upstream_write.write_all(&request)?;
@@ -361,12 +350,30 @@ fn handle_inner(
     state::add_upload(request.len() as u64);
     if let Some(flow) = &flow {
         flow.add_initial_upload(request.len() as u64);
-        let cleaned_req = String::from_utf8_lossy(&request);
-        flow.record_http_request(&target, &version, &cleaned_req);
+        if !lan {
+            let cleaned_req = String::from_utf8_lossy(&request);
+            flow.record_http_request(&target, &version, &cleaned_req);
+        }
     }
-    let response_tap = flow.as_ref().and_then(|f| f.response_tap());
+    let response_tap = flow.as_ref().filter(|_| !lan).and_then(|f| f.response_tap());
 
     proxy::tunnel_with_tap(client, upstream, flow, &decision, (&host, port), stop, response_tap)
+}
+
+/// Proxy credentials are hop-specific on both listeners. Preserve the bytes of
+/// the origin's own fields (including Authorization and non-UTF8 values).
+fn append_origin_headers(out: &mut Vec<u8>, headers: &[u8]) {
+    let mut skip = false;
+    for line in headers.split_inclusive(|b| *b == b'\n') {
+        if !matches!(line.first(), Some(b' ' | b'\t')) {
+            let name = line.split(|b| *b == b':').next().unwrap_or_default().trim_ascii();
+            skip = name.eq_ignore_ascii_case(b"Proxy-Authorization")
+                || name.eq_ignore_ascii_case(b"Proxy-Connection");
+        }
+        if !skip {
+            out.extend_from_slice(line);
+        }
+    }
 }
 
 /// A target is a domain only when it is not already an IP literal; the flow
@@ -458,12 +465,12 @@ fn split_absolute(target: &str) -> Option<(String, u16, String)> {
     let rest = target
         .strip_prefix("http://")
         .or_else(|| target.strip_prefix("HTTP://"))?;
-    let (authority, path) = match rest.find('/') {
-        Some(index) => (&rest[..index], &rest[index..]),
-        None => (rest, "/"),
-    };
+    // Never let a query or fragment become a routing key, flow host or log field.
+    let rest = rest.split('#').next()?;
+    let (authority, suffix) = rest.split_at(rest.find(['/', '?']).unwrap_or(rest.len()));
+    let path = if suffix.starts_with('/') { suffix.to_owned() } else { format!("/{suffix}") };
     let (host, port) = proxy::parse_authority(authority, 80)?;
-    Some((host, port, path.to_string()))
+    Some((host, port, path))
 }
 
 /// Health carries the process identity so the shell can tell its own engine
@@ -526,8 +533,15 @@ pub(crate) fn respond_with(
         502 => "Bad Gateway",
         _ => "Error",
     };
+    let default_type = if extra.lines().any(|line| {
+        line.split_once(':').is_some_and(|(key, _)| key.eq_ignore_ascii_case("content-type"))
+    }) {
+        ""
+    } else {
+        "Content-Type: application/json\r\n"
+    };
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\n{default_type}Content-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
         body.len()
     );
     client.write_all(response.as_bytes())?;
@@ -537,6 +551,16 @@ pub(crate) fn respond_with(
 #[cfg(test)]
 mod tests {
     use super::{cors_headers, path_of, split_absolute};
+
+    #[test]
+    fn proxy_credentials_never_reach_origin_headers() {
+        let mut header = Vec::new();
+        super::append_origin_headers(
+            &mut header,
+            b"pROXY-authorization: test\r\n folded\r\nAuthorization: keep\r\nX-Test: \xff\r\nProxy-Connection: close\r\n\r\n",
+        );
+        assert_eq!(header, b"Authorization: keep\r\nX-Test: \xff\r\n\r\n");
+    }
 
     #[test]
     fn health_path_is_recognised_in_both_forms() {
@@ -559,6 +583,11 @@ mod tests {
         );
         assert_eq!(split_absolute("/relative"), None);
         assert_eq!(split_absolute("https://example.com/"), None);
+        assert_eq!(
+            split_absolute("http://example.test?token=test#fragment"),
+            Some(("example.test".into(), 80, "/?token=test".into()))
+        );
+        assert!(split_absolute("http://user:pwd@example.test/").is_none());
     }
 
     #[test]

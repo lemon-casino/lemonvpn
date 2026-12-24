@@ -129,6 +129,12 @@ pub fn start_resume(client: &mut TcpStream, cors: &str) -> io::Result<()> {
 // ---------- runtime setting overrides ----------
 
 static SETTINGS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+// A rapid off/on cycle must not revive observers created before recording stopped.
+static FLOW_RECORDING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn flow_recording_epoch() -> u64 {
+    FLOW_RECORDING_EPOCH.load(Ordering::Acquire)
+}
 
 fn settings() -> MutexGuard<'static, HashMap<String, String>> {
     SETTINGS
@@ -307,7 +313,13 @@ pub fn patch_settings(client: &mut TcpStream, cors: &str, body: &str) -> io::Res
             return fail(client, cors, 422, "invalid_geodata_settings", &message);
         }
     }
-    settings().extend(next);
+    {
+        let mut current = settings();
+        if next.get("record_flows").is_some_and(|v| v == "off") {
+            FLOW_RECORDING_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        current.extend(next);
+    }
     crate::dns::apply_runtime_limits();
     crate::flows::apply_runtime_limits();
     crate::events::runtime_changed();

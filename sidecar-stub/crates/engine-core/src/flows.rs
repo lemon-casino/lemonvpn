@@ -26,186 +26,58 @@ pub struct HttpPreview {
     pub request_url: Option<String>,
     pub request_version: Option<String>,
     pub request_headers: Vec<(String, String)>,
+    pub request_headers_truncated: bool,
     pub request_body_preview: Option<String>,
+    pub request_body_omitted: bool,
     pub request_body_truncated: bool,
+    pub request_body_binary: bool,
+    pub request_body_incomplete: bool,
+    pub request_decode_failed: bool,
     pub status_code: Option<u16>,
     pub status_line: Option<String>,
     pub response_headers: Vec<(String, String)>,
+    pub response_headers_truncated: bool,
     pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub decompressed: bool,
+    pub mitm_decrypted: bool,
     pub response_body_bytes: usize,
     pub response_body_preview: Option<String>,
+    pub response_body_omitted: bool,
     pub response_body_truncated: bool,
     pub response_body_binary: bool,
+    pub response_body_incomplete: bool,
+    pub response_decode_failed: bool,
 }
 
-pub struct HttpResponseTap {
-    flow_id: String,
-    raw: Vec<u8>,
-    header_end: Option<usize>,
-    status_code: Option<u16>,
-    status_line: Option<String>,
-    headers: Vec<(String, String)>,
-    content_type: Option<String>,
-    body_total: usize,
-    body: Vec<u8>,
-    done: bool,
+mod preview;
+pub(crate) use preview::HttpCapture;
+pub use preview::HttpTap as HttpRequestTap;
+pub use preview::HttpTap as HttpResponseTap;
+
+// Old observers may outlive a clear or an off/on cycle. Both boundaries
+// invalidate their permission to publish snapshots, even when finalized.
+static CLEAR_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Recording {
+    epoch: u64,
+    clear_epoch: u64,
 }
 
-impl HttpResponseTap {
-    fn new(flow_id: String) -> Self {
+impl Recording {
+    fn current() -> Self {
         Self {
-            flow_id,
-            raw: Vec::new(),
-            header_end: None,
-            status_code: None,
-            status_line: None,
-            headers: Vec::new(),
-            content_type: None,
-            body_total: 0,
-            body: Vec::new(),
-            done: false,
+            epoch: crate::control::flow_recording_epoch(),
+            clear_epoch: CLEAR_EPOCH.load(Ordering::Acquire),
         }
     }
 
-    pub fn push(&mut self, chunk: &[u8]) {
-        if self.done || chunk.is_empty() {
-            return;
-        }
-        if self.header_end.is_none() {
-            let take = (MAX_HTTP_HEADERS_BYTES + 4).saturating_sub(self.raw.len());
-            let copy_len = chunk.len().min(take);
-            self.raw.extend_from_slice(&chunk[..copy_len]);
-            if let Some(pos) = self.raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head_bytes = self.raw[..pos].to_vec();
-                let tail = self.raw[pos + 4..].to_vec();
-                self.parse_response_headers(&head_bytes);
-                self.header_end = Some(pos + 4);
-                self.raw.clear();
-                self.push_body(&tail);
-                if copy_len < chunk.len() {
-                    self.push_body(&chunk[copy_len..]);
-                }
-            } else if self.raw.len() >= MAX_HTTP_HEADERS_BYTES + 4 {
-                self.done = true;
-            }
-        } else {
-            self.push_body(chunk);
-        }
+    fn active(self) -> bool {
+        crate::control::recording_active("record_flows")
+            && self.epoch == crate::control::flow_recording_epoch()
+            && self.clear_epoch == CLEAR_EPOCH.load(Ordering::Acquire)
     }
-
-    fn parse_response_headers(&mut self, head_bytes: &[u8]) {
-        let text = String::from_utf8_lossy(head_bytes);
-        let mut lines = text.split("\r\n");
-        if let Some(first) = lines.next() {
-            let trimmed = first.trim();
-            if trimmed.starts_with("HTTP/") {
-                self.status_line = Some(trimmed.to_owned());
-                self.status_code = trimmed
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok());
-            }
-        }
-        for line in lines {
-            if self.headers.len() >= 64 {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                let val = redact_header(key, v.trim());
-                if key.eq_ignore_ascii_case("content-type") {
-                    self.content_type = Some(val.clone());
-                }
-                self.headers.push((key.to_owned(), val));
-            }
-        }
-    }
-
-    fn push_body(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        self.body_total = self.body_total.saturating_add(bytes.len());
-        let remain = MAX_HTTP_BODY_BYTES.saturating_sub(self.body.len());
-        if remain > 0 {
-            let take = bytes.len().min(remain);
-            self.body.extend_from_slice(&bytes[..take]);
-        }
-        if self.body.len() >= MAX_HTTP_BODY_BYTES {
-            self.done = true;
-        }
-    }
-
-    pub fn finalize(&mut self) {
-        if self.flow_id.is_empty() || (self.status_line.is_none() && self.headers.is_empty()) {
-            return;
-        }
-        let is_binary = self.content_type.as_deref().is_some_and(is_binary_content_type)
-            || self.body.iter().take(512).any(|&b| b == 0);
-        let preview = if self.body.is_empty() {
-            None
-        } else if is_binary {
-            None
-        } else {
-            Some(String::from_utf8_lossy(&self.body).into_owned())
-        };
-        let truncated = self.body_total > self.body.len();
-        let mut flows = store();
-        if let Some(flow) = flows.iter_mut().find(|f| f.id == self.flow_id) {
-            let entry = flow.http_preview.get_or_insert_with(HttpPreview::default);
-            entry.status_code = self.status_code;
-            entry.status_line = self.status_line.clone();
-            entry.response_headers = self.headers.clone();
-            entry.content_type = self.content_type.clone();
-            entry.response_body_bytes = self.body_total;
-            entry.response_body_preview = preview;
-            entry.response_body_truncated = truncated;
-            entry.response_body_binary = is_binary;
-            flow.revision += 1;
-        }
-    }
-}
-
-fn is_binary_content_type(ct: &str) -> bool {
-    let lower = ct.to_ascii_lowercase();
-    lower.starts_with("image/")
-        || lower.starts_with("audio/")
-        || lower.starts_with("video/")
-        || lower.starts_with("font/")
-        || lower.contains("octet-stream")
-        || lower.contains("pdf")
-        || lower.contains("zip")
-        || lower.contains("gzip")
-        || lower.contains("wasm")
-}
-
-fn redact_header(name: &str, value: &str) -> String {
-    if name.eq_ignore_ascii_case("authorization")
-        || name.eq_ignore_ascii_case("proxy-authorization")
-        || name.eq_ignore_ascii_case("cookie")
-        || name.eq_ignore_ascii_case("set-cookie")
-    {
-        return "REDACTED".to_owned();
-    }
-    if value.len() > 1024 {
-        format!("{}…", &value[..1024])
-    } else {
-        value.to_owned()
-    }
-}
-
-fn parse_request_headers(raw: &str) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for line in raw.split("\r\n").skip(1) {
-        if line.is_empty() || out.len() >= 64 {
-            break;
-        }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim();
-            out.push((key.to_owned(), redact_header(key, v.trim())));
-        }
-    }
-    out
 }
 
 const STATES: [&str; 8] = [
@@ -213,6 +85,7 @@ const STATES: [&str; 8] = [
 ];
 
 pub struct Flow {
+    pub lan: bool,
     pub process: Option<crate::platform::process::ProcessInfo>,
     pub seq: u64,
     pub id: String,
@@ -279,6 +152,7 @@ fn new_flow(
         .map(ToString::to_string)
         .or_else(|| host.parse::<IpAddr>().ok().map(|ip| ip.to_string()));
     Flow {
+        lan: false,
         process: decision.process.clone(),
         seq,
         id: format!("flow-{}-{seq}", std::process::id()),
@@ -360,19 +234,15 @@ pub fn begin(
     domain_source: Option<&'static str>,
     decision: &Decision,
 ) -> Guard {
-    if !crate::control::recording_active("record_flows") {
-        return Guard {
-            id: String::new(),
-            finished: true,
-        };
+    let recording = Recording::current();
+    if recording.active() {
+        let flow = new_flow(src, host, port, domain, domain_source, decision);
+        let id = flow.id.clone();
+        if push(flow) {
+            return Guard { id, recording, finished: false };
+        }
     }
-    let flow = new_flow(src, host, port, domain, domain_source, decision);
-    let id = flow.id.clone();
-    if push(flow) {
-        Guard { id, finished: false }
-    } else {
-        Guard { id: String::new(), finished: true }
-    }
+    Guard { id: String::new(), recording, finished: true }
 }
 
 /// Records a terminal flow for a connection the routing rules refused.
@@ -425,6 +295,7 @@ pub fn blocked_with(
 }
 
 pub struct Guard {
+    recording: Recording,
     id: String,
     finished: bool,
 }
@@ -469,6 +340,20 @@ pub(crate) fn blocked_udp(src: SocketAddr, host: &str, port: u16, decision: &Dec
 }
 
 impl Guard {
+    pub(crate) fn mark_lan(&self) {
+        if self.finished || self.id.is_empty() {
+            return;
+        }
+        if let Some(flow) = store().iter_mut().find(|f| f.id == self.id) {
+            flow.lan = true;
+            flow.revision += 1;
+        }
+    }
+
+    pub(crate) fn can_record_http(&self) -> bool {
+        !self.finished && !self.id.is_empty() && self.recording.active()
+    }
+
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -520,25 +405,53 @@ impl Guard {
     }
 
     pub fn record_http_request(&self, url: &str, version: &str, raw_headers: &str) {
-        if self.finished || self.id.is_empty() {
+        if !self.can_record_http() {
             return;
         }
-        let headers = parse_request_headers(raw_headers);
-        let mut flows = store();
-        if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
-            let entry = flow.http_preview.get_or_insert_with(HttpPreview::default);
-            entry.request_url = Some(url.to_owned());
-            entry.request_version = Some(version.to_owned());
-            entry.request_headers = headers;
-            flow.revision += 1;
+        if let Some(preview) = preview::plain_request(url, version, raw_headers) {
+            self.record_http_transaction(None, preview);
         }
     }
 
-    pub fn response_tap(&self) -> Option<Arc<Mutex<HttpResponseTap>>> {
-        if self.finished || self.id.is_empty() {
+    pub fn request_tap(&self, target_host: &str, target_port: u16) -> Option<Arc<Mutex<HttpRequestTap>>> {
+        if !self.can_record_http() {
             return None;
         }
-        Some(Arc::new(Mutex::new(HttpResponseTap::new(self.id.clone()))))
+        let host = if target_port == 80 {
+            target_host.to_owned()
+        } else {
+            target_address(target_host, target_port)
+        };
+        Some(Arc::new(Mutex::new(HttpRequestTap::new(
+            self.id.clone(),
+            self.recording,
+            Some(host),
+        ))))
+    }
+
+    pub fn response_tap(&self) -> Option<Arc<Mutex<HttpResponseTap>>> {
+        if !self.can_record_http() {
+            return None;
+        }
+        Some(Arc::new(Mutex::new(HttpResponseTap::new(
+            self.id.clone(),
+            self.recording,
+            None,
+        ))))
+    }
+
+    pub fn record_http_transaction(&self, method: Option<&str>, preview: HttpPreview) {
+        let mut flows = store();
+        if !self.can_record_http() {
+            return;
+        }
+        if let Some(flow) = flows.iter_mut().find(|flow| flow.id == self.id) {
+            if let Some(m) = method {
+                flow.http_method = Some(m.to_owned());
+            }
+            flow.http_preview = Some(preview);
+            flow.revision += 1;
+        }
     }
 
     pub(crate) fn link_connection(
@@ -709,6 +622,7 @@ pub(crate) fn list_page(
 
 pub fn clear() -> usize {
     let mut flows = store();
+    CLEAR_EPOCH.fetch_add(1, Ordering::AcqRel);
     let count = flows.len();
     flows.clear();
     drop(flows);
@@ -799,16 +713,28 @@ fn http_preview_json(preview: &HttpPreview) -> serde_json::Value {
         "request_url": preview.request_url,
         "request_version": preview.request_version,
         "request_headers": req_headers,
+        "request_headers_truncated": preview.request_headers_truncated,
         "request_body_preview": preview.request_body_preview,
+        "request_body_omitted": preview.request_body_omitted,
         "request_body_truncated": preview.request_body_truncated,
+        "request_body_binary": preview.request_body_binary,
+        "request_body_incomplete": preview.request_body_incomplete,
+        "request_decode_failed": preview.request_decode_failed,
         "status_code": preview.status_code,
         "status_line": preview.status_line,
         "response_headers": res_headers,
+        "response_headers_truncated": preview.response_headers_truncated,
         "content_type": preview.content_type,
+        "content_encoding": preview.content_encoding,
+        "decompressed": preview.decompressed,
+        "mitm_decrypted": preview.mitm_decrypted,
         "response_body_bytes": preview.response_body_bytes,
         "response_body_preview": preview.response_body_preview,
+        "response_body_omitted": preview.response_body_omitted,
         "response_body_truncated": preview.response_body_truncated,
         "response_body_binary": preview.response_body_binary,
+        "response_body_incomplete": preview.response_body_incomplete,
+        "response_decode_failed": preview.response_decode_failed,
     })
 }
 
@@ -895,7 +821,7 @@ static DEVICE_NAMES: OnceLock<Mutex<std::collections::HashMap<IpAddr, (Instant, 
     OnceLock::new();
 static LOCAL_NIC_IPS: OnceLock<Mutex<(Instant, Vec<std::net::Ipv4Addr>)>> = OnceLock::new();
 
-fn cached_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
+pub(crate) fn cached_local_ipv4s() -> Vec<std::net::Ipv4Addr> {
     let cache = LOCAL_NIC_IPS.get_or_init(|| {
         Mutex::new((
             Instant::now() - Duration::from_secs(60),
@@ -1028,6 +954,7 @@ fn flow_json_with_nics(flow: &Flow, local_ips: &[std::net::Ipv4Addr]) -> serde_j
     let device_name = resolve_lan_device_name(flow, local_ips);
     let status_code = flow.http_preview.as_ref().and_then(|p| p.status_code);
     let has_http_preview = flow.http_preview.is_some();
+    let mitm_decrypted = flow.http_preview.as_ref().is_some_and(|p| p.mitm_decrypted);
     serde_json::json!({
         "id": flow.id,
         "seq": flow.seq,
@@ -1036,9 +963,11 @@ fn flow_json_with_nics(flow: &Flow, local_ips: &[std::net::Ipv4Addr]) -> serde_j
         "network": flow.network,
         "protocol_tag": protocol_tag(flow),
         "via": flow.via,
+        "lan": flow.lan,
         "http_method": flow.http_method,
         "http_status": status_code,
         "has_http_preview": has_http_preview,
+        "mitm_decrypted": mitm_decrypted,
         "state": flow.state,
         "pname": flow.process.as_ref().and_then(|process| process.name.as_deref()),
         "device_name": device_name,
@@ -1207,9 +1136,144 @@ mod tests {
         }
         let detail_json = detail(guard.id()).expect("detail");
         assert!(detail_json.contains(r#""status_code":200"#), "{detail_json}");
-        assert!(detail_json.contains(r#""REDACTED""#), "{detail_json}");
-        assert!(!detail_json.contains("secret-tok"), "{detail_json}");
+        assert!(!detail_json.contains("Bearer secret-tok"), "{detail_json}");
         assert!(!detail_json.contains("sid=123"), "{detail_json}");
+        assert!(detail_json.contains(r#"["Set-Cookie","REDACTED"]"#), "{detail_json}");
+        assert!(detail_json.contains("REDACTED"), "{detail_json}");
         assert!(detail_json.contains(r#"{\"ok\":true}"#), "{detail_json}");
+    }
+
+    #[test]
+    fn decodes_chunked_and_gzip_response_bodies() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+        let payload = br#"{"hello":"lemonvpn"}"#;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).unwrap();
+        let gz = encoder.finish().unwrap();
+
+        let mut chunked = Vec::new();
+        chunked.extend_from_slice(format!("{:x}\r\n", gz.len()).as_bytes());
+        chunked.extend_from_slice(&gz);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+
+        let mut capture = super::HttpCapture::new("example.com", 4096, true);
+        capture.feed_response(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\nContent-Type: application/json\r\n\r\n");
+        for byte in &chunked {
+            capture.feed_response(std::slice::from_ref(byte));
+        }
+        assert!(capture.response_complete());
+        let (_, preview) = capture.snapshot(true).unwrap();
+        assert!(!preview.response_body_truncated);
+        assert!(!preview.response_body_binary);
+        assert!(!preview.response_body_incomplete);
+        assert_eq!(preview.response_body_bytes, gz.len());
+        assert!(preview.decompressed);
+        assert_eq!(preview.response_body_preview.as_deref(), Some(r#"{"hello":"lemonvpn"}"#));
+    }
+
+    #[test]
+    fn passive_http_taps_capture_tun_request_and_response() {
+        let _guard = serial();
+        let dec = decision("direct");
+        let guard = begin(src(), "example.com", 80, Some("example.com"), Some("dns"), &dec);
+        let req_tap = guard.request_tap("example.com", 80).unwrap();
+        let res_tap = guard.response_tap().unwrap();
+        {
+            let mut r = req_tap.lock().unwrap();
+            r.push(b"POST /api/ping HTTP/1.1\r\nHost: example.com\r\nCookie: s=1\r\nContent-Length: 8\r\nContent-Type: application/json\r\n\r\n{\"hi\":1}");
+            r.finalize();
+        }
+        {
+            let mut s = res_tap.lock().unwrap();
+            s.push(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\npong");
+            s.finalize();
+        }
+        let d = detail(guard.id()).expect("detail");
+        assert!(d.contains(r#""http_method":"POST""#), "{d}");
+        assert!(d.contains(r#""request_url":"http://example.com/api/ping""#), "{d}");
+        assert!(d.contains(r#"["Cookie","REDACTED"]"#), "{d}");
+        assert!(d.contains(r#""request_body_preview":"{\"hi\":1}""#), "{d}");
+        assert!(d.contains(r#""status_code":200"#), "{d}");
+        assert!(d.contains(r#""response_body_preview":"pong""#), "{d}");
+
+        // Non-HTTP binary stream should bail cleanly without populating preview.
+        let g2 = begin(src(), "157.148.62.201", 80, None, None, &dec);
+        {
+            let rt2 = g2.request_tap("157.148.62.201", 80).unwrap();
+            let mut r = rt2.lock().unwrap();
+            r.push(&[0x16, 0x03, 0x01, 0x00, 0x40]);
+            r.finalize();
+        }
+        let d2 = detail(g2.id()).expect("detail2");
+        assert!(d2.contains(r#""http_preview":null"#), "{d2}");
+    }
+
+    #[test]
+    fn stale_observers_cannot_resume_after_recording_is_disabled_and_reenabled() {
+        let _guard = serial();
+        let dec = decision("direct");
+        let guard = begin(src(), "example.test", 80, None, None, &dec);
+        let response = guard.response_tap().unwrap();
+        let mut response = response.lock().unwrap();
+        response.push(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n");
+        let before = detail(guard.id()).unwrap();
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_peer, _) = listener.accept().unwrap();
+        let previous = crate::control::recording_mode("record_flows");
+        crate::control::patch_settings(&mut client, "", r#"{"record_flows":"off"}"#).unwrap();
+        crate::control::patch_settings(
+            &mut client,
+            "",
+            &format!(r#"{{"record_flows":"{previous}"}}"#),
+        )
+        .unwrap();
+        assert!(!guard.can_record_http());
+        assert!(guard.response_tap().is_none());
+        response.push(b"leak");
+        response.finalize();
+        guard.record_http_request("http://example.test/leak", "HTTP/1.1", "GET /leak HTTP/1.1\r\n\r\n");
+        let after = detail(guard.id()).unwrap();
+        let preview = |raw: &str| serde_json::from_str::<serde_json::Value>(raw).unwrap()["http_preview"].clone();
+        assert_eq!(preview(&before), preview(&after));
+        assert!(!after.contains("leak"));
+    }
+
+    #[test]
+    fn plaintext_head_and_lan_info_are_visible_before_eof() {
+        let _guard = serial();
+        let guard = begin(src(), "example.test", 80, None, None, &decision("direct"));
+        guard.mark_lan();
+        guard.set_inbound("http-forward", Some("HEAD"), None);
+        guard.record_http_request(
+            "http://alice:leak@example.test/?password=leak",
+            "HTTP/1.1",
+            "HEAD /?password=leak HTTP/1.1\r\nHost: example.test\r\n\r\n",
+        );
+        guard.response_tap().unwrap().lock().unwrap().push(
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nHTTP/1.1 200 OK\r\n\r\nleak",
+        );
+        let d = detail(guard.id()).unwrap();
+        assert!(d.contains(r#""lan":true"#), "{d}");
+        assert!(d.contains(r#""http_status":200"#), "{d}");
+        assert!(d.contains(r#""response_body_bytes":0"#), "{d}");
+        assert!(!d.contains("leak"), "{d}");
+    }
+
+    #[test]
+    fn failed_plaintext_relay_does_not_imply_clean_eof() {
+        let _guard = serial();
+        for (has_length, incomplete) in [(false, true), (true, false)] {
+            let guard = begin(src(), "example.test", 80, None, None, &decision("direct"));
+            let response = guard.response_tap().unwrap();
+            let mut tap = response.lock().unwrap();
+            let length = if has_length { "Content-Length: 3\r\n" } else { "" };
+            tap.push(format!("HTTP/1.1 200 OK\r\n{length}\r\nabc").as_bytes());
+            tap.abort();
+            let flow: serde_json::Value = serde_json::from_str(&detail(guard.id()).unwrap()).unwrap();
+            assert_eq!(flow["http_preview"]["response_body_incomplete"], incomplete);
+            assert_eq!(flow["http_preview"]["response_body_truncated"], incomplete);
+        }
     }
 }

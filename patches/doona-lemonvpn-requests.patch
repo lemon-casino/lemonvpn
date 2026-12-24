@@ -1,9 +1,9 @@
 diff --git a/src/ui/styles/requests.css b/src/ui/styles/requests.css
 new file mode 100644
-index 00000000..97006df0
+index 00000000..2c72e634
 --- /dev/null
 +++ b/src/ui/styles/requests.css
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,827 @@
 +/* Surge-inspired 3-pane Requests Workbench (Left Client/Host Rail + Stream Table + Bottom Inspector) */
 +
 +.rp-req-workbench {
@@ -126,6 +126,7 @@ index 00000000..97006df0
 +  border: 1px solid var(--rp-line);
 +  border-radius: var(--rp-r-lg, 14px);
 +  overflow: hidden;
++  height: calc(100vh - 205px);
 +  max-height: calc(100vh - 205px);
 +}
 +
@@ -179,7 +180,7 @@ index 00000000..97006df0
 +
 +.rp-req-table-wrap {
 +  flex: 1;
-+  min-height: 210px;
++  min-height: 120px;
 +  overflow: auto;
 +}
 +
@@ -426,8 +427,43 @@ index 00000000..97006df0
 +
 +.rp-req-http-grid {
 +  display: grid;
-+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
++  grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr));
 +  gap: 10px;
++  min-height: 0;
++  flex: 1;
++}
++
++.rp-req-http-pane {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  min-height: 0;
++  min-width: 0;
++}
++
++.rp-req-details {
++  margin-top: 4px;
++  border-top: 1px solid var(--rp-line);
++  padding-top: 6px;
++}
++
++.rp-req-details-summary {
++  cursor: pointer;
++  user-select: none;
++  font-size: 11.5px;
++  font-weight: 600;
++  color: var(--rp-subtle);
++  padding: 2px 0;
++}
++
++.rp-req-details-summary:hover {
++  color: var(--rp-text);
++}
++
++.rp-req-pre-grow {
++  flex: 1;
++  min-height: 76px;
++  max-height: none;
 +}
 +
 +.rp-req-kv-list {
@@ -435,7 +471,7 @@ index 00000000..97006df0
 +  flex-direction: column;
 +  gap: 3px;
 +  margin-top: 4px;
-+  max-height: 140px;
++  max-height: 260px;
 +  overflow-y: auto;
 +}
 +
@@ -472,7 +508,7 @@ index 00000000..97006df0
 +  line-height: 1.45;
 +  white-space: pre-wrap;
 +  overflow-wrap: anywhere;
-+  max-height: 180px;
++  max-height: min(46vh, 420px);
 +  overflow-y: auto;
 +}
 +
@@ -533,16 +569,144 @@ index 00000000..97006df0
 +  color: #047857;
 +}
 +
++.rp-req-mode-badge[data-mode='direct'] {
++  border-color: color-mix(in srgb, #10b981 45%, var(--rp-line));
++  background: color-mix(in srgb, #10b981 14%, var(--rp-surface));
++  color: #047857;
++}
++
++.rp-req-mitm-dot {
++  display: inline-block;
++  width: 7px;
++  height: 7px;
++  border-radius: 50%;
++  background: #10b981;
++  margin-right: 5px;
++}
++
++.rp-req-mitm-dot[data-warn] {
++  background: #f59e0b;
++}
++
++.rp-req-mitm-form {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  min-width: 0;
++}
++
++.rp-req-help,
++.rp-req-warning,
++.rp-req-error-box {
++  overflow-wrap: anywhere;
++}
++
++.rp-req-help,
++.rp-req-warning {
++  color: var(--rp-subtle);
++  font-size: 12px;
++  line-height: 1.5;
++}
++
++.rp-req-warning {
++  color: var(--rp-negative-text);
++}
++
++.rp-req-mitm-label {
++  display: flex;
++  flex-direction: column;
++  gap: 5px;
++  font-size: 12.5px;
++  font-weight: 600;
++}
++
++.rp-req-ca-card {
++  display: flex;
++  flex-direction: column;
++  gap: 6px;
++  padding: 10px 12px;
++  border: 1px solid var(--rp-line);
++  border-radius: var(--rp-r-md, 10px);
++  background: color-mix(in srgb, var(--rp-fill) 50%, var(--rp-surface));
++  font-size: 12px;
++}
++
++.rp-req-ca-fp {
++  font-family: var(--rp-mono, monospace);
++  font-size: 11px;
++  color: var(--rp-subtle);
++  overflow-wrap: anywhere;
++}
++
++.rp-req-body-head {
++  display: flex;
++  flex-wrap: wrap;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++}
++
++.rp-req-resizer {
++  flex: none;
++  height: 10px;
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  cursor: row-resize;
++  touch-action: none;
++  user-select: none;
++  border-top: 1px solid var(--rp-line);
++  background: color-mix(in srgb, var(--rp-fill) 35%, var(--rp-surface));
++  transition: background 120ms var(--rp-ease), border-color 120ms var(--rp-ease);
++}
++
++.rp-req-resizer::before {
++  content: '';
++  width: 44px;
++  height: 3px;
++  border-radius: 999px;
++  background: color-mix(in srgb, var(--rp-subtle) 45%, transparent);
++  transition: background 120ms var(--rp-ease), width 120ms var(--rp-ease);
++}
++
++.rp-req-resizer:hover,
++.rp-req-resizer[data-dragging] {
++  border-top-color: var(--rp-accent);
++  background: color-mix(in srgb, var(--rp-accent) 10%, var(--rp-surface));
++}
++
++.rp-req-resizer:hover::before,
++.rp-req-resizer[data-dragging]::before {
++  width: 64px;
++  background: var(--rp-accent);
++}
++
 +.rp-req-inspector {
 +  flex: none;
-+  border-top: 2px solid var(--rp-line);
 +  background: color-mix(in srgb, var(--rp-fill) 35%, var(--rp-surface));
-+  padding: 12px 16px 14px;
++  padding: 10px 16px 14px;
 +  display: flex;
 +  flex-direction: column;
 +  gap: 10px;
-+  max-height: 320px;
++  min-height: 140px;
 +  overflow-y: auto;
++  box-sizing: border-box;
++}
++
++.rp-req-mitm-steps {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  font-size: 12px;
++  color: var(--rp-subtle);
++  padding: 6px 10px;
++  border-radius: var(--rp-r-sm, 8px);
++  background: color-mix(in srgb, var(--rp-accent) 6%, var(--rp-surface));
++  border: 1px solid color-mix(in srgb, var(--rp-accent) 20%, var(--rp-line));
++}
++
++.rp-req-mitm-steps strong {
++  color: var(--rp-text);
 +}
 +
 +.rp-req-inspector-head {
@@ -663,15 +827,16 @@ index 00000000..97006df0
 +    max-height: 190px;
 +  }
 +  .rp-req-main {
++    height: auto;
 +    max-height: none;
 +  }
 +}
 diff --git a/src/features/requests/requestsView.ts b/src/features/requests/requestsView.ts
 new file mode 100644
-index 00000000..de129a5c
+index 00000000..bee0a89d
 --- /dev/null
 +++ b/src/features/requests/requestsView.ts
-@@ -0,0 +1,497 @@
+@@ -0,0 +1,621 @@
 +import {isBuiltinOutbound} from '../../dae/vocab';
 +import type {FlowSummary} from '../../api/model';
 +import {addressPort, chainPath, connectionStates, nodeLabel, sourceIp, type OutboundNames} from '../../api/selectors';
@@ -684,9 +849,11 @@ index 00000000..de129a5c
 +  seq?: number;
 +  protocol_tag?: string;
 +  via?: string;
++  lan?: boolean;
 +  http_method?: string | null;
 +  http_status?: number | null;
 +  has_http_preview?: boolean;
++  mitm_decrypted?: boolean;
 +  device_name?: string | null;
 +  duration_ms?: number;
 +  upload_bytes?: number;
@@ -703,15 +870,27 @@ index 00000000..de129a5c
 +  request_url: string | null;
 +  request_version: string | null;
 +  request_headers: Array<[string, string]>;
++  request_headers_truncated?: boolean;
++  request_body_omitted?: boolean;
 +  request_body_preview: string | null;
 +  request_body_truncated: boolean;
++  request_body_binary?: boolean;
++  request_body_incomplete?: boolean;
++  request_decode_failed?: boolean;
 +  status_code: number | null;
 +  status_line: string | null;
 +  response_headers: Array<[string, string]>;
++  response_headers_truncated?: boolean;
++  response_body_omitted?: boolean;
 +  content_type: string | null;
++  content_encoding?: string | null;
++  decompressed?: boolean;
++  mitm_decrypted?: boolean;
 +  response_body_bytes: number;
 +  response_body_preview: string | null;
 +  response_body_truncated: boolean;
++  response_body_incomplete?: boolean;
++  response_decode_failed?: boolean;
 +  response_body_binary: boolean;
 +};
 +
@@ -778,9 +957,11 @@ index 00000000..de129a5c
 +  domainSource: string | null;
 +  protocol: ProtocolTag;
 +  via: string;
++  lan: boolean;
 +  httpMethod: string | null;
 +  httpStatus: number | null;
 +  hasHttpPreview: boolean;
++  mitmDecrypted: boolean;
 +  recomputed: boolean;
 +  ruleBadge: RuleBadgeView;
 +  ruleId: string | null;
@@ -878,7 +1059,7 @@ index 00000000..de129a5c
 +  return {kind: 'RULE', detail: cond, raw};
 +}
 +
-+const KNOWN_APPS: ReadonlyArray< readonly [RegExp, string] > = [
++const KNOWN_APPS: ReadonlyArray<readonly [RegExp, string]> = [
 +  [/^(?:chrome|google\s*chrome.*)$/i, 'Google Chrome'],
 +  [/^(?:msedge|microsoft\s*edge.*)$/i, 'Microsoft Edge'],
 +  [/^(?:firefox|firefox\s*helper.*)$/i, 'Firefox'],
@@ -1041,18 +1222,9 @@ index 00000000..de129a5c
 +    const startedMs = flow.started_at ? Date.parse(flow.started_at) : NaN;
 +    const endedMs = flow.ended_at ? Date.parse(flow.ended_at) : nowMs;
 +    const computedDuration =
-+      typeof flow.duration_ms === 'number'
-+        ? flow.duration_ms
-+        : Number.isFinite(startedMs) && Number.isFinite(endedMs)
-+          ? Math.max(0, endedMs - startedMs)
-+          : 0;
++      typeof flow.duration_ms === 'number' ? flow.duration_ms : Number.isFinite(startedMs) && Number.isFinite(endedMs) ? Math.max(0, endedMs - startedMs) : 0;
 +
-+    const {display: clientDisplay, group: clientGroup} = normalizeClientGroup(
-+      flow.pname,
-+      flow.input?.src,
-+      localSystemLabel,
-+      flow.device_name
-+    );
++    const {display: clientDisplay, group: clientGroup} = normalizeClientGroup(flow.pname, flow.input?.src, localSystemLabel, flow.device_name);
 +    const dst = flow.input?.dst || flow.input?.domain || flow.id;
 +    const hostGroup = extractHostGroup(flow.input?.domain, flow.input?.dst, flow.id);
 +    const protocol = inferProtocolTag(flow);
@@ -1106,9 +1278,11 @@ index 00000000..de129a5c
 +      domainSource: flow.domain_source ?? flow.input?.domain_source ?? null,
 +      protocol,
 +      via: flow.via ?? flow.network,
++      lan: Boolean(flow.lan),
 +      httpMethod: flow.http_method ?? null,
 +      httpStatus: typeof flow.http_status === 'number' ? flow.http_status : null,
 +      hasHttpPreview: Boolean(flow.has_http_preview),
++      mitmDecrypted: Boolean(flow.mitm_decrypted),
 +      recomputed: Boolean(flow.rule_generation_id !== null && generation && flow.rule_generation_id !== generation),
 +      ruleBadge,
 +      ruleId: flow.rule_generation_id !== null && flow.rule_generation_id === generation ? flow.rule_id : null,
@@ -1138,13 +1312,128 @@ index 00000000..de129a5c
 +        network: flow.network,
 +        outbound: flow.outbound,
 +        matched:
-+          flow.rule_id && flow.rule_source !== 'unknown'
-+            ? {id: flow.rule_id, expression: flow.rule_expression, generation: flow.rule_generation_id}
-+            : null
++          flow.rule_id && flow.rule_source !== 'unknown' ? {id: flow.rule_id, expression: flow.rule_expression, generation: flow.rule_generation_id} : null
 +      },
 +      searchHaystack: haystack
 +    };
 +  });
++}
++
++export function formatPrettyBody(body: string | null | undefined, contentType: string | null | undefined): string {
++  if (!body) return '';
++  const trimmed = body.trim();
++  const looksJson = (contentType?.toLowerCase().includes('json') ?? false) || trimmed.startsWith('{') || trimmed.startsWith('[');
++  if (!looksJson) return body;
++  try {
++    return JSON.stringify(JSON.parse(trimmed), null, 2);
++  } catch {
++    return body;
++  }
++}
++
++function shellEscape(value: string): string {
++  return `'${value.replace(/'/g, `'\\''`)}'`;
++}
++
++const credentialKey =
++  /auth|cookie|token|password|passwd|secret|credential|session|csrf|xsrf|(?:^|[-_.])(?:sig|signature|sid|pass|pwd|code|key)(?:$|[-_.])|apikey|accesskey|privatekey|jwt|bearer|otp|pin|xsrf/i;
++const diagnosticHeader =
++  /^(?:accept|accept-language|content-type|content-length|content-encoding|transfer-encoding|cache-control|date|server|vary|allow|last-modified)$/i;
++
++function diagnosticUrl(input: string | null) {
++  if (!input) return null;
++  try {
++    const url = new URL(input);
++    if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
++    url.username = '';
++    url.password = '';
++    url.hash = '';
++    for (const [name, value] of [...url.searchParams]) {
++      if (credentialKey.test(name) || /^(?:basic|bearer)\s|:\/\//i.test(value)) url.searchParams.set(name, 'REDACTED');
++    }
++    return url.toString();
++  } catch {
++    return null;
++  }
++}
++
++// Legacy engines may still return credentials. Diagnostic JSON never includes raw bodies or arbitrary headers.
++export function diagnosticPreview(preview?: HttpPreviewData | null) {
++  if (!preview) return null;
++  return {
++    request_url: diagnosticUrl(preview.request_url),
++    request_version: preview.request_version,
++    request_headers: preview.request_headers.filter(([name]) => diagnosticHeader.test(name)),
++    request_headers_truncated: preview.request_headers_truncated,
++    request_body_omitted: preview.request_body_omitted,
++    request_body_truncated: preview.request_body_truncated,
++    request_body_incomplete: preview.request_body_incomplete,
++    request_decode_failed: preview.request_decode_failed,
++    response_headers: preview.response_headers.filter(([name]) => diagnosticHeader.test(name)),
++    response_headers_truncated: preview.response_headers_truncated,
++    response_body_omitted: preview.response_body_omitted,
++    status_code: preview.status_code,
++    response_body_bytes: preview.response_body_bytes,
++    response_body_binary: preview.response_body_binary,
++    response_body_truncated: preview.response_body_truncated,
++    response_body_incomplete: preview.response_body_incomplete,
++    response_decode_failed: preview.response_decode_failed,
++    decompressed: preview.decompressed,
++    bodies_omitted: true
++  };
++}
++
++function safePayload(text: string, type: string) {
++  if (text.includes('\uFFFD') || text.includes('\0') || /\b(?:basic|bearer)\s+\S/i.test(text)) return false;
++  if (type === 'application/x-www-form-urlencoded') {
++    return [...new URLSearchParams(text)].every(([name, value]) => !credentialKey.test(name) && !value.includes('://'));
++  }
++  if (type !== 'application/json' && !type.endsWith('+json')) return false;
++  try {
++    const root: unknown = JSON.parse(text);
++    if (!root || typeof root !== 'object') return false;
++    const pending: unknown[] = [root];
++    while (pending.length) {
++      const item = pending.pop();
++      if (typeof item === 'string' && (item.includes('://') || /\b(?:basic|bearer)\s+\S/i.test(item))) return false;
++      if (!item || typeof item !== 'object') continue;
++      for (const [key, value] of Object.entries(item)) {
++        if (credentialKey.test(key)) return false;
++        pending.push(value);
++      }
++    }
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++export function buildCurlCommand(row: RequestRowView, preview: HttpPreviewData): string | null {
++  const method = row.httpMethod?.toUpperCase();
++  const url = diagnosticUrl(preview.request_url);
++  if (!url || !method || !/^(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS)$/.test(method)) return null;
++  if (preview.request_headers_truncated || preview.request_body_omitted || /^https?:\/\/[^/?#]*@/i.test(preview.request_url ?? '')) return null;
++  if (preview.request_body_binary || preview.request_body_truncated || preview.request_body_incomplete || preview.request_decode_failed) return null;
++  const body = preview.request_body_preview;
++  const headers = preview.request_headers;
++  if (url.includes('REDACTED') || /REDACTED/i.test(body ?? '') || headers.some(([k, v]) => credentialKey.test(k) || /REDACTED/i.test(v) || v.endsWith('…')))
++    return null;
++  const type =
++    headers
++      .find(([name]) => /^content-type$/i.test(name))?.[1]
++      .split(';')[0]
++      .trim()
++      .toLowerCase() ?? '';
++  if (headers.some(([name]) => /^(?:transfer-encoding|content-encoding)$/i.test(name))) return null;
++  if (headers.some(([name, value]) => /^content-length$/i.test(name) && Number(value) !== new TextEncoder().encode(body ?? '').length)) return null;
++  if (body && !safePayload(body, type)) return null;
++  if (!body && /^(?:POST|PUT|PATCH)$/.test(method) && !headers.some(([name, value]) => /^content-length$/i.test(name) && value === '0')) return null;
++  const parts = [`curl -X ${method} ${shellEscape(url)}`];
++  for (const [k, v] of headers) {
++    if (/^(?:accept|accept-language|content-type)$/i.test(k) && !/[\r\n]/.test(v)) parts.push(`-H ${shellEscape(`${k}: ${v}`)}`);
++  }
++  if (body) parts.push(`--data-raw ${shellEscape(body)}`);
++  return parts.join(' \\\n  ');
 +}
 +
 +export function buildFacets(rows: readonly RequestRowView[], mode: 'client' | 'host'): FacetItem[] {
@@ -1169,14 +1458,136 @@ index 00000000..de129a5c
 +    }))
 +    .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
 +}
+diff --git a/src/features/requests/mitmView.ts b/src/features/requests/mitmView.ts
+new file mode 100644
+index 00000000..3e9d77d3
+--- /dev/null
++++ b/src/features/requests/mitmView.ts
+@@ -0,0 +1,104 @@
++import {addressPort} from '../../api/selectors';
++import type {RequestRowView} from './requestsView';
++
++export type MitmConfig = {
++  enabled: boolean;
++  hosts: string[];
++  exclude_hosts: string[];
++  capture_bodies: boolean;
++  max_body_bytes: number;
++  block_quic: boolean;
++  revision?: string;
++};
++
++export type MitmStatus = MitmConfig & {
++  config_error?: string | null;
++  ca_error?: string | null;
++  ca: {
++    exists: boolean;
++    fingerprint_sha256: string | null;
++    cert_path: string;
++  };
++};
++
++const domainList = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === 'string');
++
++// Never construct a writable draft by filling in missing fields from a failed or partial GET.
++export function validMitmStatus(data: unknown): data is MitmStatus {
++  const s = data as MitmStatus | null;
++  return Boolean(
++    s &&
++    typeof s.enabled === 'boolean' &&
++    typeof s.capture_bodies === 'boolean' &&
++    typeof s.block_quic === 'boolean' &&
++    Number.isInteger(s.max_body_bytes) &&
++    s.max_body_bytes >= 4096 &&
++    s.max_body_bytes <= 262144 &&
++    domainList(s.hosts) &&
++    domainList(s.exclude_hosts) &&
++    (s.revision === undefined || (typeof s.revision === 'string' && s.revision.length > 0)) &&
++    (s.config_error == null || typeof s.config_error === 'string') &&
++    (s.ca_error == null || typeof s.ca_error === 'string') &&
++    typeof s.ca?.exists === 'boolean' &&
++    typeof s.ca.cert_path === 'string' &&
++    (!s.ca.exists || typeof s.ca.fingerprint_sha256 === 'string')
++  );
++}
++
++export function splitLines(text: string): string[] {
++  return text
++    .split(/\r?\n/)
++    .map(line => line.trim())
++    .filter(Boolean);
++}
++
++function validHost(raw: string) {
++  const host = raw.toLowerCase().replace(/\.$/, '');
++  return (
++    host.length <= 253 &&
++    !/(?:^|\.)(?:localhost6?|localdomain|local|[0-9]+|0x[0-9a-f]*)$/.test(host) &&
++    host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
++  );
++}
++
++export function listError(entries: string[]) {
++  if (entries.length > 256) return 'req.mitmTooMany';
++  if (entries.some(p => p !== '*' && !validHost(p.replace(/^\*?\./, '')))) return 'req.mitmBadPattern';
++  return null;
++}
++
++function matches(pattern: string, host: string) {
++  if (pattern === '*') return true;
++  const p = pattern.toLowerCase().replace(/\.$/, '');
++  const h = host.toLowerCase().replace(/\.$/, '');
++  const base = p.replace(/^\*?\./, '');
++  return p === h || (p !== base && (h === base || h.endsWith(`.${base}`)));
++}
++
++// A row can suggest a single explicit host. It cannot enable wildcard capture or override exclusions.
++export function seedAllowed(status: MitmStatus, host: string) {
++  return (
++    !status.config_error &&
++    !status.ca_error &&
++    validHost(host) &&
++    !status.exclude_hosts.some(p => matches(p, host)) &&
++    !status.hosts.some(p => matches(p, host))
++  );
++}
++
++export function previewHint(row: RequestRowView, status: MitmStatus | null, supported: boolean) {
++  if (row.state === 'blocked') return 'req.blockedDiagnosisTitle';
++  if (row.failed || row.error || row.failureStage) return 'req.failedDiagnosisTitle';
++  if (row.protocol !== 'HTTPS' && row.protocol !== 'QUIC') return 'req.httpNoPayloadHint';
++  if (!supported) return 'req.mitmUnavailable';
++  if (addressPort(row.dst) !== '443' || !row.domain || !validHost(row.domain)) return 'req.mitmUnsupportedTarget';
++  if (row.lan) return 'req.mitmLanExcluded';
++  if (!status || status.config_error) return 'req.mitmLoadFailed';
++  if (status.exclude_hosts.some(p => matches(p, row.domain!))) return 'req.mitmExcluded';
++  if (row.protocol === 'QUIC') return 'req.httpQuicHint';
++  if (status.ca_error) return 'req.mitmCaInvalid';
++  if (!status.enabled) return 'req.httpEncryptedHint';
++  if (!status.hosts.some(p => matches(p, row.domain!))) return 'req.httpEncryptedNotInListHint';
++  if (!status.ca.exists) return 'req.mitmCaNotReady';
++  return 'req.httpEncryptedPreexistingHint';
++}
 diff --git a/src/features/requests/requestsView.test.ts b/src/features/requests/requestsView.test.ts
 new file mode 100644
-index 00000000..aefc2041
+index 00000000..a0511d8d
 --- /dev/null
 +++ b/src/features/requests/requestsView.test.ts
-@@ -0,0 +1,84 @@
+@@ -0,0 +1,257 @@
 +import {describe, expect, it} from 'vitest';
-+import {buildFacets, extractHostGroup, formatCompactDuration, normalizeClientGroup, parseRuleBadge, type RequestRowView} from './requestsView';
++import {
++  buildCurlCommand,
++  buildFacets,
++  diagnosticPreview,
++  type HttpPreviewData,
++  extractHostGroup,
++  formatCompactDuration,
++  formatPrettyBody,
++  normalizeClientGroup,
++  parseRuleBadge,
++  type RequestRowView
++} from './requestsView';
++import {listError, previewHint, seedAllowed, splitLines, validMitmStatus, type MitmStatus} from './mitmView';
 +
 +describe('requestsView helpers', () => {
 +  it('parses DAE and rules_runtime expressions into Surge-style badges', () => {
@@ -1258,13 +1669,174 @@ index 00000000..aefc2041
 +    expect(facets[0]).toMatchObject({id: 'Google Chrome', count: 2, hasError: true});
 +    expect(facets[1]).toMatchObject({id: 'WeChat', count: 1, hasError: false});
 +  });
++
++  it('pretty-prints JSON bodies and falls back gracefully on invalid JSON', () => {
++    expect(formatPrettyBody('{"a":1,"b":[2,3]}', 'application/json')).toBe('{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}');
++    expect(formatPrettyBody('{not json', 'application/json')).toBe('{not json');
++    expect(formatPrettyBody('plain text', 'text/plain')).toBe('plain text');
++    expect(formatPrettyBody(null, 'application/json')).toBe('');
++  });
++
++  it('builds shell-escaped cURL commands skipping hop-by-hop headers', () => {
++    const cmd = buildCurlCommand({httpMethod: 'POST', protocol: 'HTTPS', dst: 'api.example.com:443'} as RequestRowView, {
++      request_url: 'https://api.example.com/v1/echo',
++      request_version: 'HTTP/1.1',
++      request_headers: [
++        ['Host', 'api.example.com'],
++        ['Content-Length', '11'],
++        ['Accept-Encoding', 'gzip'],
++        ['Content-Type', 'application/json'],
++        ['Accept', "text/plain; description=it's"],
++        ['X-Note', 'custom private header']
++      ],
++      request_body_preview: '{"ok":true}',
++      request_body_truncated: false,
++      status_code: 200,
++      status_line: 'HTTP/1.1 200 OK',
++      response_headers: [],
++      content_type: 'application/json',
++      response_body_bytes: 11,
++      response_body_preview: '{"ok":true}',
++      response_body_truncated: false,
++      response_body_binary: false
++    });
++    expect(cmd).toContain("curl -X POST 'https://api.example.com/v1/echo'");
++    expect(cmd).toContain("-H 'Content-Type: application/json'");
++    expect(cmd).toContain("-H 'Accept: text/plain; description=it'\\''s'");
++    expect(cmd).not.toContain('X-Note');
++    expect(cmd).toContain('--data-raw \'{"ok":true}\'');
++    expect(cmd).not.toContain('Content-Length');
++    expect(cmd).not.toContain('Accept-Encoding');
++  });
++});
++
++describe('credential-safe diagnostics and request copies', () => {
++  const row = {httpMethod: 'GET', protocol: 'HTTPS', dst: 'api.example.com:443'} as RequestRowView;
++  const preview: HttpPreviewData = {
++    request_url: 'https://user:hidden@api.example.com/v1/echo?access_token=hidden&%61pi_key=hidden&q=ok#hidden',
++    request_version: 'HTTP/1.1',
++    request_headers: [
++      ['auTHorization', 'Bearer hidden'],
++      ['Proxy-Authorization', 'hidden'],
++      ['Cookie', 'hidden'],
++      ['X-Api-Key', 'hidden'],
++      ['Referer', 'https://source.test/?token=hidden'],
++      ['Content-Type', 'application/json']
++    ],
++    request_body_preview: null,
++    request_body_truncated: false,
++    status_code: 200,
++    status_line: 'HTTP/1.1 200 OK',
++    response_headers: [
++      ['Set-Cookie', 'hidden'],
++      ['Location', '/test?a=hidden']
++    ],
++    content_type: 'application/json',
++    response_body_bytes: 6,
++    response_body_preview: 'hidden',
++    response_body_truncated: false,
++    response_body_binary: false
++  };
++
++  it('drops credentials from legacy previews and omits bodies from JSON', () => {
++    const json = JSON.stringify(diagnosticPreview({...preview, request_body_preview: 'hidden'}));
++    const cmd = buildCurlCommand(row, preview);
++    expect(json).not.toContain('hidden');
++    expect(json).toContain('bodies_omitted');
++    expect(json).toContain('q=ok');
++    expect(json).not.toContain('user@');
++    expect(json).not.toContain('Authorization');
++    expect(cmd).toBeNull();
++  });
++
++  it('disables cURL on redacted and credential-bearing metadata', () => {
++    const clean = {...preview, request_url: 'https://example.com/?q=ok', request_headers: []};
++    expect(buildCurlCommand(row, clean)).toContain('q=ok');
++    expect(buildCurlCommand(row, {...clean, request_headers: [['X-Private', 'REDACTED']]})).toBeNull();
++    expect(buildCurlCommand(row, {...clean, request_headers: [['Cookie', 'session=hidden']]})).toBeNull();
++    expect(buildCurlCommand(row, {...clean, request_url: 'https://example.com/?%61pi_key=hidden'})).toBeNull();
++  });
++
++  it('disables cURL when the request cannot be reproduced safely', () => {
++    const clean: HttpPreviewData = {...preview, request_url: 'https://example.com/', request_headers: [['Content-Type', 'application/json']]};
++    for (const overrides of [
++      {request_body_truncated: true},
++      {request_body_omitted: true},
++      {request_headers_truncated: true},
++      {request_url: 'https://REDACTED@example.test/'},
++      {request_body_binary: true},
++      {request_body_incomplete: true},
++      {request_decode_failed: true},
++      {request_url: 'file:///hidden'},
++      {request_body_preview: '{"inner":{"password":"hidden"}}'},
++      {request_body_preview: '{"key":"hidden"}'},
++      {request_body_preview: '{"auth":"hidden"}'},
++      {request_body_preview: '{"ok":true'},
++      {request_headers: [['Content-Length', '99']]},
++      {request_headers: [['Transfer-Encoding', 'chunked']]},
++      {request_headers: [['Content-Encoding', 'gzip']]}
++    ] as Partial<HttpPreviewData>[]) {
++      expect(buildCurlCommand(row, {...clean, ...overrides})).toBeNull();
++    }
++    expect(buildCurlCommand({...row, httpMethod: 'POST'}, clean)).toBeNull();
++    expect(buildCurlCommand({...row, httpMethod: 'GET && invalid'}, clean)).toBeNull();
++  });
++});
++
++describe('HTTPS inspection settings and diagnosis', () => {
++  const status: MitmStatus = {
++    revision: 'v1',
++    enabled: true,
++    hosts: ['*'],
++    exclude_hosts: ['*.bank.example'],
++    capture_bodies: false,
++    block_quic: false,
++    max_body_bytes: 4096,
++    ca: {exists: true, fingerprint_sha256: 'test', cert_path: 'mock.crt'}
++  };
++  const row = {protocol: 'HTTPS', domain: 'BANK.example.', dst: 'bank.example:443', state: 'active'} as RequestRowView;
++
++  it('accepts complete settings only and never creates a wildcard from a row', () => {
++    expect(validMitmStatus(status)).toBe(true);
++    for (const missing of [null, undefined, {}, {...status, exclude_hosts: null}, {...status, capture_bodies: undefined}, {...status, ca: null}]) {
++      expect(validMitmStatus(missing)).toBe(false);
++    }
++    const empty = {...status, hosts: []};
++    expect(seedAllowed(empty, 'api.example')).toBe(true);
++    expect(seedAllowed({...empty, config_error: 'bad'}, 'api.example')).toBe(false);
++    for (const host of ['*', '*.foo', 'localhost', 'a.local', '127.0.0.1', '::1', 'bank.example', 'www.bank.example', '0x7f000001']) {
++      expect(seedAllowed(empty, host)).toBe(false);
++    }
++  });
++
++  it('checks allowlist and exclusions without truncating or normalizing invalid patterns to *', () => {
++    expect(listError(splitLines('  abc.example\r\n *.example.com\n .example.net \n * \n'))).toBeNull();
++    expect(listError(Array(257).fill('a.example'))).toBe('req.mitmTooMany');
++    for (const invalid of ['*.', '*..', '*abc', 'abc..example', 'http://a.example', 'localhost', 'a.example:443', 'a.localdomain', '192.0.2.1']) {
++      expect(listError([invalid])).toBe('req.mitmBadPattern');
++    }
++  });
++
++  it('shows the relevant reason instead of assuming the browser can fix it by refreshing', () => {
++    expect(previewHint(row, status, true)).toBe('req.mitmExcluded');
++    expect(previewHint({...row, domain: 'www.bank.example'}, status, true)).toBe('req.mitmExcluded');
++    expect(previewHint({...row, domain: 'other.example'}, status, true)).toBe('req.httpEncryptedPreexistingHint');
++    expect(previewHint({...row, domain: 'other.example'}, {...status, ca_error: 'invalid'}, true)).toBe('req.mitmCaInvalid');
++    expect(previewHint({...row, domain: 'other.example'}, {...status, ca: {...status.ca, exists: false}}, true)).toBe('req.mitmCaNotReady');
++    expect(previewHint({...row, dst: 'bank.example:8443'}, status, true)).toBe('req.mitmUnsupportedTarget');
++    expect(previewHint({...row, domain: null}, status, true)).toBe('req.mitmUnsupportedTarget');
++    expect(previewHint({...row, lan: true}, status, true)).toBe('req.mitmLanExcluded');
++    expect(previewHint({...row, error: 'Handshake failed'}, status, true)).toBe('req.failedDiagnosisTitle');
++    expect(previewHint(row, null, true)).toBe('req.mitmLoadFailed');
++    expect(previewHint(row, status, false)).toBe('req.mitmUnavailable');
++  });
 +});
 diff --git a/src/features/requests/Requests.tsx b/src/features/requests/Requests.tsx
 new file mode 100644
-index 00000000..1d558c5f
+index 00000000..b867eebb
 --- /dev/null
 +++ b/src/features/requests/Requests.tsx
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,1353 @@
 +import '../../ui/styles/requests.css';
 +import {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 +import {getApi} from '../../api/index';
@@ -1277,15 +1849,19 @@ index 00000000..1d558c5f
 +import Copy from '../../ui/icons/Copy';
 +import Download from '../../ui/icons/Download';
 +import {NodeName} from '../../ui/NodeName';
++import {TextArea} from '../../ui/TextArea';
 +import {
 +  Badge,
 +  Button,
++  ConfirmDialog,
 +  Empty,
 +  ErrorMessage,
 +  Link,
++  ModalDialog,
 +  RuleRef,
 +  Segmented,
 +  SkeletonBody,
++  Switch,
 +  TextField,
 +  TextTooltip,
 +  csvLine,
@@ -1305,12 +1881,21 @@ index 00000000..1d558c5f
 +import {useAppliedMode} from '../shared/useMode';
 +import {useQuickRule} from '../shared/useQuickRule';
 +import {
++  buildCurlCommand,
 +  buildFacets,
 +  buildRequestRows,
++  diagnosticPreview,
++  formatPrettyBody,
 +  type ExtendedFlowDetail,
 +  type ExtendedFlowSummary,
 +  type RequestRowView
 +} from './requestsView';
++import {listError, previewHint, seedAllowed, splitLines, validMitmStatus, type MitmConfig, type MitmStatus} from './mitmView';
++
++async function readMitmStatus() {
++  const rt = getApi().rulesRuntime;
++  return rt ? rt<unknown>('GET', '/api/v1/mitm') : null;
++}
 +
 +type StateBucket = 'all' | 'active' | 'done' | 'error';
 +type ProtoBucket = 'all' | 'HTTPS' | 'HTTP' | 'TCP' | 'UDP';
@@ -1318,6 +1903,19 @@ index 00000000..1d558c5f
 +
 +const ROW_HEIGHT = 34;
 +const OVERSCAN = 8;
++const INSPECTOR_HEIGHT_KEY = 'lemonvpn.req.inspectorHeight';
++const DEFAULT_INSPECTOR_HEIGHT = 320;
++const MIN_INSPECTOR_HEIGHT = 140;
++
++function readInitialInspectorHeight(): number {
++  try {
++    const raw = Number(globalThis.localStorage?.getItem(INSPECTOR_HEIGHT_KEY));
++    if (Number.isFinite(raw) && raw >= MIN_INSPECTOR_HEIGHT && raw <= 900) return Math.round(raw);
++  } catch {
++    // ignore storage errors
++  }
++  return DEFAULT_INSPECTOR_HEIGHT;
++}
 +
 +function httpStatusGroup(code: number | null): string | undefined {
 +  if (!code) return undefined;
@@ -1341,6 +1939,193 @@ index 00000000..1d558c5f
 +  const [stateBucket, setStateBucket] = useState<StateBucket>('all');
 +  const [protoBucket, setProtoBucket] = useState<ProtoBucket>('all');
 +  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('general');
++  const [httpPane, setHttpPane] = useState<'response' | 'request' | 'split'>('response');
++  const [bodyMode, setBodyMode] = useState<'pretty' | 'raw'>('pretty');
++
++  // MITM HTTPS Decrypt modal state
++  const mitmSupported = Boolean(
++    (capabilities.data?.extensions as Record<string, {available?: boolean}> | undefined)?.['x-mitm']?.available ??
++    (resources as Record<string, {available?: boolean}> | undefined)?.['x-mitm']?.available
++  );
++  const [mitmStatus, setMitmStatus] = useState<MitmStatus | null>(null);
++  const [mitmOpen, setMitmOpen] = useState(false);
++  const [mitmAction, setMitmAction] = useState<'save' | 'download' | 'regenerate' | null>(null);
++  const [loadError, setLoadError] = useState<Error | null>(null);
++  const [writeError, setWriteError] = useState<string | null>(null);
++  const [confirmation, setConfirmation] = useState<'reset' | 'regenerate' | null>(null);
++  const requestNumber = useRef(0);
++  const draftRevision = useRef<string | undefined>(undefined);
++  const mitmBusy = Boolean(mitmAction);
++  const [mitmEnabledDraft, setMitmEnabledDraft] = useState(false);
++  const [mitmHostsDraft, setMitmHostsDraft] = useState('');
++  const [mitmExcludeDraft, setMitmExcludeDraft] = useState('');
++  const [mitmBodiesDraft, setMitmBodiesDraft] = useState(true);
++  const [mitmBlockQuicDraft, setMitmBlockQuicDraft] = useState(true);
++  const [mitmMaxBodyDraft, setMitmMaxBodyDraft] = useState('65536');
++
++  // Resizable bottom inspector pane
++  const mainPaneRef = useRef<HTMLElement | null>(null);
++  const [inspectorHeight, setInspectorHeight] = useState<number>(readInitialInspectorHeight);
++  const [resizing, setResizing] = useState(false);
++  const dragStateRef = useRef<{startY: number; startHeight: number} | null>(null);
++
++  const handleResizerPointerDown = useCallback(
++    (e: React.PointerEvent<HTMLDivElement>) => {
++      if (e.button !== 0 && e.pointerType === 'mouse') return;
++      e.preventDefault();
++      e.currentTarget.setPointerCapture(e.pointerId);
++      dragStateRef.current = {startY: e.clientY, startHeight: inspectorHeight};
++      setResizing(true);
++    },
++    [inspectorHeight]
++  );
++
++  const handleResizerPointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
++    const drag = dragStateRef.current;
++    if (!drag) return;
++    const containerH = mainPaneRef.current?.clientHeight || 720;
++    const maxH = Math.max(240, containerH - 130);
++    const delta = drag.startY - e.clientY;
++    const next = Math.round(Math.min(maxH, Math.max(MIN_INSPECTOR_HEIGHT, drag.startHeight + delta)));
++    setInspectorHeight(next);
++  }, []);
++
++  const handleResizerPointerUp = useCallback(
++    (e: React.PointerEvent<HTMLDivElement>) => {
++      if (!dragStateRef.current) return;
++      dragStateRef.current = null;
++      setResizing(false);
++      try {
++        e.currentTarget.releasePointerCapture(e.pointerId);
++      } catch {
++        // ignore if already released
++      }
++      try {
++        globalThis.localStorage?.setItem(INSPECTOR_HEIGHT_KEY, String(inspectorHeight));
++      } catch {
++        // ignore storage errors
++      }
++    },
++    [inspectorHeight]
++  );
++
++  const handleResizerDoubleClick = useCallback(() => {
++    setInspectorHeight(DEFAULT_INSPECTOR_HEIGHT);
++    try {
++      globalThis.localStorage?.setItem(INSPECTOR_HEIGHT_KEY, String(DEFAULT_INSPECTOR_HEIGHT));
++    } catch {
++      // ignore storage errors
++    }
++  }, []);
++
++  const fetchMitmStatus = useCallback(
++    (edit = false, seedHost?: string) => {
++      const sequence = ++requestNumber.current;
++      return readMitmStatus()
++        .then(status => {
++          if (sequence !== requestNumber.current) return;
++          if (!validMitmStatus(status)) throw new Error(t('req.mitmLoadFailed'));
++          if (edit) {
++            draftRevision.current = status.revision;
++            if (!status.config_error) {
++              const add = seedHost && seedAllowed(status, seedHost);
++              setMitmEnabledDraft(add ? true : status.enabled);
++              setMitmHostsDraft((seedHost && add ? [...status.hosts, seedHost] : status.hosts).join('\n'));
++              setMitmExcludeDraft(status.exclude_hosts.join('\n'));
++              setMitmBodiesDraft(status.capture_bodies);
++              setMitmBlockQuicDraft(status.block_quic);
++              setMitmMaxBodyDraft(String(status.max_body_bytes));
++            }
++          }
++          setLoadError(null);
++          setMitmStatus(status);
++        })
++        .catch(err => {
++          if (sequence !== requestNumber.current) return;
++          setMitmStatus(null);
++          setLoadError(err instanceof Error ? err : new Error(String(err)));
++        });
++    },
++    [t]
++  );
++
++  useEffect(() => {
++    if (mitmSupported && !mitmOpen) void fetchMitmStatus();
++  }, [mitmSupported, fetchMitmStatus, mitmOpen, inspectorTab]);
++
++  useEffect(
++    () => () => {
++      ++requestNumber.current;
++    },
++    []
++  );
++
++  function openMitmModal(seedHost?: string) {
++    setMitmOpen(true);
++    setMitmStatus(null);
++    setLoadError(null);
++    setWriteError(null);
++    return fetchMitmStatus(true, seedHost);
++  }
++
++  const listIssue = listError(splitLines(mitmHostsDraft)) ?? listError(splitLines(mitmExcludeDraft));
++  const disableSave = !mitmStatus || Boolean(mitmStatus.config_error || listIssue || (mitmEnabledDraft && mitmStatus.ca_error));
++
++  async function saveMitmConfig(reset = false) {
++    const rt = getApi().rulesRuntime;
++    if (!rt || !mitmStatus || mitmBusy) return;
++    if (reset ? !mitmStatus.config_error || !draftRevision.current || draftRevision.current === 'unreadable' : disableSave) return;
++    setMitmAction('save');
++    setWriteError(null);
++    try {
++      const body: MitmConfig = {
++        revision: draftRevision.current,
++        enabled: !reset && mitmEnabledDraft,
++        hosts: reset ? [] : splitLines(mitmHostsDraft),
++        exclude_hosts: reset ? [] : splitLines(mitmExcludeDraft),
++        capture_bodies: !reset && mitmBodiesDraft,
++        block_quic: !reset && mitmBlockQuicDraft,
++        max_body_bytes: reset ? 65536 : Number(mitmMaxBodyDraft)
++      };
++      const next = await rt<unknown>('PUT', '/api/v1/mitm', body);
++      if (!validMitmStatus(next)) throw new Error(t('req.mitmLoadFailed'));
++      if (next.config_error) throw new Error(next.config_error);
++      setMitmStatus(next);
++      toast('info', t('req.mitmSaved'));
++      setMitmOpen(false);
++    } catch (err) {
++      setWriteError(err instanceof Error ? err.message : String(err));
++    } finally {
++      setConfirmation(null);
++      setMitmAction(null);
++    }
++  }
++
++  async function handleCa(action: 'download' | 'regenerate') {
++    const rt = getApi().rulesRuntime;
++    if (!rt || mitmBusy || !mitmStatus || mitmStatus.config_error) return;
++    setMitmAction(action);
++    setWriteError(null);
++    try {
++      if (action === 'download') {
++        const pem = await rt<string>('GET', '/api/v1/mitm/ca.crt');
++        if (!pem?.includes('-----BEGIN CERTIFICATE-----')) throw new Error(t('req.mitmCaInvalid'));
++        downloadFile('LemonVPN-RootCA.crt', pem, 'application/x-x509-ca-cert');
++        await fetchMitmStatus();
++      } else {
++        const next = await rt<unknown>('POST', '/api/v1/mitm/ca/regenerate', {});
++        if (!validMitmStatus(next)) throw new Error(t('req.mitmLoadFailed'));
++        if (next.ca_error || !next.ca.exists) throw new Error(next.ca_error || t('req.mitmCaInvalid'));
++        setMitmStatus(next);
++        toast('info', t('req.mitmCaRegenerated'));
++      }
++    } catch (err) {
++      setWriteError(err instanceof Error ? err.message : String(err));
++    } finally {
++      setConfirmation(null);
++      setMitmAction(null);
++    }
++  }
 +
 +  // Virtual scrolling window state
 +  const tableWrapRef = useRef<HTMLDivElement | null>(null);
@@ -1395,24 +2180,13 @@ index 00000000..1d558c5f
 +  }, [resource.data, pinnedPath, listedRules]);
 +
 +  const allRows = useMemo(
-+    () =>
-+      buildRequestRows(
-+        scopedFlows,
-+        listedRules?.generation_id ?? rules.data?.generation_id,
-+        names,
-+        providerNames,
-+        t,
-+        lang
-+      ),
++    () => buildRequestRows(scopedFlows, listedRules?.generation_id ?? rules.data?.generation_id, names, providerNames, t, lang),
 +    [scopedFlows, listedRules, rules.data, names, providerNames, t, lang]
 +  );
 +
 +  const facets = useMemo(() => buildFacets(allRows, sidebarMode), [allRows, sidebarMode]);
 +
-+  const activeFacet = useMemo(
-+    () => (selectedFacet && facets.some(f => f.id === selectedFacet) ? selectedFacet : null),
-+    [selectedFacet, facets]
-+  );
++  const activeFacet = useMemo(() => (selectedFacet && facets.some(f => f.id === selectedFacet) ? selectedFacet : null), [selectedFacet, facets]);
 +
 +  const counts = useMemo(() => {
 +    let active = 0;
@@ -1448,7 +2222,6 @@ index 00000000..1d558c5f
 +    });
 +  }, [allRows, activeFacet, sidebarMode, stateBucket, protoBucket, deferredSearch]);
 +
-+  // Compute virtualized slice (renders only visible rows + overscan buffer)
 +  const totalCount = filteredRows.length;
 +  const startIndex = Math.max(0, Math.floor(scrollTop / ROW_HEIGHT) - OVERSCAN);
 +  const visibleCount = Math.ceil(viewportHeight / ROW_HEIGHT) + OVERSCAN * 2;
@@ -1468,10 +2241,7 @@ index 00000000..1d558c5f
 +    [go, query, routeName, selectedId]
 +  );
 +
-+  const selectedRow: RequestRowView | null = useMemo(
-+    () => (selectedId ? allRows.find(r => r.id === selectedId) ?? null : null),
-+    [allRows, selectedId]
-+  );
++  const selectedRow: RequestRowView | null = useMemo(() => (selectedId ? (allRows.find(r => r.id === selectedId) ?? null) : null), [allRows, selectedId]);
 +
 +  const pinLabel = useMemo(
 +    () =>
@@ -1483,10 +2253,7 @@ index 00000000..1d558c5f
 +    [pinnedPath, listedRules, names, t]
 +  );
 +
-+  const coverage = useMemo(
-+    () => (resource.data ? coverageView(resource.data, t, lang) : null),
-+    [resource.data, t, lang]
-+  );
++  const coverage = useMemo(() => (resource.data ? coverageView(resource.data, t, lang) : null), [resource.data, t, lang]);
 +
 +  const modeBadge = useMemo(() => {
 +    if (appliedMode.mode === 'global') {
@@ -1553,7 +2320,7 @@ index 00000000..1d558c5f
 +        r.error ?? ''
 +      ])
 +    );
-+    downloadFile(exportName('lemonvpn-requests', 'csv'), [header, ...lines].join('\r\n'), 'text/csv;charset=utf-8');
++    downloadFile(exportName('lemonvpn-traffic', 'csv'), [header, ...lines].join('\r\n'), 'text/csv;charset=utf-8');
 +  }, [filteredRows]);
 +
 +  const handleCopyJson = useCallback(() => {
@@ -1566,6 +2333,7 @@ index 00000000..1d558c5f
 +      via: selectedRow.via,
 +      http_method: selectedRow.httpMethod,
 +      http_status: selectedRow.httpStatus,
++      mitm_decrypted: selectedRow.mitmDecrypted,
 +      client: selectedRow.clientDisplay,
 +      src: selectedRow.src,
 +      dst: selectedRow.dst,
@@ -1583,11 +2351,10 @@ index 00000000..1d558c5f
 +      error: selectedRow.error,
 +      failure_stage: selectedRow.failureStage,
 +      dns_records: flowDetail?.dns_records ?? [],
-+      http_preview: flowDetail?.http_preview ?? null
++      http_preview: diagnosticPreview(flowDetail?.http_preview)
 +    };
 +    void copy(JSON.stringify(payload, null, 2));
-+    toast('info', t('req.copiedJson'));
-+  }, [copy, flowDetail, selectedRow, t]);
++  }, [copy, flowDetail, selectedRow]);
 +
 +  const handleSidebarMode = (mode: string) => {
 +    setSidebarMode(mode === 'host' ? 'host' : 'client');
@@ -1599,6 +2366,32 @@ index 00000000..1d558c5f
 +  const recordingHref = resources?.runtime_settings.available ? recordingSettingsHref : null;
 +  const httpPreview = flowDetail?.http_preview ?? null;
 +  const dnsRecords = flowDetail?.dns_records ?? [];
++  const curl = useMemo(
++    () => (selectedRow && httpPreview && !flowDetailResource.error ? buildCurlCommand(selectedRow, httpPreview) : null),
++    [flowDetailResource.error, httpPreview, selectedRow]
++  );
++
++  const renderedResponseBody = useMemo(() => {
++    if (!httpPreview?.response_body_preview) return '';
++    return bodyMode === 'pretty' ? formatPrettyBody(httpPreview.response_body_preview, httpPreview.content_type) : httpPreview.response_body_preview;
++  }, [bodyMode, httpPreview]);
++
++  const renderedRequestBody = useMemo(() => {
++    if (!httpPreview?.request_body_preview) return '';
++    return bodyMode === 'pretty'
++      ? formatPrettyBody(httpPreview.request_body_preview, httpPreview.request_headers.find(([k]) => /^content-type$/i.test(k))?.[1])
++      : httpPreview.request_body_preview;
++  }, [bodyMode, httpPreview]);
++
++  const hint = selectedRow ? previewHint(selectedRow, mitmStatus, mitmSupported) : 'req.httpNoPayloadHint';
++  const seed =
++    (hint === 'req.httpEncryptedNotInListHint' || hint === 'req.httpEncryptedHint') &&
++    mitmStatus &&
++    selectedRow?.domain &&
++    seedAllowed(mitmStatus, selectedRow.domain)
++      ? selectedRow.domain
++      : undefined;
++  const certPath = mitmStatus?.ca.cert_path ?? '<data_dir>/mitm/ca.crt';
 +
 +  return (
 +    <div className="rp-col">
@@ -1620,12 +2413,7 @@ index 00000000..1d558c5f
 +            />
 +          </div>
 +          <div className="rp-req-facet-list">
-+            <button
-+              type="button"
-+              className="rp-req-facet-btn"
-+              data-active={activeFacet === null ? '' : undefined}
-+              onClick={() => setSelectedFacet(null)}
-+            >
++            <button type="button" className="rp-req-facet-btn" data-active={activeFacet === null ? '' : undefined} onClick={() => setSelectedFacet(null)}>
 +              <span className="rp-req-facet-icon">*</span>
 +              <span className="rp-req-facet-name">{sidebarMode === 'client' ? t('req.allClients') : t('req.allHosts')}</span>
 +              <span className="rp-req-facet-count">{allRows.length}</span>
@@ -1649,19 +2437,12 @@ index 00000000..1d558c5f
 +        </aside>
 +
 +        {/* Right Main Stream + Bottom 4-Tab Inspector */}
-+        <section className="rp-req-main" aria-label={t('nav.flows')}>
++        <section ref={mainPaneRef} className="rp-req-main" aria-label={t('nav.flows')}>
 +          <div className="rp-req-toolbar">
 +            <span className="rp-req-mode-badge" data-mode={modeBadge.mode}>
 +              {modeBadge.label}
 +            </span>
-+            <TextField
-+              search
-+              label={t('ui.filter')}
-+              value={search}
-+              onChange={setSearch}
-+              placeholder={t('req.searchPlaceholder')}
-+              className="rp-req-search"
-+            />
++            <TextField search label={t('ui.filter')} value={search} onChange={setSearch} placeholder={t('req.searchPlaceholder')} className="rp-req-search" />
 +            <div className="rp-req-pills" role="group" aria-label={t('ui.state')}>
 +              {(
 +                [
@@ -1671,13 +2452,7 @@ index 00000000..1d558c5f
 +                  ['error', `${t('req.stateError')} ${counts.error}`]
 +                ] as const
 +              ).map(([id, label]) => (
-+                <button
-+                  key={id}
-+                  type="button"
-+                  className="rp-req-pill"
-+                  data-active={stateBucket === id ? '' : undefined}
-+                  onClick={() => setStateBucket(id)}
-+                >
++                <button key={id} type="button" className="rp-req-pill" data-active={stateBucket === id ? '' : undefined} onClick={() => setStateBucket(id)}>
 +                  {label}
 +                </button>
 +              ))}
@@ -1704,15 +2479,27 @@ index 00000000..1d558c5f
 +              <Button
 +                small
 +                quiet
-+                onPress={() =>
-+                  go(routeName, within(query, {...(routeName === 'activity' ? {section: 'requests'} : {}), connection_id: null}))
-+                }
++                onPress={() => go(routeName, within(query, {...(routeName === 'activity' ? {section: 'requests'} : {}), connection_id: null}))}
 +              >
 +                {t('flow.clearConnectionFilter')}
 +              </Button>
 +            )}
 +            {coverage && <Coverage view={coverage} />}
 +            <span className="rp-grow" />
++            {mitmSupported && (
++              <Button small secondary={Boolean(mitmStatus?.enabled)} onPress={() => openMitmModal()}>
++                {mitmStatus?.enabled && (
++                  <span className="rp-req-mitm-dot" data-warn={!mitmStatus.ca.exists || mitmStatus.hosts.length === 0 ? '' : undefined} />
++                )}
++                {loadError || mitmStatus?.config_error || mitmStatus?.ca_error
++                  ? t('req.mitmNeedsAttention')
++                  : mitmStatus?.enabled
++                    ? mitmStatus.hosts.length
++                      ? t('req.mitmActiveBtn', {n: mitmStatus.hosts.length})
++                      : t('req.mitmUnconfiguredBtn')
++                    : t('req.mitmBtn')}
++              </Button>
++            )}
 +            <Button small secondary={paused} onPress={() => setPaused(p => !p)}>
 +              {paused ? t('req.resume') : t('req.pause')}
 +            </Button>
@@ -1730,11 +2517,7 @@ index 00000000..1d558c5f
 +            )}
 +          </div>
 +
-+          <div
-+            ref={tableWrapRef}
-+            className="rp-req-table-wrap"
-+            onScroll={e => setScrollTop(e.currentTarget.scrollTop)}
-+          >
++          <div ref={tableWrapRef} className="rp-req-table-wrap" onScroll={e => setScrollTop(e.currentTarget.scrollTop)}>
 +            {resource.loading && !resource.data ? (
 +              <div style={{padding: 16}}>
 +                <SkeletonBody shape="rows" count={8} label={t('req.loading')} />
@@ -1763,7 +2546,7 @@ index 00000000..1d558c5f
 +                    <th className="num" style={{width: 64}}>
 +                      {t('req.colDuration')}
 +                    </th>
-+                    <th style={{width: 82}}>{t('req.colMethod')}</th>
++                    <th style={{width: 96}}>{t('req.colMethod')}</th>
 +                  </tr>
 +                </thead>
 +                <tbody>
@@ -1775,12 +2558,7 @@ index 00000000..1d558c5f
 +                  {visibleRows.map(row => {
 +                    const isSelected = row.id === selectedRow?.id;
 +                    return (
-+                      <tr
-+                        key={row.id}
-+                        className="rp-req-row"
-+                        data-selected={isSelected ? '' : undefined}
-+                        onClick={() => selectRow(isSelected ? null : row.id)}
-+                      >
++                      <tr key={row.id} className="rp-req-row" data-selected={isSelected ? '' : undefined} onClick={() => selectRow(isSelected ? null : row.id)}>
 +                        <td>
 +                          <span className="rp-req-dot" data-tone={row.tone} title={row.stateLabel} />
 +                        </td>
@@ -1805,9 +2583,7 @@ index 00000000..1d558c5f
 +                            )}
 +                          </span>
 +                        </td>
-+                        <td title={row.chainText ?? row.policyText}>
-+                          {row.nodeName ? <NodeName name={row.policyText} /> : row.policyText}
-+                        </td>
++                        <td title={row.chainText ?? row.policyText}>{row.nodeName ? <NodeName name={row.policyText} /> : row.policyText}</td>
 +                        <td className="num">{row.uploadText}</td>
 +                        <td className="num">{row.downloadText}</td>
 +                        <td className="num">{row.durationText}</td>
@@ -1836,286 +2612,579 @@ index 00000000..1d558c5f
 +
 +          {/* Bottom Surge-Style 4-Tab Detail Inspector */}
 +          {selectedRow && (
-+            <div className="rp-req-inspector" role="region" aria-label={t('req.inspectorLabel')}>
-+              <div className="rp-req-inspector-head">
-+                <div className="rp-req-inspector-title">
-+                  <div className="rp-req-inspector-client">{selectedRow.clientDisplay}</div>
-+                  <div className="rp-req-inspector-sub">
-+                    <span className="rp-req-proto" data-proto={selectedRow.protocol}>
-+                      {selectedRow.protocol}
-+                    </span>
-+                    {selectedRow.httpStatus !== null && (
-+                      <span className="rp-req-status-code" data-code={httpStatusGroup(selectedRow.httpStatus)}>
-+                        {selectedRow.httpStatus}
++            <>
++              <div
++                className="rp-req-resizer"
++                role="separator"
++                aria-orientation="horizontal"
++                aria-label={t('req.resizeInspector')}
++                title={t('req.resizeInspector')}
++                data-dragging={resizing ? '' : undefined}
++                onPointerDown={handleResizerPointerDown}
++                onPointerMove={handleResizerPointerMove}
++                onPointerUp={handleResizerPointerUp}
++                onPointerCancel={handleResizerPointerUp}
++                onDoubleClick={handleResizerDoubleClick}
++              />
++              <div className="rp-req-inspector" style={{height: inspectorHeight}} role="region" aria-label={t('req.inspectorLabel')}>
++                <div className="rp-req-inspector-head">
++                  <div className="rp-req-inspector-title">
++                    <div className="rp-req-inspector-client">{selectedRow.clientDisplay}</div>
++                    <div className="rp-req-inspector-sub">
++                      <span className="rp-req-proto" data-proto={selectedRow.protocol}>
++                        {selectedRow.protocol}
 +                      </span>
-+                    )}
-+                    <span className="rp-req-inspector-dst">{selectedRow.dst}</span>
++                      {selectedRow.httpStatus !== null && (
++                        <span className="rp-req-status-code" data-code={httpStatusGroup(selectedRow.httpStatus)}>
++                          {selectedRow.httpStatus}
++                        </span>
++                      )}
++                      {selectedRow.mitmDecrypted && <Badge>{t('req.mitmDecryptedBadge')}</Badge>}
++                      <span className="rp-req-inspector-dst">{selectedRow.dst}</span>
++                    </div>
 +                  </div>
-+                </div>
-+                <div className="rp-cluster">
-+                  {quickRule.canAdd(selectedRow.seed) && (
-+                    <Button small onPress={() => quickRule.open(selectedRow.seed)}>
-+                      {t('rule.add')}
++                  <div className="rp-cluster">
++                    {quickRule.canAdd(selectedRow.seed) && (
++                      <Button small onPress={() => quickRule.open(selectedRow.seed)}>
++                        {t('rule.add')}
++                      </Button>
++                    )}
++                    {selectedRow.domain && (
++                      <Link appearance="button" small quiet href={href('dns', {tab: 'lanDirect'})}>
++                        {t('req.addLanDirect')}
++                      </Link>
++                    )}
++                    {(selectedRow.domain || selectedRow.remoteIp) && (
++                      <Link
++                        appearance="button"
++                        small
++                        quiet
++                        href={href('rules', {
++                          tab: 'trace',
++                          ...(selectedRow.domain ? {domain: selectedRow.domain} : {ip: selectedRow.remoteIp})
++                        })}
++                      >
++                        {t('conn.trace')}
++                      </Link>
++                    )}
++                    {selectedRow.connectionId && selectedRow.state === 'active' && (
++                      <Link appearance="button" small quiet href={href('activity', {section: 'connections', id: selectedRow.connectionId})}>
++                        {t('flow.viewConnection')}
++                      </Link>
++                    )}
++                    <Button small quiet onPress={handleCopyJson}>
++                      <Copy />
++                      {t('req.copyJson')}
 +                    </Button>
-+                  )}
-+                  {selectedRow.domain && (
-+                    <Link appearance="button" small quiet href={href('dns', {tab: 'lanDirect'})}>
-+                      {t('req.addLanDirect')}
-+                    </Link>
-+                  )}
-+                  {(selectedRow.domain || selectedRow.remoteIp) && (
-+                    <Link
-+                      appearance="button"
-+                      small
-+                      quiet
-+                      href={href('rules', {
-+                        tab: 'trace',
-+                        ...(selectedRow.domain ? {domain: selectedRow.domain} : {ip: selectedRow.remoteIp})
-+                      })}
-+                    >
-+                      {t('conn.trace')}
-+                    </Link>
-+                  )}
-+                  {selectedRow.connectionId && selectedRow.state === 'active' && (
-+                    <Link appearance="button" small quiet href={href('activity', {section: 'connections', id: selectedRow.connectionId})}>
-+                      {t('flow.viewConnection')}
-+                    </Link>
-+                  )}
-+                  <Button small quiet onPress={handleCopyJson}>
-+                    <Copy />
-+                    {t('req.copyJson')}
-+                  </Button>
-+                  <Badge tone={selectedRow.failed ? 'negative' : selectedRow.tone === 'warn' ? 'warn' : undefined}>
-+                    {selectedRow.stateLabel}
-+                  </Badge>
-+                  <Button small quiet onPress={() => selectRow(null)}>
-+                    {t('ui.close')}
-+                  </Button>
++                    <Badge tone={selectedRow.failed ? 'negative' : selectedRow.tone === 'warn' ? 'warn' : undefined}>{selectedRow.stateLabel}</Badge>
++                    <Button small quiet onPress={() => selectRow(null)}>
++                      {t('ui.close')}
++                    </Button>
++                  </div>
 +                </div>
-+              </div>
 +
-+              <div className="rp-req-inspector-bar">
-+                <Segmented
-+                  label={t('req.inspectorLabel')}
-+                  value={inspectorTab}
-+                  onChange={v => {
-+                    if (v === 'timing' || v === 'dns' || v === 'http') setInspectorTab(v);
-+                    else setInspectorTab('general');
-+                  }}
-+                  items={[
-+                    ['general', t('req.tabGeneral')],
-+                    ['timing', t('req.tabTiming')],
-+                    ['dns', t('req.tabDns')],
-+                    ['http', t('req.tabHttp')]
-+                  ]}
-+                />
-+              </div>
-+
-+              {inspectorTab === 'general' && (
-+                <div className="rp-req-cards">
-+                  <div className="rp-req-card">
-+                    <span className="rp-req-card-title">{t('req.cardProtocolClient')}</span>
-+                    <span className="rp-req-card-line">
-+                      {selectedRow.httpMethod
-+                        ? `${selectedRow.httpMethod} (${selectedRow.via})`
-+                        : `${selectedRow.protocol} (${selectedRow.via})`}
-+                    </span>
-+                    <TextTooltip className="rp-req-card-muted" text={selectedRow.processPath ?? selectedRow.src}>
-+                      {selectedRow.pid ? `PID ${selectedRow.pid} · ${selectedRow.processPath ?? selectedRow.src}` : selectedRow.src}
-+                    </TextTooltip>
-+                  </div>
-+
-+                  <div className="rp-req-card">
-+                    <span className="rp-req-card-title">{t('req.cardTraffic')}</span>
-+                    <span className="rp-req-card-line">
-+                      {t('req.colUp')}: {selectedRow.uploadText} · {t('req.colDown')}: {selectedRow.downloadText}
-+                    </span>
-+                    <span className="rp-req-card-muted">
-+                      {t('req.colDuration')}: {selectedRow.durationText} ({selectedRow.startedAtText})
-+                    </span>
-+                  </div>
-+
-+                  <div className="rp-req-card">
-+                    <span className="rp-req-card-title">{t('req.cardPolicyRule')}</span>
-+                    <span className="rp-req-card-line">
-+                      <OutboundTag {...outboundTag(selectedRow.outbound ?? 'direct', groups, t)} />
-+                      {selectedRow.chainText ? ` → ${selectedRow.chainText}` : ''}
-+                    </span>
-+                    <span className="rp-req-card-muted">
-+                      <RuleRef
-+                        expression={selectedRow.ruleBadge.raw}
-+                        href={resourceRuleLinks.get(selectedRow.ruleId ?? '') ?? ruleHref(selectedRow.ruleId, rulesListed)}
++                <div className="rp-req-inspector-bar">
++                  <Segmented
++                    label={t('req.inspectorLabel')}
++                    value={inspectorTab}
++                    onChange={v => {
++                      if (v === 'timing' || v === 'dns' || v === 'http') setInspectorTab(v);
++                      else setInspectorTab('general');
++                    }}
++                    items={[
++                      ['general', t('req.tabGeneral')],
++                      ['timing', t('req.tabTiming')],
++                      ['dns', t('req.tabDns')],
++                      ['http', t('req.tabHttp')]
++                    ]}
++                  />
++                  {inspectorTab === 'http' && httpPreview && !flowDetailResource.error && (
++                    <div className="rp-cluster">
++                      <Segmented
++                        label={t('req.tabHttp')}
++                        value={httpPane}
++                        onChange={v => setHttpPane(v === 'request' || v === 'split' ? v : 'response')}
++                        items={[
++                          ['response', t('req.httpResponseSection')],
++                          ['request', t('req.httpRequestSection')],
++                          ['split', t('req.httpSplitView')]
++                        ]}
 +                      />
-+                    </span>
-+                  </div>
-+
-+                  <div className="rp-req-card">
-+                    <span className="rp-req-card-title">{t('req.cardRemote')}</span>
-+                    <span className="rp-req-card-line">
-+                      {t('req.remoteIpLabel')}: {selectedRow.remoteIp ?? '—'}
-+                    </span>
-+                    <span className="rp-req-card-muted">
-+                      {selectedRow.relayEndpoint
-+                        ? `${t('req.relayServerLabel')}: ${selectedRow.relayEndpoint}`
-+                        : `${t('req.hostLabel')}: ${selectedRow.domain ?? selectedRow.dst}`}
-+                    </span>
-+                  </div>
-+                </div>
-+              )}
-+
-+              {inspectorTab === 'timing' && (
-+                <>
-+                  {selectedRow.failed && (
-+                    <div className="rp-req-error-box">
-+                      <span className="rp-req-error-title">
-+                        {selectedRow.state === 'blocked' ? t('req.blockedDiagnosisTitle') : t('req.failedDiagnosisTitle')}
-+                        {selectedRow.failureStage ? ` [${selectedRow.failureStage}]` : ''}
-+                      </span>
-+                      <span>{selectedRow.error ?? t('req.failedNoDetail')}</span>
++                      {httpPreview.decompressed && !httpPreview.response_decode_failed && httpPreview.content_encoding && (
++                        <Badge>{t('req.mitmDecompressedBadge', {enc: httpPreview.content_encoding})}</Badge>
++                      )}
++                      <Segmented
++                        label={t('req.httpBodyLabel')}
++                        value={bodyMode}
++                        onChange={v => setBodyMode(v === 'raw' ? 'raw' : 'pretty')}
++                        items={[
++                          ['pretty', t('req.viewPretty')],
++                          ['raw', t('req.viewRaw')]
++                        ]}
++                      />
++                      <Button
++                        small
++                        quiet
++                        isDisabled={!curl}
++                        tip={curl ? t('req.curlSafe') : t('req.curlUnavailable')}
++                        onPress={() => {
++                          if (curl) void copy(curl);
++                        }}
++                      >
++                        <Copy />
++                        {t('req.copyCurl')}
++                      </Button>
 +                    </div>
 +                  )}
-+                  <div className="rp-req-timeline">
++                </div>
++
++                {inspectorTab === 'general' && (
++                  <div className="rp-req-cards">
 +                    <div className="rp-req-card">
-+                      <span className="rp-req-card-title">{t('req.stageDecision')}</span>
++                      <span className="rp-req-card-title">{t('req.cardProtocolClient')}</span>
 +                      <span className="rp-req-card-line">
-+                        {selectedRow.decisionMs !== null ? `${selectedRow.decisionMs} ms` : '< 1 ms'}
++                        {selectedRow.httpMethod ? `${selectedRow.httpMethod} (${selectedRow.via})` : `${selectedRow.protocol} (${selectedRow.via})`}
++                      </span>
++                      <TextTooltip className="rp-req-card-muted" text={selectedRow.processPath ?? selectedRow.src}>
++                        {selectedRow.pid ? `PID ${selectedRow.pid} · ${selectedRow.processPath ?? selectedRow.src}` : selectedRow.src}
++                      </TextTooltip>
++                    </div>
++
++                    <div className="rp-req-card">
++                      <span className="rp-req-card-title">{t('req.cardTraffic')}</span>
++                      <span className="rp-req-card-line">
++                        {t('req.colUp')}: {selectedRow.uploadText} · {t('req.colDown')}: {selectedRow.downloadText}
 +                      </span>
 +                      <span className="rp-req-card-muted">
-+                        {selectedRow.ruleBadge.kind} {selectedRow.ruleBadge.detail || selectedRow.ruleBadge.raw}
++                        {t('req.colDuration')}: {selectedRow.durationText} ({selectedRow.startedAtText})
 +                      </span>
 +                    </div>
 +
 +                    <div className="rp-req-card">
-+                      <span className="rp-req-card-title">{t('req.stageDial')}</span>
++                      <span className="rp-req-card-title">{t('req.cardPolicyRule')}</span>
 +                      <span className="rp-req-card-line">
-+                        {selectedRow.state === 'blocked'
-+                          ? t('req.dialSkippedBlocked')
-+                          : selectedRow.dialMs !== null
-+                            ? `${selectedRow.dialMs} ms`
-+                            : '—'}
++                        <OutboundTag {...outboundTag(selectedRow.outbound ?? 'direct', groups, t)} />
++                        {selectedRow.chainText ? ` → ${selectedRow.chainText}` : ''}
 +                      </span>
 +                      <span className="rp-req-card-muted">
-+                        {selectedRow.relayEndpoint ?? selectedRow.remoteIp ?? selectedRow.outbound ?? '—'}
++                        <RuleRef
++                          expression={selectedRow.ruleBadge.raw}
++                          href={resourceRuleLinks.get(selectedRow.ruleId ?? '') ?? ruleHref(selectedRow.ruleId, rulesListed)}
++                        />
 +                      </span>
 +                    </div>
 +
 +                    <div className="rp-req-card">
-+                      <span className="rp-req-card-title">{t('req.stageLifecycle')}</span>
++                      <span className="rp-req-card-title">{t('req.cardRemote')}</span>
 +                      <span className="rp-req-card-line">
-+                        {selectedRow.stateLabel} · {selectedRow.durationText}
++                        {t('req.remoteIpLabel')}: {selectedRow.remoteIp ?? '—'}
 +                      </span>
 +                      <span className="rp-req-card-muted">
-+                        {selectedRow.startedAtText} → {selectedRow.endedAtText}
++                        {selectedRow.relayEndpoint
++                          ? `${t('req.relayServerLabel')}: ${selectedRow.relayEndpoint}`
++                          : `${t('req.hostLabel')}: ${selectedRow.domain ?? selectedRow.dst}`}
 +                      </span>
 +                    </div>
 +                  </div>
-+                </>
-+              )}
++                )}
 +
-+              {inspectorTab === 'dns' && (
-+                flowDetailResource.loading && !flowDetail ? (
-+                  <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
-+                ) : dnsRecords.length === 0 ? (
-+                  <div className="rp-req-note-box">
-+                    <span className="rp-req-card-muted">{t('req.dnsEmpty')}</span>
-+                  </div>
-+                ) : (
-+                  <div className="rp-req-dns-list">
-+                    {dnsRecords.map(rec => (
-+                      <div key={`${rec.seq}-${rec.qtype}`} className="rp-req-card">
-+                        <span className="rp-req-card-title">
-+                          {rec.qtype} · {rec.status} · {rec.elapsed_ms} ms
-+                          {rec.cached ? ` · ${t('req.dnsCached')}` : ''}
-+                        </span>
-+                        <span className="rp-req-card-muted">{rec.upstream ?? '—'}</span>
-+                        {rec.answers.length === 0 ? (
-+                          <span className="rp-req-card-muted">{t('req.dnsNoAnswers')}</span>
-+                        ) : (
-+                          <div className="rp-req-kv-list">
-+                            {rec.answers.map((ans, idx) => (
-+                              <div key={idx} className="rp-req-kv-row">
-+                                <span className="rp-req-kv-k">
-+                                  {ans.type} ({ans.ttl}s)
-+                                </span>
-+                                <span className="rp-req-kv-v">{ans.data}</span>
-+                              </div>
-+                            ))}
-+                          </div>
-+                        )}
-+                      </div>
-+                    ))}
-+                  </div>
-+                )
-+              )}
-+
-+              {inspectorTab === 'http' && (
-+                flowDetailResource.loading && !flowDetail ? (
-+                  <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
-+                ) : httpPreview ? (
++                {inspectorTab === 'timing' && (
 +                  <>
-+                    <div className="rp-req-http-grid">
-+                      <div className="rp-req-card">
-+                        <span className="rp-req-card-title">{t('req.httpRequestSection')}</span>
-+                        <span className="rp-req-card-line">
-+                          {selectedRow.httpMethod ?? 'HTTP'} {httpPreview.request_url ?? selectedRow.dst}
++                    {selectedRow.failed && (
++                      <div className="rp-req-error-box">
++                        <span className="rp-req-error-title">
++                          {selectedRow.state === 'blocked' ? t('req.blockedDiagnosisTitle') : t('req.failedDiagnosisTitle')}
++                          {selectedRow.failureStage ? ` [${selectedRow.failureStage}]` : ''}
 +                        </span>
-+                        <div className="rp-req-kv-list">
-+                          {httpPreview.request_headers.map(([k, v], idx) => (
-+                            <div key={idx} className="rp-req-kv-row">
-+                              <span className="rp-req-kv-k">{k}</span>
-+                              <span className="rp-req-kv-v">{v}</span>
-+                            </div>
-+                          ))}
-+                        </div>
-+                      </div>
-+
-+                      <div className="rp-req-card">
-+                        <span className="rp-req-card-title">{t('req.httpResponseSection')}</span>
-+                        <span className="rp-req-card-line">{httpPreview.status_line ?? '—'}</span>
-+                        <div className="rp-req-kv-list">
-+                          {httpPreview.response_headers.map(([k, v], idx) => (
-+                            <div key={idx} className="rp-req-kv-row">
-+                              <span className="rp-req-kv-k">{k}</span>
-+                              <span className="rp-req-kv-v">{v}</span>
-+                            </div>
-+                          ))}
-+                        </div>
-+                      </div>
-+                    </div>
-+                    <span className="rp-req-card-muted">{t('req.httpHeadersRedacted')}</span>
-+                    {(httpPreview.response_body_preview || httpPreview.response_body_binary) && (
-+                      <div className="rp-req-card">
-+                        <span className="rp-req-card-title">
-+                          {t('req.httpBodyLabel')}
-+                          {httpPreview.response_body_truncated
-+                            ? ` · ${t('req.httpBodyTruncated', {bytes: httpPreview.response_body_bytes})}`
-+                            : ''}
-+                        </span>
-+                        {httpPreview.response_body_binary ? (
-+                          <span className="rp-req-card-muted">
-+                            {t('req.httpBodyBinary', {bytes: httpPreview.response_body_bytes})}
-+                          </span>
-+                        ) : (
-+                          <pre className="rp-req-pre">{httpPreview.response_body_preview}</pre>
-+                        )}
++                        <span>{selectedRow.error ?? t('req.failedNoDetail')}</span>
 +                      </div>
 +                    )}
++                    <div className="rp-req-timeline">
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">{t('req.stageDecision')}</span>
++                        <span className="rp-req-card-line">{selectedRow.decisionMs !== null ? `${selectedRow.decisionMs} ms` : '< 1 ms'}</span>
++                        <span className="rp-req-card-muted">
++                          {selectedRow.ruleBadge.kind} {selectedRow.ruleBadge.detail || selectedRow.ruleBadge.raw}
++                        </span>
++                      </div>
++
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">{t('req.stageDial')}</span>
++                        <span className="rp-req-card-line">
++                          {selectedRow.state === 'blocked' ? t('req.dialSkippedBlocked') : selectedRow.dialMs !== null ? `${selectedRow.dialMs} ms` : '—'}
++                        </span>
++                        <span className="rp-req-card-muted">{selectedRow.relayEndpoint ?? selectedRow.remoteIp ?? selectedRow.outbound ?? '—'}</span>
++                      </div>
++
++                      <div className="rp-req-card">
++                        <span className="rp-req-card-title">{t('req.stageLifecycle')}</span>
++                        <span className="rp-req-card-line">
++                          {selectedRow.stateLabel} · {selectedRow.durationText}
++                        </span>
++                        <span className="rp-req-card-muted">
++                          {selectedRow.startedAtText} → {selectedRow.endedAtText}
++                        </span>
++                      </div>
++                    </div>
 +                  </>
-+                ) : (
-+                  <div className="rp-req-note-box">
-+                    <span className="rp-req-note-title">
-+                      {selectedRow.protocol === 'HTTPS' ? t('req.httpEncryptedTitle') : t('req.httpNoPayloadTitle')}
-+                    </span>
-+                    <span className="rp-req-card-muted">
-+                      {selectedRow.protocol === 'HTTPS' ? t('req.httpEncryptedHint') : t('req.httpNoPayloadHint')}
-+                    </span>
-+                  </div>
-+                )
-+              )}
-+            </div>
++                )}
++
++                {inspectorTab === 'dns' &&
++                  (flowDetailResource.loading && !flowDetail ? (
++                    <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
++                  ) : dnsRecords.length === 0 ? (
++                    <div className="rp-req-note-box">
++                      <span className="rp-req-card-muted">{t('req.dnsEmpty')}</span>
++                    </div>
++                  ) : (
++                    <div className="rp-req-dns-list">
++                      {dnsRecords.map(rec => (
++                        <div key={`${rec.seq}-${rec.qtype}`} className="rp-req-card">
++                          <span className="rp-req-card-title">
++                            {rec.qtype} · {rec.status} · {rec.elapsed_ms} ms
++                            {rec.cached ? ` · ${t('req.dnsCached')}` : ''}
++                          </span>
++                          <span className="rp-req-card-muted">{rec.upstream ?? '—'}</span>
++                          {rec.answers.length === 0 ? (
++                            <span className="rp-req-card-muted">{t('req.dnsNoAnswers')}</span>
++                          ) : (
++                            <div className="rp-req-kv-list">
++                              {rec.answers.map((ans, idx) => (
++                                <div key={idx} className="rp-req-kv-row">
++                                  <span className="rp-req-kv-k">
++                                    {ans.type} ({ans.ttl}s)
++                                  </span>
++                                  <span className="rp-req-kv-v">{ans.data}</span>
++                                </div>
++                              ))}
++                            </div>
++                          )}
++                        </div>
++                      ))}
++                    </div>
++                  ))}
++
++                {inspectorTab === 'http' &&
++                  (flowDetailResource.loading && !flowDetail ? (
++                    <SkeletonBody shape="rows" count={3} label={t('req.httpLoading')} />
++                  ) : flowDetailResource.error ? (
++                    <ErrorMessage error={flowDetailResource.error} onRetry={flowDetailResource.refetch} />
++                  ) : httpPreview ? (
++                    (() => {
++                      const hasResponseBody = Boolean(httpPreview.response_body_preview || httpPreview.response_body_binary);
++                      const hasRequestBody = Boolean(renderedRequestBody);
++                      const requestPanel = (
++                        <div className="rp-req-card rp-req-http-pane">
++                          <div className="rp-req-body-head">
++                            <span className="rp-req-card-title">{t('req.httpRequestSection')}</span>
++                            {hasRequestBody && (
++                              <Button
++                                small
++                                quiet
++                                onPress={() => {
++                                  void copy(renderedRequestBody);
++                                }}
++                              >
++                                <Copy />
++                                {t('req.copyBody')}
++                              </Button>
++                            )}
++                          </div>
++                          <span className="rp-req-card-line" title={httpPreview.request_url ?? selectedRow.dst}>
++                            {selectedRow.httpMethod ?? 'HTTP'} {httpPreview.request_url ?? selectedRow.dst}
++                          </span>
++                          {httpPreview.request_body_incomplete && <span className="rp-req-warning">{t('req.httpIncomplete')}</span>}
++                          {httpPreview.request_headers_truncated && <span className="rp-req-warning">{t('req.httpHeadersTruncated')}</span>}
++                          {httpPreview.request_body_truncated && <span className="rp-req-warning">{t('req.httpRequestTruncated')}</span>}
++                          {httpPreview.request_decode_failed && <span className="rp-req-warning">{t('req.httpDecodeFailed')}</span>}
++                          {httpPreview.request_body_binary ? (
++                            <span className="rp-req-card-muted">{t('req.httpRequestBinary')}</span>
++                          ) : hasRequestBody ? (
++                            <pre className="rp-req-pre rp-req-pre-grow">{renderedRequestBody}</pre>
++                          ) : (
++                            <span className="rp-req-card-muted">{t(httpPreview.request_body_omitted ? 'req.httpBodyOmitted' : 'req.noReqBody')}</span>
++                          )}
++                          <details key={`req-h-${selectedRow.id}-${hasRequestBody ? 'b' : 'nb'}`} className="rp-req-details" open={!hasRequestBody}>
++                            <summary className="rp-req-details-summary">{t('req.reqHeadersLabel', {n: httpPreview.request_headers.length})}</summary>
++                            <div className="rp-req-kv-list">
++                              {httpPreview.request_headers.map(([k, v], idx) => (
++                                <div key={idx} className="rp-req-kv-row">
++                                  <span className="rp-req-kv-k">{k}</span>
++                                  <span className="rp-req-kv-v">{v}</span>
++                                </div>
++                              ))}
++                            </div>
++                          </details>
++                        </div>
++                      );
++                      const responsePanel = (
++                        <div className="rp-req-card rp-req-http-pane">
++                          <div className="rp-req-body-head">
++                            <span className="rp-req-card-title">
++                              {t('req.httpResponseSection')}
++                              {httpPreview.response_body_truncated ? ` · ${t('req.httpBodyTruncated', {bytes: httpPreview.response_body_bytes})}` : ''}
++                            </span>
++                            {!httpPreview.response_body_binary && renderedResponseBody && (
++                              <Button
++                                small
++                                quiet
++                                onPress={() => {
++                                  void copy(renderedResponseBody);
++                                }}
++                              >
++                                <Copy />
++                                {t('req.copyBody')}
++                              </Button>
++                            )}
++                          </div>
++                          <span className="rp-req-card-line">{httpPreview.status_line ?? '—'}</span>
++                          {httpPreview.response_body_incomplete && <span className="rp-req-warning">{t('req.httpIncomplete')}</span>}
++                          {httpPreview.response_headers_truncated && <span className="rp-req-warning">{t('req.httpHeadersTruncated')}</span>}
++                          {httpPreview.response_decode_failed && <span className="rp-req-warning">{t('req.httpDecodeFailed')}</span>}
++                          {httpPreview.response_body_binary ? (
++                            <span className="rp-req-card-muted">{t('req.httpBodyBinary', {bytes: httpPreview.response_body_bytes})}</span>
++                          ) : renderedResponseBody ? (
++                            <pre className="rp-req-pre rp-req-pre-grow">{renderedResponseBody}</pre>
++                          ) : (
++                            <span className="rp-req-card-muted">{t(httpPreview.response_body_omitted ? 'req.httpBodyOmitted' : 'req.noResBody')}</span>
++                          )}
++                          <details key={`res-h-${selectedRow.id}-${hasResponseBody ? 'b' : 'nb'}`} className="rp-req-details" open={!hasResponseBody}>
++                            <summary className="rp-req-details-summary">{t('req.resHeadersLabel', {n: httpPreview.response_headers.length})}</summary>
++                            <div className="rp-req-kv-list">
++                              {httpPreview.response_headers.map(([k, v], idx) => (
++                                <div key={idx} className="rp-req-kv-row">
++                                  <span className="rp-req-kv-k">{k}</span>
++                                  <span className="rp-req-kv-v">{v}</span>
++                                </div>
++                              ))}
++                            </div>
++                          </details>
++                        </div>
++                      );
++                      return (
++                        <>
++                          <div className="rp-req-help">
++                            {t('req.httpFirstOnly')} {!curl ? t('req.curlUnavailable') : t('req.curlSafe')}
++                          </div>
++                          {httpPane === 'split' ? (
++                            <div className="rp-req-http-grid">
++                              {requestPanel}
++                              {responsePanel}
++                            </div>
++                          ) : httpPane === 'request' ? (
++                            requestPanel
++                          ) : (
++                            responsePanel
++                          )}
++                        </>
++                      );
++                    })()
++                  ) : (
++                    <div className="rp-req-note-box">
++                      <span className="rp-req-note-title">
++                        {selectedRow.protocol === 'QUIC'
++                          ? t('req.httpQuicTitle')
++                          : selectedRow.protocol === 'HTTPS'
++                            ? t('req.httpEncryptedTitle')
++                            : t('req.httpNoPayloadTitle')}
++                      </span>
++                      <span className="rp-req-help">{t(hint)}</span>
++                      {(selectedRow.failureStage || selectedRow.error) && (
++                        <span className="rp-req-warning">{[selectedRow.failureStage, selectedRow.error].filter(Boolean).join(' · ')}</span>
++                      )}
++                      {mitmSupported && (selectedRow.protocol === 'QUIC' || selectedRow.protocol === 'HTTPS') && (
++                        <div className="rp-cluster">
++                          <Button small accent={Boolean(seed)} onPress={() => openMitmModal(seed)}>
++                            {seed ? `${t('req.mitmEnableDomainBtn')} (${seed})` : t('req.mitmBtn')}
++                          </Button>
++                        </div>
++                      )}
++                    </div>
++                  ))}
++              </div>
++            </>
 +          )}
 +        </section>
 +      </div>
++
++      {mitmOpen && (
++        <ModalDialog
++          isOpen={mitmOpen}
++          title={t('req.mitmModalTitle')}
++          scrollBody
++          locked={mitmBusy}
++          onOpenChange={open => {
++            if (!open && !mitmBusy) setMitmOpen(false);
++          }}
++          footer={() => (
++            <>
++              <Button quiet isDisabled={mitmBusy} onPress={() => setMitmOpen(false)}>
++                {t('ui.close')}
++              </Button>
++              {mitmStatus?.config_error ? (
++                <Button negative isDisabled={mitmBusy || !mitmStatus.revision || mitmStatus.revision === 'unreadable'} onPress={() => setConfirmation('reset')}>
++                  {t('req.mitmReset')}
++                </Button>
++              ) : (
++                mitmStatus && (
++                  <Button accent isDisabled={mitmBusy || disableSave} isPending={mitmAction === 'save'} onPress={() => void saveMitmConfig()}>
++                    {t('req.saveBtn')}
++                  </Button>
++                )
++              )}
++            </>
++          )}
++        >
++          {writeError && (
++            <div role="alert" className="rp-req-error-box">
++              <span>{writeError}</span>
++              <Button small onPress={() => void openMitmModal()}>
++                {t('req.mitmRefresh')}
++              </Button>
++            </div>
++          )}
++          {loadError ? (
++            <ErrorMessage error={loadError} onRetry={() => openMitmModal()} />
++          ) : !mitmStatus ? (
++            <SkeletonBody shape="rows" count={3} label={t('req.mitmLoading')} />
++          ) : mitmStatus.config_error ? (
++            <ErrorMessage error={new Error(mitmStatus.config_error)} onRetry={() => openMitmModal()} />
++          ) : (
++            <div className="rp-req-mitm-form" inert={mitmBusy}>
++              <Switch isSelected={mitmEnabledDraft} onChange={setMitmEnabledDraft}>
++                {t('req.mitmEnable')}
++              </Switch>
++              <span className="rp-req-help">{t('req.mitmEnableHint')}</span>
++
++              <div className="rp-req-mitm-steps">
++                <span>
++                  <strong>{t('req.mitmStep1')}</strong>
++                </span>
++                <span>{t('req.mitmStep2')}</span>
++                <span>{t('req.mitmStep3')}</span>
++              </div>
++
++              <div className="rp-req-ca-card">
++                <div className="rp-req-body-head">
++                  <strong>{t('req.mitmCaTitle')}</strong>
++                  <div className="rp-cluster">
++                    <Button
++                      small
++                      quiet
++                      isPending={mitmAction === 'download'}
++                      isDisabled={Boolean(mitmStatus.ca_error)}
++                      onPress={() => void handleCa('download')}
++                    >
++                      <Download />
++                      {t('req.mitmCaDownload')}
++                    </Button>
++                    <Button small quiet isPending={mitmAction === 'regenerate'} onPress={() => setConfirmation('regenerate')}>
++                      {t('req.mitmCaRegenerate')}
++                    </Button>
++                  </div>
++                </div>
++                {mitmStatus.ca_error ? (
++                  <span className="rp-req-warning" role="alert">
++                    {t('req.mitmCaInvalid')} {mitmStatus.ca_error}
++                  </span>
++                ) : mitmStatus.ca.exists ? (
++                  <>
++                    <span className="rp-req-ca-fp">SHA-256: {mitmStatus.ca.fingerprint_sha256}</span>
++                    <span className="rp-req-ca-fp">{certPath}</span>
++                    <span className="rp-req-help">{t('req.mitmTrustUnknown')}</span>
++                  </>
++                ) : (
++                  <span className="rp-req-help">{t('req.mitmCaNotReady')}</span>
++                )}
++                {mitmStatus.ca.exists && !mitmStatus.ca_error && !/["$`\r\n]/.test(certPath) && (
++                  <>
++                    <div className="rp-req-body-head" style={{marginTop: 2}}>
++                      <span className="rp-req-card-muted">{t('req.mitmTrustGuide')}</span>
++                      <Button
++                        small
++                        quiet
++                        onPress={() => {
++                          const cmds = `# Windows (Admin)\ncertutil -addstore -f Root "${certPath}"\n# macOS\nsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${certPath}"\n# Linux (Debian/Ubuntu)\nsudo cp "${certPath}" /usr/local/share/ca-certificates/lemonvpn-ca.crt && sudo update-ca-certificates`;
++                          void copy(cmds);
++                        }}
++                      >
++                        <Copy />
++                        {t('req.mitmCopyCmd')}
++                      </Button>
++                    </div>
++                    <pre className="rp-req-pre">{`# Windows (Admin)\ncertutil -addstore -f Root "${certPath}"\n# macOS\nsudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "${certPath}"\n# Linux (Debian/Ubuntu)\nsudo cp "${certPath}" /usr/local/share/ca-certificates/lemonvpn-ca.crt && sudo update-ca-certificates`}</pre>
++                  </>
++                )}
++              </div>
++
++              <span className="rp-req-help">{t('req.mitmLimit')}</span>
++              <div className="rp-req-mitm-label">
++                <TextArea label={t('req.mitmHostsLabel')} value={mitmHostsDraft} onChange={setMitmHostsDraft} placeholder={t('req.mitmHostsPlaceholder')} />
++                <div className="rp-req-body-head">
++                  <Button
++                    small
++                    quiet
++                    onPress={() => {
++                      const lines = splitLines(mitmHostsDraft);
++                      if (!lines.includes('*')) setMitmHostsDraft(['*', ...lines].join('\n'));
++                      setMitmEnabledDraft(true);
++                    }}
++                  >
++                    {t('req.mitmAddWildcardBtn')}
++                  </Button>
++                </div>
++              </div>
++              <TextArea
++                label={t('req.mitmExcludeLabel')}
++                value={mitmExcludeDraft}
++                onChange={setMitmExcludeDraft}
++                placeholder={t('req.mitmExcludePlaceholder')}
++              />
++
++              {listIssue && (
++                <span role="alert" className="rp-req-warning">
++                  {t(listIssue)}
++                </span>
++              )}
++              <Switch isSelected={mitmBlockQuicDraft} onChange={setMitmBlockQuicDraft}>
++                {t('req.mitmBlockQuic')}
++              </Switch>
++
++              <div className="rp-req-body-head">
++                <Switch isSelected={mitmBodiesDraft} onChange={setMitmBodiesDraft}>
++                  {t('req.mitmCaptureBodies')}
++                </Switch>
++                <Segmented
++                  label={t('req.mitmMaxBody')}
++                  value={mitmMaxBodyDraft}
++                  onChange={setMitmMaxBodyDraft}
++                  items={[
++                    ['16384', '16 KB'],
++                    ['65536', '64 KB'],
++                    ['131072', '128 KB'],
++                    ['262144', '256 KB']
++                  ]}
++                />
++              </div>
++            </div>
++          )}
++        </ModalDialog>
++      )}
++
++      {confirmation && (
++        <ConfirmDialog
++          isOpen
++          title={t(confirmation === 'reset' ? 'req.mitmReset' : 'req.mitmCaRegenerate')}
++          confirmLabel={t(confirmation === 'reset' ? 'req.mitmReset' : 'req.mitmCaRegenerate')}
++          onCancel={() => {
++            if (!mitmBusy) setConfirmation(null);
++          }}
++          isPending={mitmBusy}
++          onConfirm={() => (confirmation === 'reset' ? void saveMitmConfig(true) : void handleCa('regenerate'))}
++        >
++          {t(confirmation === 'reset' ? 'req.mitmResetConfirm' : 'req.mitmRegenerateConfirm')}
++        </ConfirmDialog>
++      )}
 +
 +      <RuleDialog dialog={quickRule.dialog} />
 +    </div>

@@ -28,6 +28,26 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
+// A loopback bridge socket can also carry traffic from another device.
+// Never use the router's loopback address as proof of the original sender.
+fn local_inspection_allowed(
+    lan: bool,
+    bridged: bool,
+    source: Option<SocketAddr>,
+    has_local_process: bool,
+) -> bool {
+    if lan || !bridged {
+        return !lan;
+    }
+    match source.map(|addr| addr.ip()) {
+        Some(ip) if ip.is_loopback() => true,
+        Some(ip) if crate::platform::process::is_fake_ip(ip) => has_local_process,
+        Some(std::net::IpAddr::V4(ip)) => flows::cached_local_ipv4s().contains(&ip),
+        Some(std::net::IpAddr::V6(_)) => false,
+        None => has_local_process,
+    }
+}
+
 pub fn handle(client: TcpStream) -> io::Result<()> {
     handle_inner(client, false, None, None)
 }
@@ -133,14 +153,15 @@ fn handle_inner(
     }
 
     let raw_peer = client.peer_addr().ok();
-    let (tun_src, tun_proc) = if bridged {
+    let (tun_src, tun_proc, unambiguous) = if bridged {
         crate::compat::resolve_tun_client(&host, port, "tcp")
     } else {
-        (None, None)
+        (None, None, true)
     };
     if process.is_none() {
         process = tun_proc;
     }
+    let inspect = unambiguous && local_inspection_allowed(lan, bridged, tun_src, process.is_some());
     let peer = tun_src.or(raw_peer);
     let decide_started = Instant::now();
     let decision = config::decide_connection_for(&host, port, peer, "tcp", process, bridged);
@@ -167,6 +188,9 @@ fn handle_inner(
     let flow = peer.map(|peer| {
         let guard = flows::begin(peer, &host, port, domain, domain_source, &decision);
         guard.set_inbound(via_tag, None, Some(decision_ms));
+        if !inspect {
+            guard.mark_lan();
+        }
         guard
     });
 
@@ -191,6 +215,24 @@ fn handle_inner(
                 Some(logs::fields(&[("via", via_tag)])),
             );
             reply(&mut client, REP_SUCCEEDED)?;
+            if inspect && port == 443 && domain.is_some() && crate::mitm::should_intercept(&host) {
+                return crate::mitm::relay_tls_http(client, upstream, peer, flow, &decision, &host, port, stop);
+            }
+            if inspect && port != 443 && port != 8443 {
+                let req_tap = flow.as_ref().and_then(|f| f.request_tap(&host, port));
+                let res_tap = flow.as_ref().and_then(|f| f.response_tap());
+                return proxy::tunnel_with_peer_and_taps(
+                    client,
+                    upstream,
+                    peer,
+                    flow,
+                    &decision,
+                    (&host, port),
+                    stop,
+                    req_tap,
+                    res_tap,
+                );
+            }
             proxy::tunnel_with_peer(client, upstream, peer, flow, &decision, (&host, port), stop)
         }
         Err(err) => {
@@ -218,6 +260,7 @@ fn handle_inner(
 }
 
 struct UdpFlow {
+    local: bool,
     live: crate::connections::Live,
     relay: crate::compat::Datagram,
     last: Instant,
@@ -310,19 +353,30 @@ fn udp_associate(
             if flows.get(&key).is_some_and(|flow| flow.live.closed()) {
                 flows.remove(&key);
             }
+            // Matching a TUN source claims a connection. Reuse that decision
+            // for the whole association, including the UDP policy check.
+            let block_quic = !lan && port == 443 && crate::mitm::should_block_quic(&host);
+            if block_quic && flows.get(&key).is_some_and(|flow| flow.local) {
+                continue;
+            }
             let mut sent = false;
             for attempt in 0..2 {
                 if !flows.contains_key(&key) {
                     if flows.len() >= 128 {
                         break;
                     }
-                    let (tun_src, tun_proc) = if bridged {
+                    let (tun_src, tun_proc, unambiguous) = if bridged {
                         crate::compat::resolve_tun_client(&host, port, "udp")
                     } else {
-                        (None, None)
+                        (None, None, true)
                     };
                     let effective_from = tun_src.unwrap_or(from);
                     let effective_proc = process.clone().or(tun_proc);
+                    let local = unambiguous
+                        && local_inspection_allowed(lan, bridged, tun_src, effective_proc.is_some());
+                    if local && block_quic {
+                        break;
+                    }
                     let via_udp = if bridged { "tun-udp" } else { "socks5-udp" };
                     let decide_started = Instant::now();
                     let decision = config::decide_connection_for(
@@ -347,6 +401,9 @@ fn udp_associate(
                         Err(err) => {
                             let failed_flow = flows::begin_udp(effective_from, &host, port, &decision);
                             failed_flow.set_inbound(via_udp, None, Some(decision_ms));
+                            if !local {
+                                failed_flow.mark_lan();
+                            }
                             failed_flow.fail("dial", err.to_string());
                             crate::outbounds::record_error(&decision);
                             break;
@@ -354,6 +411,9 @@ fn udp_associate(
                     };
                     let flow = flows::begin_udp(effective_from, &host, port, &decision);
                     flow.set_inbound(via_udp, None, Some(decision_ms));
+                    if !local {
+                        flow.mark_lan();
+                    }
                     flow.record_dial(dial_started.elapsed().as_millis() as u64, None);
                     let meter = crate::outbounds::Meter::open(&decision);
                     crate::state::connection_opened();
@@ -362,6 +422,7 @@ fn udp_associate(
                     flows.insert(
                         key.clone(),
                         UdpFlow {
+                            local,
                             live,
                             relay,
                             last: Instant::now(),
@@ -471,4 +532,19 @@ fn reply(client: &mut TcpStream, code: u8) -> io::Result<()> {
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::local_inspection_allowed;
+
+    #[test]
+    fn shared_or_unattributed_bridged_connections_are_not_local() {
+        let loopback = Some(([127, 0, 0, 1], 12000).into());
+        assert!(!local_inspection_allowed(true, false, loopback, true));
+        assert!(!local_inspection_allowed(true, true, loopback, true));
+        assert!(!local_inspection_allowed(false, true, None, false));
+        assert!(local_inspection_allowed(false, false, None, false));
+        assert!(local_inspection_allowed(false, true, loopback, false));
+    }
 }

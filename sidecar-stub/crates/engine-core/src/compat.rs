@@ -1306,12 +1306,14 @@ fn fetch_tun_connections_snapshot(force: bool) -> Vec<Value> {
     }
 }
 
+type TunAttribution = (Option<SocketAddr>, Option<crate::platform::process::ProcessInfo>, bool);
+
 fn match_tun_connection_in(
     entries: &[Value],
     host: &str,
     port: u16,
     network: &str,
-) -> Option<(Option<SocketAddr>, Option<crate::platform::process::ProcessInfo>)> {
+) -> Option<TunAttribution> {
     let port_str = port.to_string();
     let cache = TUN_CONNS_CACHE.get()?;
     let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -1372,6 +1374,14 @@ fn match_tun_connection_in(
         (Some(ip), Some(p)) if !ip.is_unspecified() => Some(SocketAddr::new(ip, p)),
         _ => None,
     };
+    // The best match is useful for display, but destination alone cannot tell
+    // us which device sent this connection if there are multiple source IPs.
+    let unambiguous = real_src.is_some_and(|source| {
+        matches_list.iter().all(|(_, _, candidate)| {
+            candidate.get("sourceIP").and_then(Value::as_str)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok()) == Some(source.ip())
+        })
+    });
 
     let raw_proc_path = meta
         .get("processPath")
@@ -1397,7 +1407,7 @@ fn match_tun_connection_in(
             pinfo = crate::platform::process::owner(src_addr, network);
         }
     }
-    Some((real_src, pinfo))
+    Some((real_src, pinfo, unambiguous))
 }
 
 /// Resolves the real client (LAN device IP/port + local desktop application process)
@@ -1407,7 +1417,7 @@ pub(crate) fn resolve_tun_client(
     host: &str,
     port: u16,
     network: &str,
-) -> (Option<SocketAddr>, Option<crate::platform::process::ProcessInfo>) {
+) -> TunAttribution {
     let entries = fetch_tun_connections_snapshot(false);
     let mut result = match_tun_connection_in(&entries, host, port, network);
     if result.is_none() {
@@ -1416,7 +1426,7 @@ pub(crate) fn resolve_tun_client(
             result = match_tun_connection_in(&fresh, host, port, network);
         }
     }
-    let (mut src, mut proc_info) = result.unwrap_or((None, None));
+    let (mut src, mut proc_info, unambiguous) = result.unwrap_or((None, None, false));
     if proc_info.is_none() {
         if let Some((os_src, os_proc)) = crate::platform::process::tun_owner(host, port, network) {
             if src.is_none() {
@@ -1425,7 +1435,7 @@ pub(crate) fn resolve_tun_client(
             proc_info = Some(os_proc);
         }
     }
-    (src, proc_info)
+    (src, proc_info, unambiguous)
 }
 pub(crate) fn refresh_tun_processes() {
     // Query accepted configuration before acquiring the bridge lock (fixed lock order).
@@ -2174,6 +2184,27 @@ pub(crate) fn apply_process_names(names:Vec<String>)->io::Result<()>{
 #[cfg(test)]
 mod health_lock_tests {
     use super::*;
+
+    #[test]
+    fn mixed_tun_sources_do_not_authorize_inspection_by_destination() {
+        TUN_CONNS_CACHE.get_or_init(|| Mutex::new(TunConnectionsCache {
+            fetched_at: Instant::now(),
+            unsupported_until: None,
+            entries: vec![],
+            claimed_ids: Default::default(),
+        }));
+        let entry = |ip: &str| serde_json::json!({
+            "metadata": {
+                "sourceIP": ip, "sourcePort": "12345", "network": "tcp",
+                "host": "preview.example.test", "destinationPort": "443", "process": "sample"
+            }
+        });
+        let entries = [entry("127.0.0.1"), entry("192.0.2.5")];
+        let local = match_tun_connection_in(&entries[..1], "preview.example.test", 443, "tcp").unwrap();
+        let mixed = match_tun_connection_in(&entries, "preview.example.test", 443, "tcp").unwrap();
+        assert!(local.2);
+        assert!(!mixed.2);
+    }
 
     #[test]
     fn try_lock_briefly_waits_for_short_contention_and_times_out_when_wedged() {

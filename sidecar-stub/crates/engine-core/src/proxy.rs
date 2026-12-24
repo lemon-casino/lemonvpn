@@ -443,6 +443,21 @@ pub(crate) fn tunnel_with_peer_and_tap(
     inbound_stop: Option<&std::sync::atomic::AtomicBool>,
     response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
 ) -> io::Result<()> {
+    tunnel_with_peer_and_taps(client, upstream, peer, flow, decision, target, inbound_stop, None, response_tap)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn tunnel_with_peer_and_taps(
+    client: TcpStream,
+    upstream: TcpStream,
+    peer: Option<SocketAddr>,
+    flow: Option<flows::Guard>,
+    decision: &config::Decision,
+    target: (&str, u16),
+    inbound_stop: Option<&std::sync::atomic::AtomicBool>,
+    request_tap: Option<Arc<Mutex<flows::HttpRequestTap>>>,
+    response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
+) -> io::Result<()> {
     let mut flow = flow;
     let flow_id = flow.as_ref().map(|flow| flow.id().to_owned()).unwrap_or_default();
     let started = Instant::now();
@@ -500,6 +515,7 @@ pub(crate) fn tunnel_with_peer_and_tap(
         upload: true,
         relay: Arc::clone(&relay),
         feedback: None,
+        request_tap: request_tap.clone(),
         response_tap: None,
     };
     let mut upstream_write = RelayWriter {
@@ -515,10 +531,20 @@ pub(crate) fn tunnel_with_peer_and_tap(
         }),
     };
     let upload_relay = Arc::clone(&relay);
+    let upload_req_tap = request_tap.clone();
     let upload = thread::Builder::new()
         .name("tunnel-upload".into())
         .spawn(move || {
             let result = io::copy(&mut client_read, &mut upstream_write);
+            if let Some(tap) = &upload_req_tap {
+                if let Ok(mut guard) = tap.lock() {
+                    if result.is_ok() && !upload_relay.stopped() {
+                        guard.finalize();
+                    } else {
+                        guard.abort();
+                    }
+                }
+            }
             upload_relay.client_done.store(true, Ordering::Release);
             if result.is_err() {
                 upload_relay.abort();
@@ -537,6 +563,7 @@ pub(crate) fn tunnel_with_peer_and_tap(
         upload: false,
         relay: Arc::clone(&relay),
         feedback: feedback.clone(),
+        request_tap: None,
         response_tap: response_tap.clone(),
     };
     let mut client_write = RelayWriter {
@@ -548,7 +575,11 @@ pub(crate) fn tunnel_with_peer_and_tap(
     let download = io::copy(&mut upstream_read, &mut client_write);
     if let Some(tap) = &response_tap {
         if let Ok(mut guard) = tap.lock() {
-            guard.finalize();
+            if download.is_ok() && !relay.stopped() {
+                guard.finalize();
+            } else {
+                guard.abort();
+            }
         }
     }
     let download_error = download.as_ref().err().map(|e| format!("{:?}", e.kind())).unwrap_or_default();
@@ -907,10 +938,10 @@ impl Write for RelayWriter {
 }
 
 /// Counts one open tunnel for as long as it exists, however it ends.
-struct OpenConnection;
+pub(crate) struct OpenConnection;
 
 impl OpenConnection {
-    fn new() -> OpenConnection {
+    pub(crate) fn new() -> OpenConnection {
         state::connection_opened();
         OpenConnection
     }
@@ -930,6 +961,7 @@ struct Counted {
     upload: bool,
     relay: Arc<RelayState>,
     feedback: Option<Feedback>,
+    request_tap: Option<Arc<Mutex<flows::HttpRequestTap>>>,
     response_tap: Option<Arc<Mutex<flows::HttpResponseTap>>>,
 }
 #[derive(Clone)]
@@ -1001,11 +1033,15 @@ impl Read for Counted {
                     outbound.download(count as u64);
                 }
             }
-            if !self.upload {
-                if let Some(tap) = &self.response_tap {
+            if self.upload {
+                if let Some(tap) = &self.request_tap {
                     if let Ok(mut guard) = tap.try_lock() {
                         guard.push(&buf[..count]);
                     }
+                }
+            } else if let Some(tap) = &self.response_tap {
+                if let Ok(mut guard) = tap.try_lock() {
+                    guard.push(&buf[..count]);
                 }
             }
         }
@@ -1016,13 +1052,15 @@ impl Read for Counted {
 /// Splits `host:port`, `[v6]:port` or a bare host into its parts.
 pub fn parse_authority(value: &str, default_port: u16) -> Option<(String, u16)> {
     let value = value.trim();
-    if value.is_empty() {
+    if value.is_empty() || value.contains(['@', '?', '#', '/', '\\'])
+        || value.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
         return None;
     }
 
     if let Some(rest) = value.strip_prefix('[') {
         let (host, tail) = rest.split_once(']')?;
-        if host.is_empty() {
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
             return None;
         }
         return match tail {
@@ -1079,6 +1117,9 @@ mod tests {
         assert_eq!(parse_authority("example.com:notaport", 80), None);
         assert_eq!(parse_authority(":80", 80), None);
         assert_eq!(parse_authority("[::1", 80), None);
+        assert_eq!(parse_authority("user@example.test:443", 443), None);
+        assert_eq!(parse_authority("example.test?token=secret", 443), None);
+        assert_eq!(parse_authority("[example.test]:443", 443), None);
     }
 
     #[test]

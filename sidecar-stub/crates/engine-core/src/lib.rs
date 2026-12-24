@@ -36,6 +36,7 @@ mod lan;
 mod lan_udp;
 mod logs;
 pub mod mcp;
+mod mitm;
 mod outbound;
 mod outbounds;
 mod probes;

@@ -23,6 +23,8 @@ sha3 = "0.10"
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "net", "io-util", "time"] }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp"] }
+rcgen = "0.13"
+yasna = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock"] }
@@ -31,4 +33,3 @@ windows-sys = { version = "0.52", features = ["Win32_Networking_WinSock"] }
 libc = "0.2"
 
 [dev-dependencies]
-rcgen = "0.13"

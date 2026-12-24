@@ -636,6 +636,55 @@ fn discovery_admits_the_loopback_client() {
 }
 
 #[test]
+fn mitm_settings_reject_bad_or_stale_writes_and_serve_only_a_valid_ca() {
+    let engine = Engine::start();
+    let parse = |response: String| -> serde_json::Value {
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let path = "/api/v1/mitm";
+    let download = "/api/v1/mitm/ca.crt";
+    let initial = parse(engine.get(path));
+    assert_eq!(initial["enabled"], false);
+    assert_eq!(initial["ca"]["exists"], false);
+    let mut config = serde_json::json!({
+        "enabled": true, "hosts": ["*."], "exclude_hosts": ["private.example.test"],
+        "capture_bodies": false, "max_body_bytes": 16384, "block_quic": false,
+        "revision": initial["revision"]
+    });
+    assert!(engine.put(path, "", &config.to_string()).starts_with("HTTP/1.1 422"));
+    assert_eq!(parse(engine.get(path)), initial);
+    config["hosts"] = serde_json::json!(["preview.example.test"]);
+    let saved = parse(engine.put(path, "", &config.to_string()));
+    assert_eq!(saved["enabled"], true);
+    assert_eq!(saved["capture_bodies"], false);
+    assert_eq!(saved["ca"]["exists"], true);
+    config["exclude_hosts"] = serde_json::json!([]);
+    assert!(engine.put(path, "", &config.to_string()).starts_with("HTTP/1.1 422"));
+    assert_eq!(parse(engine.get(path))["exclude_hosts"], saved["exclude_hosts"]);
+
+    let response = engine.get(download);
+    let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+    assert_eq!(headers.to_lowercase().matches("content-type:").count(), 1);
+    assert!(headers.contains("Content-Type: application/x-x509-ca-cert"));
+    assert!(headers.contains("Cache-Control: no-store"));
+    assert!(body.starts_with("-----BEGIN CERTIFICATE-----"));
+    assert!(!body.contains("PRIVATE KEY"));
+
+    // Only the engine's disposable sandbox is touched here.
+    let cert = engine.data_dir.join("mitm/ca.crt");
+    fs::write(&cert, "broken").unwrap();
+    let broken = parse(engine.get(path));
+    assert_eq!(broken["ca"]["exists"], false);
+    assert!(broken["ca_error"].is_string());
+    assert!(engine.get(download).starts_with("HTTP/1.1 500"));
+    assert_eq!(fs::read_to_string(&cert).unwrap(), "broken");
+    let restored = parse(engine.post("/api/v1/mitm/ca/regenerate", "{}"));
+    assert_eq!(restored["ca"]["exists"], true);
+    assert_ne!(saved["ca"]["fingerprint_sha256"], restored["ca"]["fingerprint_sha256"]);
+}
+
+#[test]
 fn version_names_the_engine() {
     let engine = Engine::start();
     let response = engine.get("/api/v1/version");
