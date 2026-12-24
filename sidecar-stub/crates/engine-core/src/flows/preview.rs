@@ -13,111 +13,13 @@ mod tests;
 const MAX_FIELDS: usize = 64;
 const MAX_FIELD_VALUE: usize = 4096;
 
-fn sensitive(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| {
-            matches!(
-                part,
-                "key" | "code" | "sig" | "sid" | "pwd" | "pass" | "otp" | "pin"
-            )
-        })
-    {
-        return true;
-    }
-    let normalized: String = lower.chars().filter(char::is_ascii_alphanumeric).collect();
-    [
-        "auth",
-        "cookie",
-        "apikey",
-        "password",
-        "passwd",
-        "token",
-        "secret",
-        "signature",
-        "session",
-        "accesskey",
-        "privatekey",
-        "credential",
-        "csrf",
-        "xsrf",
-        "jwt",
-        "bearer",
-        "secwebsocketprotocol",
-    ]
-    .iter()
-    .any(|key| normalized.contains(key))
-}
-
-// Keep the original escaping and order of nonsensitive query arguments.
+// Keep URLs and headers verbatim for local debugging (matching Charles/Proxyman/Surge).
 fn redact_url(value: &str) -> String {
-    let stripped = value.split('#').next().unwrap_or_default();
-    let (base, query) = stripped
-        .split_once('?')
-        .map_or((stripped, None), |(b, q)| (b, Some(q)));
-    let mut out = base.to_owned();
-    let authority = base
-        .find("://")
-        .map(|p| p + 3)
-        .or_else(|| base.starts_with("//").then_some(2));
-    if let Some(start) = authority {
-        let host = base[start..].split('/').next().unwrap_or_default();
-        if let Some(at) = host.rfind('@') {
-            out.replace_range(start..=start + at, "REDACTED@");
-        }
-    }
-    if let Some(query) = query {
-        out.push('?');
-        for (idx, pair) in query.split('&').enumerate() {
-            if idx > 0 {
-                out.push('&');
-            }
-            let name = pair.split('=').next().unwrap_or_default();
-            if url::form_urlencoded::parse(pair.as_bytes())
-                .next()
-                .is_some_and(|(key, v)| sensitive(&key) || v.contains("://") || auth_value(&v))
-            {
-                out.push_str(name);
-                out.push_str("=REDACTED");
-            } else {
-                out.push_str(pair);
-            }
-        }
-    }
-    out
+    value.to_owned()
 }
 
-fn auth_value(value: &str) -> bool {
-    value.split_ascii_whitespace().next().is_some_and(|scheme| {
-        scheme.eq_ignore_ascii_case("basic") || scheme.eq_ignore_ascii_case("bearer")
-    })
-}
-
-fn redact_header(name: &str, value: &str) -> String {
-    if sensitive(name)
-        || auth_value(value)
-        || (name.eq_ignore_ascii_case("host") && value.contains('@'))
-        || name.eq_ignore_ascii_case("link")
-        || name.eq_ignore_ascii_case("refresh")
-    {
-        return "REDACTED".into();
-    }
-    let mut result = if [
-        "referer",
-        "location",
-        "content-location",
-        "origin",
-        "x-original-url",
-        "x-rewrite-url",
-    ]
-    .iter()
-    .any(|n| name.eq_ignore_ascii_case(n))
-    {
-        redact_url(value)
-    } else {
-        value.to_owned()
-    };
+fn redact_header(_name: &str, value: &str) -> String {
+    let mut result = value.to_owned();
     if result.len() > MAX_FIELD_VALUE {
         let mut end = MAX_FIELD_VALUE;
         while !result.is_char_boundary(end) {

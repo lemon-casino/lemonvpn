@@ -122,16 +122,18 @@ fn oversized_headers_do_not_become_body_and_late_framing_is_honored() {
 }
 
 #[test]
-fn does_not_retain_credentials_when_body_capture_is_disabled() {
+fn preserves_headers_and_urls_and_omits_bodies_when_disabled() {
     let mut capture = HttpCapture::new("example.test", 4096, false);
-    capture.feed_request(b"POST /?q=a%2Bb&access_%74oken=leak HTTP/1.1\r\nAuThoriZation: Bearer leak\r\nProxy-Authorization: leak\r\nCOOKIE: leak\r\nX-API-Key: leak\r\nReferer: https://a:leak@example.test/?code=leak\r\nContent-Length: 4\r\n\r\nleak");
-    capture.feed_response(b"HTTP/1.1 200 OK\r\nLocation: /?sid=leak\r\nSet-Cookie: leak\r\nContent-Length: 4\r\n\r\nleak");
+    capture.feed_request(b"POST /?q=a%2Bb&access_%74oken=raw HTTP/1.1\r\nAuThoriZation: Bearer raw\r\nProxy-Authorization: raw\r\nCOOKIE: raw\r\nX-API-Key: raw\r\nReferer: https://a:raw@example.test/?code=raw\r\nContent-Length: 4\r\n\r\nbody");
+    capture.feed_response(b"HTTP/1.1 200 OK\r\nLocation: /?sid=raw\r\nSet-Cookie: raw\r\nContent-Length: 4\r\n\r\nbody");
     let p = capture.snapshot(true).unwrap().1;
     assert_eq!(
         p.request_url.as_deref(),
-        Some("https://example.test/?q=a%2Bb&access_%74oken=REDACTED")
+        Some("https://example.test/?q=a%2Bb&access_%74oken=raw")
     );
-    assert!(!format!("{p:?}").contains("leak"));
+    assert!(p.request_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer raw"));
+    assert!(p.response_headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("set-cookie") && v == "raw"));
+    assert!(!format!("{p:?}").contains("REDACTED"));
     assert_eq!(p.response_body_bytes, 4);
     assert!(p.request_body_omitted && p.response_body_omitted);
     assert!(!p.request_body_incomplete && !p.response_body_incomplete);

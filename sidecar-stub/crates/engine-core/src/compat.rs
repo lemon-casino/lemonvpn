@@ -1375,11 +1375,22 @@ fn match_tun_connection_in(
         _ => None,
     };
     // The best match is useful for display, but destination alone cannot tell
-    // us which device sent this connection if there are multiple source IPs.
+    // us which device sent this connection if there are foreign/mixed source IPs.
+    let is_local_candidate = |ip: std::net::IpAddr| -> bool {
+        ip.is_loopback()
+            || crate::platform::process::is_fake_ip(ip)
+            || matches!(ip, std::net::IpAddr::V4(v4) if crate::flows::cached_local_ipv4s().contains(&v4))
+    };
     let unambiguous = real_src.is_some_and(|source| {
         matches_list.iter().all(|(_, _, candidate)| {
-            candidate.get("sourceIP").and_then(Value::as_str)
-                .and_then(|s| s.parse::<std::net::IpAddr>().ok()) == Some(source.ip())
+            candidate
+                .get("sourceIP")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .is_some_and(|cand_ip| {
+                    cand_ip == source.ip()
+                        || (is_local_candidate(source.ip()) && is_local_candidate(cand_ip))
+                })
         })
     });
 
@@ -1426,11 +1437,18 @@ pub(crate) fn resolve_tun_client(
             result = match_tun_connection_in(&fresh, host, port, network);
         }
     }
-    let (mut src, mut proc_info, unambiguous) = result.unwrap_or((None, None, false));
+    let had_tun_entry = result.is_some();
+    let (mut src, mut proc_info, mut unambiguous) = result.unwrap_or((None, None, false));
     if proc_info.is_none() {
         if let Some((os_src, os_proc)) = crate::platform::process::tun_owner(host, port, network) {
             if src.is_none() {
                 src = os_src;
+            }
+            // When the TUN kernel's /connections snapshot has not indexed a
+            // brand-new local socket yet, direct OS socket-table ownership proves
+            // the connection originates from a local desktop process.
+            if !had_tun_entry {
+                unambiguous = true;
             }
             proc_info = Some(os_proc);
         }
@@ -2202,7 +2220,10 @@ mod health_lock_tests {
         let entries = [entry("127.0.0.1"), entry("192.0.2.5")];
         let local = match_tun_connection_in(&entries[..1], "preview.example.test", 443, "tcp").unwrap();
         let mixed = match_tun_connection_in(&entries, "preview.example.test", 443, "tcp").unwrap();
+        let both_local = [entry("127.0.0.1"), entry("198.18.0.1")];
+        let local_multi = match_tun_connection_in(&both_local, "preview.example.test", 443, "tcp").unwrap();
         assert!(local.2);
+        assert!(local_multi.2);
         assert!(!mixed.2);
     }
 

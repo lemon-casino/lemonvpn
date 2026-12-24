@@ -1112,7 +1112,7 @@ mod tests {
     }
 
     #[test]
-    fn captures_and_redacts_plain_http_request_and_response() {
+    fn captures_and_preserves_plain_http_request_and_response() {
         let _guard = serial();
         let guard: Guard = begin(
             src(),
@@ -1136,10 +1136,10 @@ mod tests {
         }
         let detail_json = detail(guard.id()).expect("detail");
         assert!(detail_json.contains(r#""status_code":200"#), "{detail_json}");
-        assert!(!detail_json.contains("Bearer secret-tok"), "{detail_json}");
-        assert!(!detail_json.contains("sid=123"), "{detail_json}");
-        assert!(detail_json.contains(r#"["Set-Cookie","REDACTED"]"#), "{detail_json}");
-        assert!(detail_json.contains("REDACTED"), "{detail_json}");
+        assert!(detail_json.contains("Bearer secret-tok"), "{detail_json}");
+        assert!(detail_json.contains("sid=123"), "{detail_json}");
+        assert!(detail_json.contains(r#"["Set-Cookie","a=b"]"#), "{detail_json}");
+        assert!(!detail_json.contains("REDACTED"), "{detail_json}");
         assert!(detail_json.contains(r#"{\"ok\":true}"#), "{detail_json}");
     }
 
@@ -1192,7 +1192,7 @@ mod tests {
         let d = detail(guard.id()).expect("detail");
         assert!(d.contains(r#""http_method":"POST""#), "{d}");
         assert!(d.contains(r#""request_url":"http://example.com/api/ping""#), "{d}");
-        assert!(d.contains(r#"["Cookie","REDACTED"]"#), "{d}");
+        assert!(d.contains(r#"["Cookie","s=1"]"#), "{d}");
         assert!(d.contains(r#""request_body_preview":"{\"hi\":1}""#), "{d}");
         assert!(d.contains(r#""status_code":200"#), "{d}");
         assert!(d.contains(r#""response_body_preview":"pong""#), "{d}");
@@ -1258,7 +1258,8 @@ mod tests {
         assert!(d.contains(r#""lan":true"#), "{d}");
         assert!(d.contains(r#""http_status":200"#), "{d}");
         assert!(d.contains(r#""response_body_bytes":0"#), "{d}");
-        assert!(!d.contains("leak"), "{d}");
+        assert!(d.contains(r#""request_url":"http://alice:leak@example.test/?password=leak""#), "{d}");
+        assert!(!d.contains("REDACTED"), "{d}");
     }
 
     #[test]
