@@ -1,7 +1,9 @@
 // Smart LAN Direct (Split-Horizon DNS + Physical NIC Probe + Automatic Hairpin Fallback)
 // frontend patch, i18n messages, API allowlist, and DNS page tab wiring.
 import {spawnSync} from 'node:child_process';
-import {existsSync, readFileSync, writeFileSync} from 'node:fs';
+import {createHash} from 'node:crypto';
+import {existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
 import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
@@ -289,21 +291,35 @@ function ensureDnsPage(directory) {
   let text = readFileSync(dnsPath, 'utf8');
   let changed = false;
 
-  if (!text.includes("import {LanDirect} from './LanDirect';")) {
-    const anchor = "import {DnsListener} from './DnsListener';";
+  const oldImport = "import {LanDirect} from './LanDirect';";
+  const newImport = "import {LanDirect, lanDirectLink} from './LanDirect';";
+  if (!text.includes(newImport)) {
+    const anchor = text.includes(oldImport) ? oldImport : "import {DnsListener} from './DnsListener';";
     if (!text.includes(anchor)) {
       throw new Error('Cannot locate DnsListener import in Dns.tsx');
     }
-    text = text.replace(anchor, `${anchor}\nimport {LanDirect} from './LanDirect';`);
+    text = text.replace(anchor, anchor === oldImport ? newImport : `${anchor}\n${newImport}`);
     changed = true;
   }
 
-  if (!text.includes('lanDirect: <LanDirect />,')) {
-    const contentAnchor = '    policies: <DnsPolicies />,';
-    if (!text.includes(contentAnchor)) {
-      throw new Error('Cannot locate policies content entry in Dns.tsx');
+  // A LAN draft's domain must not populate DNS lookup, trigger a query, or filter other tabs.
+  const linked = 'const lanLink = useMemo(() => lanDirectLink(props.query), [props.query]);';
+  if (!text.includes(linked)) {
+    const anchor = 'const vm = useDns(props);';
+    if (!text.includes(anchor)) throw new Error('Cannot locate useDns call in Dns.tsx');
+    text = text.replace(anchor, `${linked}\n  const vm = useDns(lanLink ? {...props, query: lanLink.query} : props);`);
+    changed = true;
+  }
+
+  const content = 'lanDirect: <LanDirect link={lanLink} go={props.go} />,';
+  if (!text.includes(content)) {
+    const legacy = 'lanDirect: <LanDirect />,';
+    const anchor = '    policies: <DnsPolicies />,';
+    if (text.includes(legacy)) text = text.replace(legacy, content);
+    else if (text.includes(anchor) && !text.includes('lanDirect:')) text = text.replace(anchor, `${anchor}\n    ${content}`);
+    else {
+      throw new Error('Cannot safely wire the LAN Direct tab in Dns.tsx');
     }
-    text = text.replace(contentAnchor, `${contentAnchor}\n    lanDirect: <LanDirect />,`);
     changed = true;
   }
 
@@ -313,23 +329,45 @@ function ensureDnsPage(directory) {
 }
 
 export function lanDirectPatchApplied(directory) {
-  return (
-    existsSync(join(directory, 'src/features/dns/LanDirect.tsx')) &&
-    existsSync(join(directory, 'src/ui/styles/lan-direct.css'))
-  );
+  return git(directory, ['--reverse', '--check']).status === 0;
+}
+
+// Only the original generated panel may be upgraded in place. Validate all
+// existing files before writing so partial installs never overwrite local work.
+function prepareLanDirectSources(directory) {
+  if (lanDirectPatchApplied(directory)) return;
+  const originalPanel = '26723036f87ce18c125db227f27ae5ec7d068d68765a787a75a3c1099de534b7';
+  const panel = 'src/features/dns/LanDirect.tsx';
+  const staging = mkdtempSync(join(tmpdir(), 'lemonvpn-lan-direct-'));
+  try {
+    const applied = git(staging, ['--whitespace=nowarn']);
+    if (applied.error || applied.status !== 0) throw new Error(`Cannot stage LAN Direct patch.\n${applied.stderr ?? ''}`);
+    const pending = [];
+    for (const path of [panel, 'src/features/dns/LanDirect.test.ts', 'src/ui/styles/lan-direct.css']) {
+      const target = join(directory, path);
+      const source = readFileSync(join(staging, path), 'utf8').replaceAll('\r\n', '\n');
+      const stat = lstatSync(target, {throwIfNoEntry: false});
+      if (stat) {
+        if (!stat.isFile()) throw new Error(`Not a regular file: ${path}`);
+        const current = readFileSync(target, 'utf8').replaceAll('\r\n', '\n');
+        if (current === source) continue;
+        if (path !== panel || createHash('sha256').update(current).digest('hex') !== originalPanel) {
+          throw new Error(`LAN Direct has local changes in ${path}. Merge them with ${patch} before building.`);
+        }
+      }
+      pending.push({target, source});
+    }
+    for (const {target, source} of pending) {
+      mkdirSync(dirname(target), {recursive: true});
+      writeFileSync(target, source, 'utf8');
+    }
+  } finally {
+    rmSync(staging, {recursive: true, force: true});
+  }
 }
 
 export function prepareLanDirect(directory) {
-  if (!lanDirectPatchApplied(directory)) {
-    const check = git(directory, ['--check']);
-    if (check.error || check.status !== 0) {
-      throw new Error(`Cannot apply LAN Direct frontend patch.\n${check.stderr ?? ''}`);
-    }
-    const applied = git(directory, ['--whitespace=nowarn']);
-    if (applied.error || applied.status !== 0) {
-      throw new Error('LAN Direct frontend patch could not be applied');
-    }
-  }
+  prepareLanDirectSources(directory);
   ensureLocales(directory);
   ensureClientRoute(directory);
   ensureDnsNav(directory);

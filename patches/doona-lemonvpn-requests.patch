@@ -833,13 +833,15 @@ index 00000000..2c72e634
 +}
 diff --git a/src/features/requests/requestsView.ts b/src/features/requests/requestsView.ts
 new file mode 100644
-index 00000000..bee0a89d
+index 00000000..68122b00
 --- /dev/null
 +++ b/src/features/requests/requestsView.ts
-@@ -0,0 +1,621 @@
+@@ -0,0 +1,663 @@
 +import {isBuiltinOutbound} from '../../dae/vocab';
 +import type {FlowSummary} from '../../api/model';
-+import {addressPort, chainPath, connectionStates, nodeLabel, sourceIp, type OutboundNames} from '../../api/selectors';
++import {addressPort, chainPath, connectionStates, ipLiteral, nodeLabel, sourceIp, type OutboundNames} from '../../api/selectors';
++import {buildHash, href} from '../../shell/route';
++import {traceQuery} from '../shared/link';
 +import {enumLabel} from '../../i18n/enum';
 +import {formatBytes, localClockFormat, localTime} from '../../i18n/format';
 +import {LOCALE, type Lang, type Translator} from '../../i18n';
@@ -1151,6 +1153,45 @@ index 00000000..bee0a89d
 +  return rawDst.toLowerCase();
 +}
 +
++const validPort = (port?: string | null) => (port && /^\d{1,5}$/.test(port) && Number(port) > 0 && Number(port) <= 65535 ? port : undefined);
++
++// The original destination port belongs to the service. Neither the proxy's
++// relay endpoint nor the local client socket identifies the service.
++export function requestDestinations({id, dst, seed, remoteIp}: Pick<RequestRowView, 'id' | 'dst' | 'seed' | 'remoteIp'>) {
++  const host = extractHostGroup(seed.domain, dst === id ? undefined : dst, '').replace(/\.$/, '');
++  const ip = seed.dip ?? ipLiteral(host) ?? ipLiteral(remoteIp ?? '');
++  const domain =
++    host.length <= 253 && !/(?:^|\.)(?:[0-9]+|0x[0-9a-f]*)$/i.test(host) && host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
++      ? host
++      : '';
++  const port = validPort(seed.dport);
++  const trace =
++    domain || ip
++      ? buildHash(
++          'rules',
++          traceQuery({
++            network: seed.network === 'udp' ? 'udp' : 'tcp',
++            domain,
++            dst_ip: ip,
++            dst_port: port,
++            src_ip: seed.sip ?? undefined,
++            src_port: validPort(seed.sport),
++            pname: seed.pname ?? undefined
++          })
++        )
++      : null;
++  const lanDirect = domain
++    ? href('dns', {
++        tab: 'lanDirect',
++        create: '1',
++        domain,
++        dst_port: port ?? null,
++        lan_ip: ip && /^(?:10\.|172\.(?:1[6-9]|2\d|3[01])\.|192\.168\.)/.test(ip) ? ip : null
++      })
++    : null;
++  return {trace, lanDirect};
++}
++
 +export function inferProtocolTag(flow: ExtendedFlowSummary): ProtocolTag {
 +  const explicit = flow.protocol_tag?.toUpperCase();
 +  if (explicit === 'HTTPS' || explicit === 'HTTP' || explicit === 'QUIC' || explicit === 'DNS' || explicit === 'UDP' || explicit === 'TCP') {
@@ -1310,6 +1351,7 @@ index 00000000..bee0a89d
 +        dport: addressPort(flow.input?.dst ?? undefined) ?? null,
 +        sport: addressPort(flow.input?.src ?? undefined) ?? null,
 +        network: flow.network,
++        pname: flow.pname ?? null,
 +        outbound: flow.outbound,
 +        matched:
 +          flow.rule_id && flow.rule_source !== 'unknown' ? {id: flow.rule_id, expression: flow.rule_expression, generation: flow.rule_generation_id} : null
@@ -1570,11 +1612,12 @@ index 00000000..3e9d77d3
 +}
 diff --git a/src/features/requests/requestsView.test.ts b/src/features/requests/requestsView.test.ts
 new file mode 100644
-index 00000000..a0511d8d
+index 00000000..cd596cc2
 --- /dev/null
 +++ b/src/features/requests/requestsView.test.ts
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,316 @@
 +import {describe, expect, it} from 'vitest';
++import {parseTraceLink} from '../shared/link';
 +import {
 +  buildCurlCommand,
 +  buildFacets,
@@ -1585,9 +1628,67 @@ index 00000000..a0511d8d
 +  formatPrettyBody,
 +  normalizeClientGroup,
 +  parseRuleBadge,
++  requestDestinations,
 +  type RequestRowView
 +} from './requestsView';
 +import {listError, previewHint, seedAllowed, splitLines, validMitmStatus, type MitmStatus} from './mitmView';
++
++describe('connection shortcuts', () => {
++  const row = {
++    id: 'flow-1',
++    dst: 'aicode.googleapis.com:443',
++    remoteIp: '203.0.113.25',
++    seed: {
++      network: 'tcp',
++      domain: 'aicode.googleapis.com',
++      dip: null,
++      dport: '443',
++      sip: '127.0.0.1',
++      sport: '52731',
++      pname: 'language_server + helper',
++      matched: null,
++      outbound: 'direct'
++    }
++  };
++  const trace = (link: string | null) => parseTraceLink(link?.split('?')[1] ?? '');
++  const params = (link: string | null) => Object.fromEntries(new URLSearchParams(link?.split('?')[1]));
++
++  it('links the service and both sockets without putting a public destination in the LAN IP field', () => {
++    const links = requestDestinations(row);
++    expect(trace(links.trace)).toEqual({
++      domain: 'aicode.googleapis.com',
++      network: 'tcp',
++      dst_ip: row.remoteIp,
++      dst_port: '443',
++      src_ip: '127.0.0.1',
++      src_port: '52731',
++      pname: row.seed.pname
++    });
++    expect(params(links.lanDirect)).toEqual({tab: 'lanDirect', create: '1', domain: row.seed.domain, dst_port: '443'});
++  });
++
++  it('prefers the requested address and port over a DNS answer and preserves UDP', () => {
++    const links = requestDestinations({
++      ...row,
++      dst: '172.20.4.1:8443',
++      seed: {...row.seed, domain: 'nas.home', network: 'udp', dip: '172.20.4.1', dport: '8443'}
++    });
++    expect(trace(links.trace)).toMatchObject({domain: 'nas.home', dst_ip: '172.20.4.1', dst_port: '8443', network: 'udp'});
++    expect(params(links.lanDirect)).toMatchObject({domain: 'nas.home', lan_ip: '172.20.4.1', dst_port: '8443'});
++  });
++
++  it('handles IP-only IPv6 and missing targets without creating a LAN rule from a flow id', () => {
++    const seed = {...row.seed, domain: null, dip: '2001:db8::10', dport: '5353', sip: '::1'};
++    const links = requestDestinations({...row, dst: '[2001:db8::10]:5353', seed});
++    expect(trace(links.trace)).toMatchObject({domain: '', dst_ip: '2001:db8::10', dst_port: '5353', src_ip: '::1'});
++    expect(links.lanDirect).toBeNull();
++    const noHost = {...row, remoteIp: null, dst: row.id, seed: {...seed, dip: null, dport: '65536'}};
++    expect(requestDestinations(noHost)).toEqual({trace: null, lanDirect: null});
++    const fromDst = requestDestinations({...noHost, dst: 'router.home'});
++    expect(params(fromDst.lanDirect)).toEqual({tab: 'lanDirect', create: '1', domain: 'router.home'});
++    expect(trace(fromDst.trace)).toMatchObject({domain: 'router.home', dst_port: '', dst_ip: ''});
++  });
++});
 +
 +describe('requestsView helpers', () => {
 +  it('parses DAE and rules_runtime expressions into Surge-style badges', () => {
@@ -1833,10 +1934,10 @@ index 00000000..a0511d8d
 +});
 diff --git a/src/features/requests/Requests.tsx b/src/features/requests/Requests.tsx
 new file mode 100644
-index 00000000..b867eebb
+index 00000000..48eafe78
 --- /dev/null
 +++ b/src/features/requests/Requests.tsx
-@@ -0,0 +1,1353 @@
+@@ -0,0 +1,1347 @@
 +import '../../ui/styles/requests.css';
 +import {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 +import {getApi} from '../../api/index';
@@ -1886,6 +1987,7 @@ index 00000000..b867eebb
 +  buildRequestRows,
 +  diagnosticPreview,
 +  formatPrettyBody,
++  requestDestinations,
 +  type ExtendedFlowDetail,
 +  type ExtendedFlowSummary,
 +  type RequestRowView
@@ -2242,6 +2344,7 @@ index 00000000..b867eebb
 +  );
 +
 +  const selectedRow: RequestRowView | null = useMemo(() => (selectedId ? (allRows.find(r => r.id === selectedId) ?? null) : null), [allRows, selectedId]);
++  const destinations = selectedRow && requestDestinations(selectedRow);
 +
 +  const pinLabel = useMemo(
 +    () =>
@@ -2649,21 +2752,13 @@ index 00000000..b867eebb
 +                        {t('rule.add')}
 +                      </Button>
 +                    )}
-+                    {selectedRow.domain && (
-+                      <Link appearance="button" small quiet href={href('dns', {tab: 'lanDirect'})}>
++                    {destinations?.lanDirect && (
++                      <Link appearance="button" small quiet href={destinations.lanDirect}>
 +                        {t('req.addLanDirect')}
 +                      </Link>
 +                    )}
-+                    {(selectedRow.domain || selectedRow.remoteIp) && (
-+                      <Link
-+                        appearance="button"
-+                        small
-+                        quiet
-+                        href={href('rules', {
-+                          tab: 'trace',
-+                          ...(selectedRow.domain ? {domain: selectedRow.domain} : {ip: selectedRow.remoteIp})
-+                        })}
-+                      >
++                    {destinations?.trace && (
++                      <Link appearance="button" small quiet href={destinations.trace}>
 +                        {t('conn.trace')}
 +                      </Link>
 +                    )}

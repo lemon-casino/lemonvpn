@@ -60,6 +60,20 @@ test('upgrade the previous plain HTTP workbench in an existing checkout', t => {
   assert.match(readFileSync(join(directory, page), 'utf8'), /validMitmStatus/);
 });
 
+test('upgrade the HTTPS workbench to pass flow addresses to both shortcuts', t => {
+  const previous = spawnSync('git', ['show', '6925080:patches/doona-lemonvpn-requests.patch'], {cwd: root});
+  if (previous.status !== 0) return t.skip('Previous patch unavailable in shallow checkout');
+  const directory = checkout(t);
+  const apply = spawnSync('git', ['apply', '--whitespace=nowarn', '-'], {cwd: directory, input: previous.stdout});
+  assert.equal(apply.status, 0, apply.stderr?.toString());
+  assert.equal(requestsPatchApplied(directory), false);
+  prepareRequestSources(directory);
+  assert.equal(requestsPatchApplied(directory), true);
+  const source = readFileSync(join(directory, page), 'utf8');
+  assert.match(source, /href=\{destinations\.lanDirect\}/);
+  assert.match(source, /href=\{destinations\.trace\}/);
+});
+
 test('a full prepare refreshes all locales and the certificate route without duplicate edits', t => {
   const directory = checkout(t);
   const locales = ['en', 'zh-CN', 'zh-TW'];

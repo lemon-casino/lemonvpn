@@ -178,15 +178,18 @@ index 00000000..283e68d5
 +}
 diff --git a/src/features/dns/LanDirect.tsx b/src/features/dns/LanDirect.tsx
 new file mode 100644
-index 00000000..d73242f7
+index 00000000..5fa4e6e6
 --- /dev/null
 +++ b/src/features/dns/LanDirect.tsx
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,683 @@
 +import '../../ui/styles/lan-direct.css';
-+import {useCallback, useMemo, useState} from 'react';
++import {useCallback, useEffect, useMemo, useState} from 'react';
 +import {getApi} from '../../api/index';
 +import type {Capabilities} from '../../api/model';
++import {ipLiteral} from '../../api/selectors';
 +import {useT} from '../../i18n';
++import {within} from '../../shell/route';
++import type {Go} from '../../shell/routes';
 +import {useResource} from '../../store/resource';
 +import {
 +  Badge,
@@ -201,7 +204,9 @@ index 00000000..d73242f7
 +  Switch,
 +  TextField,
 +  Toolbar,
-+  toast
++  toast,
++  useLinked,
++  useTabShown
 +} from '../../ui/ui';
 +
 +export type LanDirectMode = 'static_ip' | 'lan_dns';
@@ -324,7 +329,32 @@ index 00000000..d73242f7
 +  return n;
 +}
 +
-+export function LanDirect() {
++// DNS tab switches can retain a domain filter. Only a link explicitly requesting
++// a draft (or carrying the target port) should open a form.
++export function lanDirectLink(query: string) {
++  const params = new URLSearchParams(query);
++  if (params.get('tab') !== 'lanDirect' || (params.get('create') !== '1' && !params.has('dst_port'))) return null;
++  const clean = within(query, {create: null, domain: null, dst_port: null, lan_ip: null, run: null});
++  const domain = (params.get('domain') ?? '').toLowerCase().replace(/\.$/, '');
++  if (
++    domain.length > 253 ||
++    /(?:^|\.)(?:\d+|0x[0-9a-f]*)$/.test(domain) ||
++    !domain.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))
++  ) {
++    return {query: clean, draft: null};
++  }
++  const port = params.get('dst_port') ?? '';
++  const ip = params.get('lan_ip') ?? '';
++  const draft = emptyDraft();
++  draft.domain = domain;
++  // The original port is useful for reachability checks. A port override would
++  // redirect every connection matching the rule and must be set explicitly.
++  if (/^[1-9]\d{0,4}$/.test(port) && Number(port) <= 65535) draft.probe_port = port;
++  if (ipLiteral(ip) === ip && /^(?:10|172\.(?:1[6-9]|2\d|3[01])|192\.168)\./.test(ip)) draft.lan_ip = ip;
++  return {query: clean, draft};
++}
++
++export function LanDirect({link, go}: {link: ReturnType<typeof lanDirectLink>; go: Go}) {
 +  const t = useT();
 +  const api = getApi();
 +
@@ -344,12 +374,25 @@ index 00000000..d73242f7
 +
 +  const [saving, setSaving] = useState(false);
 +  const [probingId, setProbingId] = useState<string | null>(null);
-+  const [draft, setDraft] = useState<RuleDraft | null>(null);
 +  const [formError, setFormError] = useState<string | null>(null);
 +
 +  const data = resource.data;
++  const enabled = data?.enabled ?? true;
 +  const rules = useMemo(() => data?.rules ?? [], [data]);
 +  const net = data?.network;
++  const shown = useTabShown();
++  const ready = Boolean(data && !resource.loading && !resource.error);
++  const pending = shown && ready ? (link?.draft ?? null) : null;
++  const [draft, setDraft] = useState<RuleDraft | null>(pending);
++  useLinked(pending, next => {
++    if (next && !draft) {
++      setFormError(null);
++      setDraft(next);
++    }
++  });
++  useEffect(() => {
++    if (shown && link && (ready || !link.draft)) go('dns', link.query, {replace: true});
++  }, [shown, link, ready, go]);
 +
 +  const persist = useCallback(
 +    async (nextEnabled: boolean, nextRules: LanDirectRule[], probeRuleId?: string) => {
@@ -388,25 +431,25 @@ index 00000000..d73242f7
 +    async (id: string, nextEnabled: boolean) => {
 +      const nextRules = rules.map(r => (r.id === id ? {...r, enabled: nextEnabled} : r));
 +      try {
-+        await persist(data?.enabled ?? true, nextRules, nextEnabled ? id : undefined);
++        await persist(enabled, nextRules, nextEnabled ? id : undefined);
 +      } catch (e) {
 +        toast('negative', e instanceof Error ? e.message : String(e));
 +      }
 +    },
-+    [data?.enabled, persist, rules]
++    [enabled, persist, rules]
 +  );
 +
 +  const handleDelete = useCallback(
 +    async (id: string) => {
 +      const nextRules = rules.filter(r => r.id !== id);
 +      try {
-+        await persist(data?.enabled ?? true, nextRules);
++        await persist(enabled, nextRules);
 +        toast('info', t('lanDirect.deletedToast'));
 +      } catch (e) {
 +        toast('negative', e instanceof Error ? e.message : String(e));
 +      }
 +    },
-+    [data?.enabled, persist, rules, t]
++    [enabled, persist, rules, t]
 +  );
 +
 +  const handleProbe = useCallback(
@@ -505,7 +548,7 @@ index 00000000..d73242f7
 +
 +    setFormError(null);
 +    try {
-+      await persist(data?.enabled ?? true, nextRules, built.enabled ? ruleId : undefined);
++      await persist(enabled, nextRules, built.enabled ? ruleId : undefined);
 +      toast('positive', t('lanDirect.savedToast'));
 +      setDraft(null);
 +      close();
@@ -524,7 +567,7 @@ index 00000000..d73242f7
 +        aside={
 +          <Switch
 +            aria-label={t('lanDirect.enableGlobal')}
-+            isSelected={data?.enabled ?? true}
++            isSelected={enabled}
 +            isDisabled={saving || !data}
 +            onChange={handleGlobalToggle}
 +          >
@@ -570,7 +613,7 @@ index 00000000..d73242f7
 +              >
 +                {t('lanDirect.probeAll')}
 +              </Button>
-+              <Button accent onPress={openCreate}>
++              <Button accent isDisabled={!ready || saving} onPress={openCreate}>
 +                {t('lanDirect.addRule')}
 +              </Button>
 +            </Toolbar>
@@ -679,7 +722,7 @@ index 00000000..d73242f7
 +            <Button quiet onPress={close}>
 +              {t('ui.cancel')}
 +            </Button>
-+            <Button accent isPending={saving} onPress={() => submitDraft(close)}>
++            <Button accent isDisabled={!ready} isPending={saving} onPress={() => submitDraft(close)}>
 +              {t('lanDirect.saveBtn')}
 +            </Button>
 +          </>
@@ -822,3 +865,50 @@ index 00000000..d73242f7
 +    </div>
 +  );
 +}
+diff --git a/src/features/dns/LanDirect.test.ts b/src/features/dns/LanDirect.test.ts
+new file mode 100644
+index 00000000..d98e29c0
+--- /dev/null
++++ b/src/features/dns/LanDirect.test.ts
+@@ -0,0 +1,41 @@
++import {expect, it} from 'vitest';
++import {lanDirectLink} from './LanDirect';
++
++it('seeds a new LAN rule with the selected target without rewriting the service port', () => {
++  const link = lanDirectLink('tab=lanDirect&create=1&domain=AICode.googleapis.com.&dst_port=443&run=1&device=desktop');
++  expect(link?.query).toBe('tab=lanDirect&device=desktop');
++  expect(link?.draft).toMatchObject({
++    id: '',
++    domain: 'aicode.googleapis.com',
++    probe_port: '443',
++    override_port: '',
++    lan_ip: '',
++    include_subdomains: false
++  });
++  expect(lanDirectLink(link!.query)).toBeNull();
++  expect(lanDirectLink('tab=lanDirect&domain=nas.local&dst_port=8443')?.draft?.probe_port).toBe('8443');
++  expect(lanDirectLink('tab=lanDirect&create=1&domain=nas.local')?.draft?.probe_port).toBe('');
++});
++
++it('ignores ordinary tab switches, invalid names and out-of-range ports', () => {
++  for (const query of ['tab=lanDirect', 'tab=lanDirect&domain=from-log.test', 'tab=query&domain=test&dst_port=443&create=1']) {
++    expect(lanDirectLink(query)).toBeNull();
++  }
++  for (const domain of ['', '*', '*.example.org', 'a..b', 'https://host', 'user@host', 'host:80', '127.0.0.1', '::1', '0x7f000001', 'a'.repeat(64)]) {
++    expect(lanDirectLink('tab=lanDirect&create=1&domain=' + encodeURIComponent(domain))?.draft).toBeNull();
++  }
++  for (const port of ['0', '-1', '65536', '8e1', '80.5', '80abc']) {
++    expect(lanDirectLink('tab=lanDirect&create=1&domain=nas.local&dst_port=' + port)?.draft?.probe_port).toBe('');
++  }
++});
++
++it('only accepts an explicitly supplied RFC 1918 LAN target', () => {
++  const link = 'tab=lanDirect&create=1&domain=nas.home&src_ip=192.168.1.4&dst_ip=10.0.0.2&remote_ip=10.0.0.3';
++  expect(lanDirectLink(link)?.draft?.lan_ip).toBe('');
++  for (const ip of ['192.168.1.5', '10.20.30.4', '172.16.1.9', '172.31.255.12']) {
++    expect(lanDirectLink(link + '&lan_ip=' + ip)?.draft?.lan_ip).toBe(ip);
++  }
++  for (const ip of ['8.8.8.8', '127.0.0.1', '172.15.0.1', '172.32.1.1', '100.64.1.1', '10.0.0.300', '10.1', '::1', '10.0.1.2:1234']) {
++    expect(lanDirectLink(link + '&lan_ip=' + ip)?.draft?.lan_ip).toBe('');
++  }
++});

@@ -10,7 +10,8 @@ import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const patch = resolve(dirname(fileURLToPath(import.meta.url)), '../../patches/doona-lemonvpn-requests.patch');
-const git = (directory, args) => spawnSync('git', ['apply', ...args, patch], {cwd: directory, encoding: 'utf8'});
+const tracePatch = resolve(dirname(fileURLToPath(import.meta.url)), '../../patches/doona-lemonvpn-flow-trace.patch');
+const git = (directory, args, file = patch) => spawnSync('git', ['apply', ...args, file], {cwd: directory, encoding: 'utf8'});
 
 const LOCALE_MESSAGES = {
   'zh-CN': {
@@ -659,7 +660,7 @@ function ensureConnectionsJumpToRequests(directory) {
   writeFileSync(connPagePath, text, 'utf8');
 }
 
-// Digests of the two earlier generated workbenches (plain HTTP and first HTTPS).
+// Digests of earlier generated workbenches, including the HTTPS inspector.
 // Only replace a known generated file. A locally edited file must survive prepare.
 const previousFiles = {
   'src/ui/styles/requests.css': [
@@ -668,15 +669,18 @@ const previousFiles = {
   ],
   'src/features/requests/requestsView.ts': [
     'b2c7fc51233fa0d78536671fc067eaa50d897fcab11e838932833ffeb9eb07cd',
-    'c279f143544d7299a8e8b82ac2fc8e60f9d06b675271cab306817fb46b2a42a5'
+    'c279f143544d7299a8e8b82ac2fc8e60f9d06b675271cab306817fb46b2a42a5',
+    '64b2f071ab451c799f212958ea0c605e8c6228cecc6b0d071d8d0513fb310e50'
   ],
   'src/features/requests/requestsView.test.ts': [
     '0829703d8e7b87cd7d7d7bc4d769e80731a7981b265735b1b7ff7f668ce338cd',
-    '9b997d037a75ed1a37b9d827af0c159e2263607c40760bf03ab03ac039e70ae2'
+    '9b997d037a75ed1a37b9d827af0c159e2263607c40760bf03ab03ac039e70ae2',
+    '10bee7d057ca1c50536a76b132e313ea7aa2c828a73ad5b8478badee37bb21bf'
   ],
   'src/features/requests/Requests.tsx': [
     'ba32e668c9d037409ee096f3376c6a33fb176f396c7cd6c06f76c656a5539320',
-    '31c7bf5e8f07b642ce8fc871135d6146db8226c7d9abaffb0e911f893e4ea884'
+    '31c7bf5e8f07b642ce8fc871135d6146db8226c7d9abaffb0e911f893e4ea884',
+    '2aacf1f07986e1c29528632b36b39005f51c4e7e8b6da6e097d63a89db01b2f6'
   ]
 };
 
@@ -717,6 +721,12 @@ export function prepareRequestSources(directory) {
 
 export function prepareRequests(directory) {
   prepareRequestSources(directory);
+  // Rules and ResourceTrace already include the rules/DNS and group editor patches.
+  // Apply this last layer in one git operation, preserving unrelated local edits.
+  if (existsSync(join(directory, 'src/features/rules/Rules.tsx')) && git(directory, ['--reverse', '--check'], tracePatch).status !== 0) {
+    const applied = git(directory, ['--whitespace=nowarn'], tracePatch);
+    if (applied.error || applied.status !== 0) throw new Error(`Cannot apply the flow trace form patch.\n${applied.stderr ?? ''}`);
+  }
   ensureLocales(directory);
   ensureClientFlowsRoute(directory);
   ensureActivityHub(directory);

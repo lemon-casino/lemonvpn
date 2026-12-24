@@ -1,0 +1,149 @@
+diff --git a/src/features/rules/Rules.tsx b/src/features/rules/Rules.tsx
+index 9aac916..3d6eb3a 100644
+--- a/src/features/rules/Rules.tsx
++++ b/src/features/rules/Rules.tsx
+@@ -1,8 +1,8 @@
+-import {Activity, Suspense, type ComponentProps, type ReactNode} from 'react';
++import {Activity, Suspense, useEffect, type ComponentProps, type ReactNode} from 'react';
+ import {useT} from '../../i18n';
+ import {useTraceForm} from './useTraceForm';
+ import {Disclosure, ErrorMessage, Link, PageSkeleton, Tabs, Toolbar, type PageShape} from '../../ui/ui';
+-import {href} from '../../shell/route';
++import {href, within} from '../../shell/route';
+ import {useTabShown} from '../../ui/useTabShown';
+ import {LoadBoundary} from '../../ui/LoadBoundary';
+ import {preloadable} from '../../ui/preloadable';
+@@ -26,6 +26,14 @@ export function Rules(props: PageProps) {
+   const t = useT();
+   const view = useRulesPage(props);
+   const form = useTraceForm(props.query);
++  const {target, visit} = form.entry;
++  const {go, query} = props;
++  useEffect(() => {
++    // A kept page must accept the same connection again after the user edits it.
++    if (!form.linked || view.tab !== 'trace' || view.loading || view.error) return;
++    const consumed = Object.fromEntries(Object.keys(form.linked).map(key => [key, null]));
++    go('rules', within(query, consumed), {replace: true});
++  }, [form.linked, view.tab, view.loading, view.error, go, query]);
+   const content = {
+     dispatch: <RuleDispatch {...props} onOpenRuleList={() => view.changeTab('list')} />,
+     list: (
+@@ -43,8 +51,8 @@ export function Rules(props: PageProps) {
+     dns: <DnsRules {...props} />,
+     trace: (
+       <>
+-        <ResourceTrace initialDomain={form.form.domain} />
+-        <Disclosure flush title={t('rr.advancedRoutingTrace')}>
++        <ResourceTrace key={visit} initialTarget={target} />
++        <Disclosure key={`routing-${visit}`} defaultExpanded={!!target && !target.domain} flush title={t('rr.advancedRoutingTrace')}>
+           <LoadBoundary>
+             <Suspense fallback={<PageSkeleton panel shape={traceForm} />}>
+               <trace.Component form={form} go={props.go} />
+diff --git a/src/features/rules/useTraceForm.ts b/src/features/rules/useTraceForm.ts
+index 4d87367..f8e15c6 100644
+--- a/src/features/rules/useTraceForm.ts
++++ b/src/features/rules/useTraceForm.ts
+@@ -21,14 +21,17 @@ const blankForm = {
+ // target fills the form in, opening the advanced fields when it names the source or process; it does not run the trace.
+ export function useTraceForm(query: string) {
+   const linked = useMemo(() => parseTraceLink(query), [query]);
++  const [entry, setEntry] = useState({target: linked, visit: 0});
+   const [form, setForm] = useState(() => (linked ? {...blankForm, ...linked} : blankForm));
+   const [advanced, setAdvanced] = useState(!!(linked?.src_ip || linked?.src_port || linked?.pname));
++  // Keep the seed distinct from edits after the page consumes its URL parameters.
+   useLinked(linked && JSON.stringify(linked), () => {
+     if (!linked) return;
+     setForm({...blankForm, ...linked});
+     setAdvanced(!!(linked.src_ip || linked.src_port || linked.pname));
++    setEntry({target: linked, visit: entry.visit + 1});
+   });
+   const touched = (Object.keys(blankForm) as Array<keyof typeof blankForm>).some(key => key !== 'resolve' && key !== 'network' && form[key] !== blankForm[key]);
+-  return {form, setForm, advanced, setAdvanced, touched};
++  return {form, setForm, advanced, setAdvanced, touched, linked, entry};
+ }
+ export type TraceForm = ReturnType<typeof useTraceForm>;
+diff --git a/src/features/shared/resources/ResourceTrace.tsx b/src/features/shared/resources/ResourceTrace.tsx
+index b7fe321..1e54808 100644
+--- a/src/features/shared/resources/ResourceTrace.tsx
++++ b/src/features/shared/resources/ResourceTrace.tsx
+@@ -1,5 +1,7 @@
+ import {ChainDiagram, type ProxyPathHop} from '../ProxyPath';
+ import {useState} from 'react';
++import type {parseTraceLink} from '../link';
++import {ipLiteral} from '../../../api/selectors';
+ import {useT} from '../../../i18n';
+ import {runtime} from '../../../api/rulesRuntime';
+ import {useAction} from '../../../store/action';
+@@ -30,16 +32,25 @@ type TraceResult = {
+   resources: {id: string; sha256: string; known: boolean; matched: boolean; count: number}[];
+   fake_ip: {configured_mode: string; tun_active: boolean; excluded: boolean; ipv4_range: string; ipv6_range: string; mapping_allocated: boolean};
+ };
+-export function ResourceTrace({initialDomain = '', query = false}: {initialDomain?: string; query?: boolean}) {
++type TraceProps = {initialDomain?: string; initialTarget?: ReturnType<typeof parseTraceLink>; query?: boolean};
++
++const isPort = (value: string) => /^\d{1,5}$/.test(value) && Number(value) > 0 && Number(value) <= 65535;
++
++export function ResourceTrace({initialDomain = '', initialTarget, query = false}: TraceProps) {
+   const t = useT();
+   const model = useRulesRuntime();
+-  const [domain, setDomain] = useState(initialDomain);
++  const destination = initialTarget?.dst_ip ?? '';
++  const host = destination.includes(':') ? `[${destination}]` : destination;
++  const [domain, setDomain] = useState(initialTarget?.domain || host || initialDomain);
+   const [kind, setKind] = useState('A');
+   const [live, setLive] = useState(query);
+-  const [network, setNetwork] = useState('tcp');
+-  const [port, setPort] = useState('443');
+-  const [ip, setIp] = useState('');
+-  const [process, setProcess] = useState('');
++  const [network, setNetwork] = useState<string>(initialTarget?.network ?? 'tcp');
++  const [port, setPort] = useState(initialTarget?.dst_port ?? '443');
++  const [ip, setIp] = useState(destination);
++  const [sourceIp, setSourceIp] = useState(initialTarget?.src_ip ?? '');
++  const [sourcePort, setSourcePort] = useState(initialTarget?.src_port ?? '');
++  const [process, setProcess] = useState(initialTarget?.pname ?? '');
++  const canTrace = !!domain.trim() && isPort(port) && (!sourcePort || isPort(sourcePort)) && (!ip || !!ipLiteral(ip)) && (!sourceIp || !!ipLiteral(sourceIp));
+   const [result, setResult] = useState<TraceResult>();
+   const action = useAction<'trace'>();
+   const trace = async () => {
+@@ -47,7 +58,17 @@ export function ResourceTrace({initialDomain = '', query = false}: {initialDomai
+       runtime<TraceResult>(
+         'POST',
+         '/api/v1/dns/trace',
+-        {domain, type: kind, live, network, port: Number(port), ...(ip ? {destination_ip: ip} : {}), ...(process ? {process} : {})},
++        {
++          domain,
++          type: kind,
++          live,
++          network,
++          port: Number(port),
++          ...(ip ? {destination_ip: ipLiteral(ip)} : {}),
++          ...(sourceIp ? {source_ip: ipLiteral(sourceIp)} : {}),
++          ...(sourcePort ? {source_port: Number(sourcePort)} : {}),
++          ...(process ? {process} : {})
++        },
+         signal
+       )
+     );
+@@ -71,17 +92,19 @@ export function ResourceTrace({initialDomain = '', query = false}: {initialDomai
+           </Grid>
+           <Toolbar>
+             <Check label={t('rr.liveDns')} value={live} onChange={setLive} />
+-            <Button accent isPending={!!action.busy} isDisabled={!domain.trim() || !Number(port) || Number(port) > 65535} onPress={() => void trace()}>
++            <Button accent isPending={!!action.busy} isDisabled={!canTrace} onPress={() => void trace()}>
+               {t(query ? 'dns.query' : 'rr.analyze')}
+             </Button>
+           </Toolbar>
+           <p className="rp-note">{t(live ? 'rr.liveHint' : 'rr.offlineHint')}</p>
+-          <Disclosure flush title={t('rr.advanced')}>
++          <Disclosure flush defaultExpanded={!!initialTarget} title={t('rr.advanced')}>
+             <Grid>
+               <Select label={t('rr.network')} value={network} onChange={setNetwork} items={['tcp', 'udp'].map(id => ({id, label: id.toUpperCase()}))} />
+               <Field type="number" label={t('rr.port')} value={port} min={1} max={65535} onChange={setPort} />
+               <Field label={t('ui.destinationIp')} value={ip} onChange={setIp} />
+               <Field label={t('ui.process')} value={process} onChange={setProcess} />
++              {!query && <Field label={t('ui.sourceIp')} value={sourceIp} onChange={setSourceIp} />}
++              {!query && <Field type="number" label={t('rule.kind.sport')} value={sourcePort} min={1} max={65535} onChange={setSourcePort} />}
+             </Grid>
+           </Disclosure>
+         </div>
