@@ -5,6 +5,7 @@ mod integration;
 #[cfg(any(windows, unix))]
 mod instance;
 mod proxy;
+mod rule_programs;
 mod window;
 mod tray;
 
@@ -679,6 +680,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             window::window_action,
+            rule_programs::list_rule_programs,
+            rule_programs::pick_rule_program,
             tray_refresh,
             engine_status,
             engine_logs,

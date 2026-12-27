@@ -35,6 +35,7 @@ import {prepareNodesSplit} from './prepare-nodes-split.mjs';
 import {prepareMcp} from './prepare-mcp.mjs';
 import {prepareRequests} from './prepare-requests.mjs';
 import {prepareLanDirect} from './prepare-lan-direct.mjs';
+import {prepareChartPolish} from './prepare-chart-polish.mjs';
 
 /** Sidecar binary name, without the target triple Tauri appends. */
 const SIDECAR = 'lemonvpn-engine-stub';
@@ -159,6 +160,7 @@ function prepareFrontend(pnpm) {
   prepareMcp(doonaDir);
   prepareRequests(doonaDir);
   prepareLanDirect(doonaDir);
+  prepareChartPolish(doonaDir);
   if (!existsSync(join(doonaDir, 'node_modules'))) {
     throw new Error(`${doonaDir} 尚未安装依赖:先运行 pnpm --dir doona install`);
   }

@@ -15,10 +15,28 @@ const git = (directory, args, file = patch) => spawnSync('git', ['apply', ...arg
 
 const LOCALE_MESSAGES = {
   'zh-CN': {
+    'req.programRule': "按程序设置规则",
+    'req.programRequest': "为所属程序设置规则",
+    'req.programName': "搜索或输入可执行文件名",
+    'req.programNext': "选择出站",
+    'req.programBrowse': "浏览程序文件…",
+    'req.programRefresh': "刷新进程列表",
+    'req.programInvalid': "此文件名无法写成单个程序规则。",
+    'req.programLoading': "正在读取运行中的程序…",
+    'req.programLoadError': "进程列表读取失败。可以刷新、浏览文件或输入程序名。",
+    'req.programBrowseError': "无法打开或读取所选程序文件，可以改为输入文件名。",
+    'req.programRunning': "运行中的程序",
+    'req.programEmpty': "没有匹配的进程；未启动的程序也可以按文件名添加。",
+    'req.programScope': "规则按文件名匹配，不区分 PID 或安装路径，同名程序都会命中。仅对已接管且能识别所属程序的新连接生效；不使用系统代理的程序可能需要启用 TUN。",
+    'flow.records': "通信记录",
     'flow.tab.map': "拓扑",
     'flow.tab.records': "请求",
     'hint.flows': "实时通信记录、请求与响应报文、DNS 应答及分流拓扑",
     'nav.flows': "通信",
+    'ov.lim.h.flowsIdle': "通信记录只在查看时记录",
+    'ov.lim.h.flowsModeOff': "通信记录在设置中设为关闭",
+    'ov.lim.h.flowsOff': "通信记录当前关闭",
+    'settings.recordFlows': "通信记录",
     'activity.requestsTab': "请求",
     'req.sidebarLabel': "请求筛选导航",
     'req.groupMode': "聚合维度",
@@ -165,10 +183,28 @@ const LOCALE_MESSAGES = {
     'req.noResBody': "暂无响应体预览"
   },
   'zh-TW': {
+    'req.programRule': "按程式設定規則",
+    'req.programRequest': "為所屬程式設定規則",
+    'req.programName': "搜尋或輸入執行檔名稱",
+    'req.programNext': "選擇出站",
+    'req.programBrowse': "瀏覽程式檔案…",
+    'req.programRefresh': "重新整理程序清單",
+    'req.programInvalid': "此檔名無法寫成單一程式規則。",
+    'req.programLoading': "正在讀取執行中的程式…",
+    'req.programLoadError': "無法讀取程序清單。可重新整理、瀏覽檔案或輸入程式名稱。",
+    'req.programBrowseError': "無法開啟或讀取所選程式檔案，可改為輸入檔名。",
+    'req.programRunning': "執行中的程式",
+    'req.programEmpty': "沒有符合的程序；未啟動的程式也可按檔名新增。",
+    'req.programScope': "規則按檔名比對，不區分 PID 或安裝路徑，同名程式都會符合。僅適用於已接管且能辨識所屬程式的新連線；不使用系統代理的程式可能需要啟用 TUN。",
+    'flow.records': "通訊記錄",
     'flow.tab.map': "拓撲",
     'flow.tab.records': "請求",
     'hint.flows': "即時通訊記錄、請求與回應報文、DNS 應答及分流拓撲",
     'nav.flows': "通訊",
+    'ov.lim.h.flowsIdle': "通訊記錄只在檢視時記錄",
+    'ov.lim.h.flowsModeOff': "通訊記錄在設定中設為關閉",
+    'ov.lim.h.flowsOff': "通訊記錄目前關閉",
+    'settings.recordFlows': "通訊記錄",
     'activity.requestsTab': "請求",
     'req.sidebarLabel': "請求篩選導覽",
     'req.groupMode': "聚合維度",
@@ -315,10 +351,28 @@ const LOCALE_MESSAGES = {
     'req.noResBody': "暫無回應內文預覽"
   },
   en: {
+    'req.programRule': "Rule by program",
+    'req.programRequest': "Rule for this program",
+    'req.programName': "Search or enter an executable name",
+    'req.programNext': "Choose outbound",
+    'req.programBrowse': "Browse for executable…",
+    'req.programRefresh': "Refresh processes",
+    'req.programInvalid': "This filename cannot be represented as one program rule.",
+    'req.programLoading': "Reading running programs…",
+    'req.programLoadError': "Could not list running programs. Refresh, browse for a file, or enter its name.",
+    'req.programBrowseError': "Could not open or read the executable. Enter the filename instead.",
+    'req.programRunning': "Running programs",
+    'req.programEmpty': "No matching processes. You can enter a filename even if the program is not running.",
+    'req.programScope': "Matches by filename, not PID or installation path, including other programs with the same name. Only new connections captured and attributed to the program are affected. Programs that ignore the system proxy may require TUN.",
+    'flow.records': "Traffic records",
     'flow.tab.map': "Topology",
     'flow.tab.records': "Requests",
     'hint.flows': "Live traffic records, request/response bodies, DNS replies and topology",
     'nav.flows': "Traffic",
+    'ov.lim.h.flowsIdle': "Traffic is recorded only while viewed",
+    'ov.lim.h.flowsModeOff': "Traffic recording is set to Off in Settings",
+    'ov.lim.h.flowsOff': "Traffic recording is off",
+    'settings.recordFlows': "Traffic recording",
     'activity.requestsTab': "Requests",
     'req.sidebarLabel': "Request filters",
     'req.groupMode': "Group by",
@@ -665,7 +719,11 @@ function ensureConnectionsJumpToRequests(directory) {
 const previousFiles = {
   'src/ui/styles/requests.css': [
     'eaf143d399191e305bb48f8289f2d3c0b4b33bcfd8bd30f120da982868b140ee',
-    'e78239952f73ba086aa8f173459da63c4b6044599e24f725f2ffe18af9b138ef'
+    'e78239952f73ba086aa8f173459da63c4b6044599e24f725f2ffe18af9b138ef',
+    'd89d3d363663b1ec62bba818891359b7ddb441fb3b8e94ffdd0030275a49078a'
+  ],
+  'src/features/requests/ProgramRulePicker.tsx': [
+    '95a3d81e8cd281572eec2fdf9eb6616decdfd36ec928d26c76597da9d58d506e'
   ],
   'src/features/requests/requestsView.ts': [
     'b2c7fc51233fa0d78536671fc067eaa50d897fcab11e838932833ffeb9eb07cd',
@@ -678,6 +736,7 @@ const previousFiles = {
     '10bee7d057ca1c50536a76b132e313ea7aa2c828a73ad5b8478badee37bb21bf'
   ],
   'src/features/requests/Requests.tsx': [
+    '9ab8cce5b789c1a1a9c5b4849ae09df19d18c6eed8d72ebdfa73d6362b639e17',
     'ba32e668c9d037409ee096f3376c6a33fb176f396c7cd6c06f76c656a5539320',
     '31c7bf5e8f07b642ce8fc871135d6146db8226c7d9abaffb0e911f893e4ea884',
     '2aacf1f07986e1c29528632b36b39005f51c4e7e8b6da6e097d63a89db01b2f6'
@@ -695,7 +754,7 @@ export function prepareRequestSources(directory) {
     const applied = git(staging, ['--whitespace=nowarn']);
     if (applied.error || applied.status !== 0) throw new Error(`Cannot stage Requests workbench.\n${applied.stderr ?? ''}`);
     const pending = [];
-    for (const file of [...Object.keys(previousFiles), 'src/features/requests/mitmView.ts']) {
+    for (const file of [...Object.keys(previousFiles), ...['mitmView.ts', 'programRule.ts', 'programRule.test.ts'].map(name => 'src/features/requests/' + name)]) {
       const target = join(directory, file);
       const next = readFileSync(join(staging, file), 'utf8').replaceAll('\r\n', '\n');
       const stat = lstatSync(target, {throwIfNoEntry: false});
@@ -721,6 +780,11 @@ export function prepareRequestSources(directory) {
 
 export function prepareRequests(directory) {
   prepareRequestSources(directory);
+  const programPatch = resolve(dirname(patch), 'doona-lemonvpn-program-seed.patch');
+  if (existsSync(join(directory, 'src/features/shared/rule.ts')) && git(directory, ['--reverse', '--check'], programPatch).status !== 0) {
+    const result = git(directory, ['--whitespace=nowarn'], programPatch);
+    if (result.status !== 0) throw new Error(`Cannot prepare program rules.\n${result.stderr}`);
+  }
   // Rules and ResourceTrace already include the rules/DNS and group editor patches.
   // Apply this last layer in one git operation, preserving unrelated local edits.
   if (existsSync(join(directory, 'src/features/rules/Rules.tsx')) && git(directory, ['--reverse', '--check'], tracePatch).status !== 0) {

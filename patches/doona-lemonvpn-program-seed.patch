@@ -1,0 +1,30 @@
+diff --git a/src/features/shared/rule.ts b/src/features/shared/rule.ts
+--- a/src/features/shared/rule.ts
++++ b/src/features/shared/rule.ts
+@@ -21,6 +21,7 @@
+   sport?: string | null;
+   network?: string | null;
+   pname?: string | null;
++  programName?: string;
+   outbound: string | null;
+   // Rule ids are scoped to a generation: a recorded origin names its generation (null when unknown), while a live
+   // connection carries none and is checked by its expression instead.
+@@ -73,10 +74,17 @@
+ // left out. Routing also offers observed ports, transport and process, plus combinations of those values. A DNS
+ // request uses the name and client; a DNS response uses each answered address and the client.
+ export function ruleTargets(
+-  seed: Pick<QuickRuleSeed, 'domain' | 'dip' | 'sip' | 'dns' | 'dport' | 'sport' | 'network' | 'pname'>,
++  seed: Pick<QuickRuleSeed, 'domain' | 'dip' | 'sip' | 'dns' | 'dport' | 'sport' | 'network' | 'pname' | 'programName'>,
+   list: RuleList = 'routing',
+   categories: readonly {id: string; domains: readonly string[]}[] = []
+ ): RuleTarget[] {
++  if (seed.programName !== undefined) {
++    const name = seed.programName;
++    // A selected filename is one argument, even when it contains spaces.
++    return list === 'routing' && /^[\p{L}\p{M}\p{N} ._+\-]+$/u.test(name) && name.trim() === name && new TextEncoder().encode(name).length <= 1024
++      ? [{kind: 'pname', condition: `pname('${name}')`}]
++      : [];
++  }
+   // A name as the resolver writes it ends in a dot, which a domain rule does not.
+   const domain = seed.domain?.replace(/\.$/, '');
+   const host = (ip: string | null) => ip && `${ip}/${ip.includes(':') ? 128 : 32}`;

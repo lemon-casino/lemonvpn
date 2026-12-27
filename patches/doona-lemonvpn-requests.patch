@@ -1,9 +1,9 @@
 diff --git a/src/ui/styles/requests.css b/src/ui/styles/requests.css
 new file mode 100644
-index 00000000..2c72e634
+index 00000000..0ce9cfb1
 --- /dev/null
 +++ b/src/ui/styles/requests.css
-@@ -0,0 +1,827 @@
+@@ -0,0 +1,1066 @@
 +/* Surge-inspired 3-pane Requests Workbench (Left Client/Host Rail + Stream Table + Bottom Inspector) */
 +
 +.rp-req-workbench {
@@ -817,6 +817,245 @@ index 00000000..2c72e634
 +  display: grid;
 +  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
 +  gap: 10px;
++}
++
++/* Program Rule Picker dialog */
++.rp-prog-picker {
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
++  min-width: 0;
++}
++
++.rp-prog-toolbar {
++  display: flex;
++  align-items: flex-end;
++  gap: 10px;
++  flex-wrap: wrap;
++}
++
++.rp-prog-search {
++  flex: 1 1 260px;
++  min-width: 0;
++}
++
++.rp-prog-actions {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  flex: none;
++  padding-bottom: 1px;
++}
++
++.rp-prog-selected {
++  display: flex;
++  align-items: center;
++  gap: 8px;
++  min-width: 0;
++  padding: 6px 10px;
++  border-radius: var(--rp-r-md, 10px);
++  background: color-mix(in srgb, var(--rp-accent) 9%, var(--rp-surface));
++  border: 1px solid color-mix(in srgb, var(--rp-accent) 28%, var(--rp-line));
++  font-size: 12px;
++}
++
++.rp-prog-selected-name {
++  flex: none;
++  font-weight: 600;
++  color: var(--rp-accent-text, var(--rp-text));
++}
++
++.rp-prog-selected-path {
++  flex: 1;
++  min-width: 0;
++  color: var(--rp-subtle);
++  font-family: var(--rp-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.rp-prog-alert {
++  padding: 8px 12px;
++  border-radius: var(--rp-r-md, 10px);
++  background: color-mix(in srgb, var(--rp-negative) 10%, var(--rp-surface));
++  border: 1px solid color-mix(in srgb, var(--rp-negative) 35%, var(--rp-line));
++  color: var(--rp-negative-text, var(--rp-negative));
++  font-size: 12.5px;
++}
++
++.rp-prog-list-box {
++  display: flex;
++  flex-direction: column;
++  border: 1px solid var(--rp-line);
++  border-radius: var(--rp-r-md, 10px);
++  background: color-mix(in srgb, var(--rp-bg, var(--rp-surface)) 50%, var(--rp-surface));
++  overflow: hidden;
++}
++
++.rp-prog-list-head {
++  display: flex;
++  align-items: center;
++  justify-content: space-between;
++  gap: 8px;
++  padding: 7px 12px;
++  border-bottom: 1px solid var(--rp-line);
++  background: color-mix(in srgb, var(--rp-fill) 55%, var(--rp-surface));
++  font-size: 11.5px;
++  font-weight: 600;
++  color: var(--rp-subtle);
++}
++
++.rp-prog-count {
++  font-size: 11px;
++  font-weight: 600;
++  font-variant-numeric: tabular-nums;
++  color: var(--rp-subtle);
++  background: var(--rp-surface);
++  border: 1px solid var(--rp-line);
++  border-radius: 999px;
++  padding: 0 7px;
++  line-height: 18px;
++}
++
++.rp-prog-list {
++  display: flex;
++  flex-direction: column;
++  max-height: min(320px, 38vh);
++  overflow-y: auto;
++  overflow-x: hidden;
++  padding: 4px;
++  gap: 2px;
++}
++
++.rp-prog-row {
++  appearance: none;
++  display: flex;
++  align-items: center;
++  gap: 10px;
++  width: 100%;
++  padding: 8px 10px;
++  border: 1px solid transparent;
++  border-radius: 8px;
++  background: transparent;
++  color: var(--rp-text);
++  font: inherit;
++  text-align: left;
++  cursor: pointer;
++  transition: background 110ms var(--rp-ease), border-color 110ms var(--rp-ease);
++}
++
++.rp-prog-row:hover {
++  background: var(--rp-fill);
++}
++
++.rp-prog-row:focus-visible {
++  outline: 2px solid var(--rp-accent);
++  outline-offset: -2px;
++}
++
++.rp-prog-row[data-selected] {
++  background: color-mix(in srgb, var(--rp-accent) 12%, var(--rp-surface));
++  border-color: color-mix(in srgb, var(--rp-accent) 45%, transparent);
++}
++
++.rp-prog-avatar {
++  flex: none;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  width: 30px;
++  height: 30px;
++  border-radius: 8px;
++  background: var(--rp-fill);
++  color: var(--rp-accent-text, var(--rp-text));
++  font-size: 11px;
++  font-weight: 700;
++  letter-spacing: 0.02em;
++}
++
++.rp-prog-row[data-selected] .rp-prog-avatar {
++  background: var(--rp-accent);
++  color: var(--rp-on-accent, #fff);
++}
++
++.rp-prog-meta {
++  flex: 1;
++  min-width: 0;
++  display: flex;
++  flex-direction: column;
++  gap: 1px;
++}
++
++.rp-prog-name {
++  font-size: 13px;
++  font-weight: 600;
++  line-height: 1.3;
++  color: var(--rp-text);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.rp-prog-path {
++  font-size: 11.5px;
++  line-height: 1.35;
++  color: var(--rp-subtle);
++  font-family: var(--rp-mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.rp-prog-check {
++  flex: none;
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  color: var(--rp-accent-text, var(--rp-accent));
++}
++
++.rp-prog-state {
++  padding: 28px 16px;
++  text-align: center;
++  font-size: 12.5px;
++  color: var(--rp-subtle);
++}
++
++.rp-prog-state-err {
++  color: var(--rp-negative-text, var(--rp-negative));
++}
++
++.rp-prog-scope {
++  display: flex;
++  align-items: flex-start;
++  gap: 8px;
++  padding: 9px 12px;
++  border-radius: var(--rp-r-md, 10px);
++  background: color-mix(in srgb, var(--rp-fill) 60%, var(--rp-surface));
++  border: 1px solid var(--rp-line);
++  font-size: 12px;
++  line-height: 1.5;
++  color: var(--rp-subtle);
++}
++
++.rp-prog-scope p {
++  margin: 0;
++  min-width: 0;
++}
++
++.rp-prog-scope-icon {
++  flex: none;
++  display: inline-flex;
++  margin-top: 2px;
++  opacity: 0.75;
++}
++
++@media (max-width: 600px) {
++  .rp-prog-actions {
++    width: 100%;
++    flex-wrap: wrap;
++  }
 +}
 +
 +@media (max-width: 920px) {
@@ -1934,10 +2173,10 @@ index 00000000..cd596cc2
 +});
 diff --git a/src/features/requests/Requests.tsx b/src/features/requests/Requests.tsx
 new file mode 100644
-index 00000000..48eafe78
+index 0000000..6c6dce4
 --- /dev/null
 +++ b/src/features/requests/Requests.tsx
-@@ -0,0 +1,1347 @@
+@@ -0,0 +1,1362 @@
 +import '../../ui/styles/requests.css';
 +import {useCallback, useDeferredValue, useEffect, useMemo, useRef, useState} from 'react';
 +import {getApi} from '../../api/index';
@@ -1981,6 +2220,8 @@ index 00000000..48eafe78
 +import {useCopyRecord} from '../shared/useCopyRecord';
 +import {useAppliedMode} from '../shared/useMode';
 +import {useQuickRule} from '../shared/useQuickRule';
++import {ProgramRulePicker} from './ProgramRulePicker';
++import {executableName, programSeed, type RuleProgram} from './programRule';
 +import {
 +  buildCurlCommand,
 +  buildFacets,
@@ -2275,6 +2516,8 @@ index 00000000..48eafe78
 +  const names = useOutboundNames();
 +  const groups = useGroups(offered(resources, 'groups', {whileLoading: false})).data;
 +  const quickRule = useQuickRule(go);
++  const [picker, setPicker] = useState<{initial: RuleProgram | null} | null>(null);
++  const [programDraft, setProgramDraft] = useState(false);
 +
 +  const scopedFlows = useMemo(() => {
 +    const all = (resource.data?.flows ?? []) as ExtendedFlowSummary[];
@@ -2587,6 +2830,7 @@ index 00000000..48eafe78
 +                {t('flow.clearConnectionFilter')}
 +              </Button>
 +            )}
++            <Button small onPress={() => setPicker({initial: null})}>{t('req.programRule')}</Button>
 +            {coverage && <Coverage view={coverage} />}
 +            <span className="rp-grow" />
 +            {mitmSupported && (
@@ -2748,9 +2992,14 @@ index 00000000..48eafe78
 +                  </div>
 +                  <div className="rp-cluster">
 +                    {quickRule.canAdd(selectedRow.seed) && (
-+                      <Button small onPress={() => quickRule.open(selectedRow.seed)}>
++                      <Button small onPress={() => { setProgramDraft(false); quickRule.open(selectedRow.seed); }}>
 +                        {t('rule.add')}
 +                      </Button>
++                    )}
++                    {(selectedRow.seed.pname || selectedRow.processPath) && (
++                      <Button small onPress={() => setPicker({initial: {
++                        name: executableName(selectedRow.processPath || selectedRow.seed.pname || ''), path: selectedRow.processPath
++                      }})}>{t('req.programRequest')}</Button>
 +                    )}
 +                    {destinations?.lanDirect && (
 +                      <Link appearance="button" small quiet href={destinations.lanDirect}>
@@ -3281,7 +3530,221 @@ index 00000000..48eafe78
 +        </ConfirmDialog>
 +      )}
 +
-+      <RuleDialog dialog={quickRule.dialog} />
++      {picker && <ProgramRulePicker initial={picker.initial} close={() => setPicker(null)} choose={name => {
++        setPicker(null);
++        setProgramDraft(true);
++        quickRule.open(programSeed(name));
++      }} />}
++      <RuleDialog dialog={quickRule.dialog && programDraft ? {...quickRule.dialog, targetHelp: t('req.programScope')} : quickRule.dialog} />
 +    </div>
 +  );
 +}
+diff --git a/src/features/requests/ProgramRulePicker.tsx b/src/features/requests/ProgramRulePicker.tsx
+new file mode 100644
+index 00000000..a2dc3e83
+--- /dev/null
++++ b/src/features/requests/ProgramRulePicker.tsx
+@@ -0,0 +1,164 @@
++import {useEffect, useState} from 'react';
++import {hasDesktop, invokeDesktop} from '../../desktop';
++import {useT} from '../../i18n';
++import Checkmark from '../../ui/icons/Checkmark';
++import FileText from '../../ui/icons/FileText';
++import InfoCircle from '../../ui/icons/InfoCircle';
++import Refresh from '../../ui/icons/Refresh';
++import {Button, ModalDialog, TextField} from '../../ui/ui';
++import {ruleTargets} from '../shared/rule';
++import {executableName, programSeed, type RuleProgram} from './programRule';
++
++function programInitials(name: string): string {
++  const base = name.replace(/\.(exe|app|bin|cmd|bat|com|sh)$/i, '').replace(/^[.\s_-]+/, '') || name;
++  const parts = base.split(/[\s._-]+/).filter(Boolean);
++  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
++  return base.slice(0, 2).toUpperCase() || '?';
++}
++
++export function ProgramRulePicker({initial, close, choose}: {initial: RuleProgram | null; close: () => void; choose: (name: string) => void}) {
++  const t = useT();
++  const [name, setName] = useState(initial?.name ?? '');
++  const [path, setPath] = useState(initial?.path ?? '');
++  const [programs, setPrograms] = useState<RuleProgram[]>([]);
++  const [loading, setLoading] = useState(hasDesktop);
++  const [failed, setFailed] = useState(false);
++  const [revision, setRevision] = useState(0);
++  const [browseError, setBrowseError] = useState(false);
++  const [browsing, setBrowsing] = useState(false);
++
++  useEffect(() => {
++    if (!hasDesktop) return;
++    let live = true;
++    setLoading(true);
++    setFailed(false);
++    invokeDesktop<RuleProgram[]>('list_rule_programs')
++      .then(rows => { if (live) setPrograms(rows); })
++      .catch(() => { if (live) setFailed(true); })
++      .finally(() => { if (live) setLoading(false); });
++    return () => { live = false; };
++  }, [revision]);
++
++  function select(item: RuleProgram) {
++    setName(item.name);
++    setPath(item.path ?? '');
++  }
++
++  async function browse() {
++    setBrowsing(true);
++    setBrowseError(false);
++    try {
++      const file = await invokeDesktop<string | null>('pick_rule_program');
++      if (file) select({name: executableName(file), path: file});
++    } catch {
++      setBrowseError(true);
++    } finally {
++      setBrowsing(false);
++    }
++  }
++
++  const valid = ruleTargets(programSeed(name)).length === 1;
++  const search = name.trim().toLowerCase();
++  const matches = programs.filter(row => !search || row.name.toLowerCase().includes(search) || row.path?.toLowerCase().includes(search));
++  const selectedKey = JSON.stringify([name, path]);
++
++  return (
++    <ModalDialog
++      title={t('req.programRule')}
++      scrollBody
++      isOpen
++      onOpenChange={open => { if (!open) close(); }}
++      footer={() => <>
++        <Button onPress={close}>{t('ui.cancel')}</Button>
++        <Button accent isDisabled={!valid || browsing} onPress={() => choose(name)}>{t('req.programNext')}</Button>
++      </>}
++    >
++      <div className="rp-prog-picker">
++        <div className="rp-prog-toolbar">
++          <TextField
++            className="rp-prog-search"
++            label={t('req.programName')}
++            search
++            autoFocus
++            value={name}
++            error={name && !valid ? t('req.programInvalid') : undefined}
++            onChange={value => { setName(value); setPath(''); }}
++          />
++          {hasDesktop && (
++            <div className="rp-prog-actions">
++              <Button small isPending={browsing} onPress={() => void browse()}>
++                <FileText />
++                {t('req.programBrowse')}
++              </Button>
++              <Button small isDisabled={loading} onPress={() => setRevision(n => n + 1)}>
++                <Refresh />
++                {t('req.programRefresh')}
++              </Button>
++            </div>
++          )}
++        </div>
++
++        {path && (
++          <div className="rp-prog-selected" title={path}>
++            <span className="rp-prog-selected-name">{name}</span>
++            <span className="rp-prog-selected-path">{path}</span>
++          </div>
++        )}
++
++        {browseError && <div className="rp-prog-alert" role="alert">{t('req.programBrowseError')}</div>}
++
++        {hasDesktop && (
++          <div className="rp-prog-list-box">
++            <div className="rp-prog-list-head">
++              <span>{t('req.programRunning')}</span>
++              {!loading && !failed && <span className="rp-prog-count">{matches.length}</span>}
++            </div>
++            {loading ? (
++              <div className="rp-prog-state" role="status">{t('req.programLoading')}</div>
++            ) : failed ? (
++              <div className="rp-prog-state rp-prog-state-err" role="alert">{t('req.programLoadError')}</div>
++            ) : matches.length ? (
++              <div className="rp-prog-list" role="listbox" aria-label={t('req.programRunning')}>
++                {matches.map(row => {
++                  const key = JSON.stringify([row.name, row.path]);
++                  const selected = key === selectedKey || (!!name && !path && row.name.toLowerCase() === name.toLowerCase());
++                  const canConfirm = ruleTargets(programSeed(row.name)).length === 1;
++                  return (
++                    <button
++                      key={key}
++                      type="button"
++                      role="option"
++                      aria-selected={selected}
++                      data-selected={selected ? '' : undefined}
++                      className="rp-prog-row"
++                      onClick={() => select(row)}
++                      onDoubleClick={() => { if (canConfirm) choose(row.name); }}
++                    >
++                      <span className="rp-prog-avatar" aria-hidden="true">{programInitials(row.name)}</span>
++                      <span className="rp-prog-meta">
++                        <span className="rp-prog-name">{row.name}</span>
++                        {row.path && <span className="rp-prog-path" title={row.path}>{row.path}</span>}
++                      </span>
++                      {selected && (
++                        <span className="rp-prog-check" aria-hidden="true">
++                          <Checkmark />
++                        </span>
++                      )}
++                    </button>
++                  );
++                })}
++              </div>
++            ) : (
++              <div className="rp-prog-state">{t('req.programEmpty')}</div>
++            )}
++          </div>
++        )}
++
++        <div className="rp-prog-scope">
++          <span className="rp-prog-scope-icon" aria-hidden="true"><InfoCircle /></span>
++          <p>{t('req.programScope')}</p>
++        </div>
++      </div>
++    </ModalDialog>
++  );
++}
+diff --git a/src/features/requests/programRule.ts b/src/features/requests/programRule.ts
+new file mode 100644
+index 0000000..404ef6a
+--- /dev/null
++++ b/src/features/requests/programRule.ts
+@@ -0,0 +1,5 @@
++import type {QuickRuleSeed} from '../shared/rule';
++
++export type RuleProgram = {name: string; path: string | null};
++export const executableName = (path: string) => path.split(/[\\/]/).pop() ?? '';
++export const programSeed = (programName: string): QuickRuleSeed => ({programName, domain: null, dip: null, sip: null, outbound: null, matched: null});
+diff --git a/src/features/requests/programRule.test.ts b/src/features/requests/programRule.test.ts
+new file mode 100644
+index 0000000..b846280
+--- /dev/null
++++ b/src/features/requests/programRule.test.ts
+@@ -0,0 +1,22 @@
++import {expect, it} from 'vitest';
++import {ruleLists, ruleTargets} from '../shared/rule';
++import {programSeed, executableName} from './programRule';
++
++it.each([
++  ['Telegram.exe', "pname('Telegram.exe')"],
++  ['我的 App + helper.exe', "pname('我的 App + helper.exe')"]
++])('builds one persistent routing condition for %s', (name, condition) => {
++  const seed = programSeed(name);
++  expect(ruleLists(seed, true)).toEqual(['routing']);
++  expect(ruleTargets(seed)).toEqual([{kind: 'pname', condition}]);
++  expect(seed.matched).toBeNull();
++});
++
++it.each(['', 'a,b', "a') -> direct", 'one\ntwo', 'a/b', 'x'.repeat(1025)])('refuses an unrepresentable program name', name => {
++  expect(ruleLists(programSeed(name), true)).toEqual([]);
++});
++
++it('uses the executable name, not a changing PID or an installation path', () => {
++  expect(executableName('C:\\Program Files\\Chat\\Chat.exe')).toBe('Chat.exe');
++  expect(executableName('/opt/Chat/Chat Helper')).toBe('Chat Helper');
++});

@@ -25,6 +25,9 @@ test('a fresh install contains inspection settings and is repeatable', t => {
   const source = readFileSync(join(directory, page), 'utf8');
   assert.match(source, /validMitmStatus/);
   assert.match(source, /diagnosticPreview/);
+  assert.match(source, /quickRule\.open\(selectedRow\.seed\)/);
+  assert.match(source, /quickRule\.open\(programSeed\(name\)\)/);
+  assert.ok(existsSync(join(directory, 'src/features/requests/ProgramRulePicker.tsx')));
   prepareRequestSources(directory);
   assert.equal(readFileSync(join(directory, page), 'utf8'), source);
 });
@@ -91,6 +94,8 @@ test('a full prepare refreshes all locales and the certificate route without dup
     const data = JSON.parse(readFileSync(join(directory, 'src/i18n/locales', lang + '.json'), 'utf8'));
     assert.equal(data['custom.label'], lang);
     assert.ok(data['req.mitmLoadFailed']);
+    assert.ok(data['req.programRule']);
+    assert.ok(data['req.programScope']);
     assert.ok(data['req.httpDecodeFailed']);
     assert.ok(data['req.mitmResetConfirm']);
     assert.doesNotMatch(data['req.httpBodyTruncated'], /64 KB/);
