@@ -87,6 +87,8 @@ impl Engine {
         STOPPING.store(false, Ordering::SeqCst);
         crate::compat::set_router_port(address.port());
         crate::lan::start();
+        crate::mcp::start();
+        crate::desktop_proxy::start(address.port());
         let shutdown = Shutdown::default();
         let mut tasks = vec![
             providers::start(shutdown.clone()),
@@ -119,9 +121,17 @@ impl Engine {
             }),
             thread::spawn({
                 let shutdown = shutdown.clone();
-                move || serve(listener, shutdown)
+                move || serve(|| listener.accept(), shutdown, dispatch)
+            }),
+            thread::spawn({
+                let shutdown = shutdown.clone();
+                move || serve(crate::mcp::accept, shutdown, dispatch_mcp)
             }),
         ];
+        if crate::desktop_proxy::configured() {
+            let shutdown = shutdown.clone();
+            tasks.push(thread::spawn(move || serve(crate::desktop_proxy::accept, shutdown, dispatch_proxy)));
+        }
         if crate::compat::available() {
             match crate::dns::start_forwarder(shutdown.clone()) {
                 Ok((port, task)) => {
@@ -146,6 +156,10 @@ impl Engine {
             shutdown,
             tasks,
         })
+    }
+
+    pub fn restore_desktop_proxy(&self, owner: u32) -> Result<(), String> {
+        crate::desktop_proxy::restore(owner)
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -192,6 +206,8 @@ impl Engine {
         for task in self.tasks.drain(..) {
             let _ = task.join();
         }
+        crate::mcp::shutdown();
+        crate::desktop_proxy::shutdown();
         RUNNING.store(false, Ordering::SeqCst);
         result
     }
@@ -203,13 +219,17 @@ impl Drop for Engine {
     }
 }
 
-fn serve(listener: TcpListener, shutdown: Shutdown) {
+fn serve(
+    accept: impl Fn() -> io::Result<(TcpStream, SocketAddr)>,
+    shutdown: Shutdown,
+    dispatch: fn(TcpStream, bool) -> io::Result<()>,
+) {
     let mut clients: Vec<(TcpStream, JoinHandle<()>)> = Vec::new();
     loop {
         if shutdown.wait(Duration::ZERO) {
             break;
         }
-        match listener.accept() {
+        match accept() {
             Ok((stream, _)) => {
                 let (permit, health_only) = match crate::admission::client() {
                     Some(permit) => (permit, false),
@@ -275,7 +295,7 @@ fn serve(listener: TcpListener, shutdown: Shutdown) {
             }
         }
     }
-    drop(listener);
+    drop(accept);
     for (socket, _) in &clients {
         let _ = socket.shutdown(std::net::Shutdown::Both);
     }
@@ -284,7 +304,26 @@ fn serve(listener: TcpListener, shutdown: Shutdown) {
     }
 }
 
-fn dispatch(mut stream: TcpStream, mut health_only: bool) -> io::Result<()> {
+fn dispatch_mcp(stream: TcpStream, health_only: bool) -> io::Result<()> {
+    if health_only || stopping() {
+        return Ok(());
+    }
+    let Some(headers) = crate::admission::headers() else {
+        return Ok(());
+    };
+    proxy::configure(&stream)?;
+    http::handle_mcp(stream, headers, health_only)
+}
+
+fn dispatch(stream: TcpStream, health_only: bool) -> io::Result<()> {
+    dispatch_local(stream, health_only, false)
+}
+
+fn dispatch_proxy(stream: TcpStream, health_only: bool) -> io::Result<()> {
+    dispatch_local(stream, health_only, true)
+}
+
+fn dispatch_local(mut stream: TcpStream, mut health_only: bool, proxy_only: bool) -> io::Result<()> {
     let header_permit = match crate::admission::headers() {
         Some(permit) => permit,
         None => {
@@ -313,7 +352,7 @@ fn dispatch(mut stream: TcpStream, mut health_only: bool) -> io::Result<()> {
             );
             socks5::handle(stream)
         }
-        Ok(Some(_)) => http::handle_local_with_mode(stream, header_permit, health_only),
+        Ok(Some(_)) => http::handle_local_with_mode(stream, header_permit, health_only, proxy_only),
         Err(err) => Err(err),
     }
 }

@@ -7,9 +7,9 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
 use ring::rand::{SecureRandom, SystemRandom};
@@ -54,13 +54,72 @@ struct StoredMcpConfig {
     #[serde(default = "default_true")]
     allow_writes: bool,
     token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
 }
 
 fn default_true() -> bool {
     true
 }
 
-static STATE: OnceLock<Mutex<StoredMcpConfig>> = OnceLock::new();
+struct State {
+    config: StoredMcpConfig,
+    listener: Option<TcpListener>,
+    port_error: Option<String>,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+impl State {
+    fn load() -> Self {
+        let config = load_or_init_in(&config::data_dir());
+        let (listener, port_error) = match config.port.filter(|_| config.enabled).map(bind_port) {
+            Some(Ok(listener)) => (Some(listener), None),
+            Some(Err((_, _, message))) => (None, Some(message)),
+            None => (None, None),
+        };
+        Self { config, listener, port_error }
+    }
+}
+
+fn with_state<T>(operation: impl FnOnce(&mut State) -> T) -> T {
+    let mut state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    operation(state.get_or_insert_with(State::load))
+}
+
+pub(crate) fn start() {
+    with_state(|_| {});
+}
+
+pub(crate) fn shutdown() {
+    *STATE.lock().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
+pub(crate) fn accept() -> io::Result<(TcpStream, SocketAddr)> {
+    let state = STATE.lock().unwrap_or_else(|p| p.into_inner());
+    match state.as_ref().and_then(|state| state.listener.as_ref()) {
+        Some(listener) => listener.accept(),
+        None => Err(io::ErrorKind::WouldBlock.into()),
+    }
+}
+
+type SettingsError = (u16, &'static str, String);
+
+fn bind_port(port: u16) -> Result<TcpListener, SettingsError> {
+    if port == 0 {
+        return Err((400, "invalid_port", "MCP 端口必须在 1–65535 之间".to_owned()));
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).map_err(|e| {
+        if e.kind() == io::ErrorKind::AddrInUse {
+            (409, "mcp_port_in_use", format!("MCP 端口 {port} 已被占用，请选择其他端口"))
+        } else {
+            (409, "mcp_bind_failed", format!("无法监听 MCP 端口 {port}：{e}"))
+        }
+    })?;
+    listener.set_nonblocking(true)
+        .map_err(|e| (500, "mcp_bind_failed", format!("无法监听 MCP 端口 {port}：{e}")))?;
+    Ok(listener)
+}
 
 pub fn is_mcp_path(path: &str) -> bool {
     matches!(path, "/mcp" | "/api/v1/mcp")
@@ -134,6 +193,7 @@ fn load_or_init_in(dir: &Path) -> StoredMcpConfig {
             enabled: env_bool("LEMONVPN_MCP_ENABLED").unwrap_or(true),
             allow_writes: !env_bool("LEMONVPN_MCP_READ_ONLY").unwrap_or(false),
             token: env_token().unwrap_or_else(generate_token),
+            port: None,
         });
 
     if let Some(enabled) = env_bool("LEMONVPN_MCP_ENABLED") {
@@ -172,13 +232,6 @@ fn save_to(path: &Path, cfg: &StoredMcpConfig) -> Result<(), String> {
     })
 }
 
-fn state_lock() -> std::sync::MutexGuard<'static, StoredMcpConfig> {
-    STATE
-        .get_or_init(|| Mutex::new(load_or_init_in(&config::data_dir())))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-}
-
 /// Discovers or initializes the MCP token in `data_dir` (or the default platform
 /// data directory) so `--mcp-stdio` can connect without manual flags.
 pub fn discover_stdio_credentials(explicit_data_dir: Option<&Path>) -> (PathBuf, String) {
@@ -191,9 +244,10 @@ pub fn discover_stdio_credentials(explicit_data_dir: Option<&Path>) -> (PathBuf,
 
 fn revision_of(cfg: &StoredMcpConfig) -> String {
     let payload = format!(
-        "enabled={};allow_writes={};token_sha={}",
+        "enabled={};allow_writes={};port={:?};token_sha={}",
         cfg.enabled,
         cfg.allow_writes,
+        cfg.port,
         &crate::sha256::hex(cfg.token.as_bytes())[..16]
     );
     crate::sha256::hex(payload.as_bytes())[..16].to_owned()
@@ -204,13 +258,15 @@ fn is_docker_env() -> bool {
         || Path::new("/.dockerenv").exists()
 }
 
-fn status_payload(cfg: &StoredMcpConfig, local_port: Option<u16>) -> Value {
-    let port = local_port.unwrap_or_else(|| {
+fn status_payload(state: &State, local_port: Option<u16>) -> Value {
+    let cfg = &state.config;
+    let engine_port = local_port.unwrap_or_else(|| {
         std::env::var("LEMONVPN_ENGINE_PORT")
             .ok()
             .and_then(|v| v.trim().parse::<u16>().ok())
             .unwrap_or(18080)
     });
+    let port = cfg.port.filter(|_| state.port_error.is_none()).unwrap_or(engine_port);
     let is_docker = is_docker_env();
     let binary_hint = if is_docker {
         "docker".to_owned()
@@ -235,7 +291,10 @@ fn status_payload(cfg: &StoredMcpConfig, local_port: Option<u16>) -> Value {
         "settings": {
             "enabled": cfg.enabled,
             "allow_writes": cfg.allow_writes,
+            "port": cfg.port,
         },
+        "shared_port": engine_port,
+        "port_error": state.port_error,
         "token": cfg.token,
         "revision": revision_of(cfg),
         "endpoint_path": "/mcp",
@@ -250,47 +309,75 @@ fn status_payload(cfg: &StoredMcpConfig, local_port: Option<u16>) -> Value {
 }
 
 pub fn settings_json(local_port: Option<u16>) -> String {
-    let cfg = state_lock().clone();
-    status_payload(&cfg, local_port).to_string()
+    with_state(|state| status_payload(state, local_port).to_string())
 }
 
-pub fn update_settings(
-    body: &str,
-    local_port: Option<u16>,
-) -> Result<String, (u16, &'static str, String)> {
+pub fn update_settings(body: &str, local_port: Option<u16>) -> Result<String, SettingsError> {
+    fn present_port<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Option<u16>>, D::Error> {
+        Option::<u16>::deserialize(d).map(Some)
+    }
+
+    #[derive(Deserialize)]
+    struct SettingsUpdate {
+        #[serde(flatten)]
+        flags: McpSettings,
+        #[serde(default, deserialize_with = "present_port")]
+        port: Option<Option<u16>>,
+    }
+
     #[derive(Deserialize)]
     struct UpdateReq {
-        #[serde(default)]
         revision: Option<String>,
-        settings: McpSettings,
+        settings: SettingsUpdate,
     }
     let req: UpdateReq = serde_json::from_str(body)
-        .map_err(|_| (400, "invalid_request", "请求 JSON 格式无效".to_owned()))?;
-    let mut cfg = state_lock();
-    if let Some(ref rev) = req.revision {
-        if !rev.is_empty() && rev != &revision_of(&cfg) {
-            return Err((
-                409,
-                "stale_revision",
-                "MCP 设置已被更新，请刷新后重试".to_owned(),
-            ));
+        .map_err(|_| (400, "invalid_request", "请求 JSON 格式或端口无效".to_owned()))?;
+    with_state(|state| {
+        let cfg = &state.config;
+        if let Some(ref rev) = req.revision {
+            if !rev.is_empty() && rev != &revision_of(cfg) {
+                return Err((
+                    409,
+                    "stale_revision",
+                    "MCP 设置已被更新，请刷新后重试".to_owned(),
+                ));
+            }
         }
-    }
-    let mut next = cfg.clone();
-    next.enabled = req.settings.enabled;
-    next.allow_writes = req.settings.allow_writes;
-    save_to(&store_path(), &next).map_err(|e| (500, "mcp_save_failed", format!("保存失败：{e}")))?;
-    *cfg = next.clone();
-    Ok(status_payload(&next, local_port).to_string())
+        let mut next = cfg.clone();
+        next.enabled = req.settings.flags.enabled;
+        next.allow_writes = req.settings.flags.allow_writes;
+        next.port = req.settings.port.unwrap_or(cfg.port);
+        let changed = next.port != cfg.port;
+        let keep_listener = next.enabled && !changed && state.listener.is_some();
+        let listener = match next.port {
+            Some(port) if !keep_listener && (changed || next.enabled) => {
+                if Some(port) == local_port {
+                    return Err((409, "mcp_port_in_use", format!(
+                        "端口 {port} 已由 LemonVPN 引擎使用；可清空独立端口以继续共用"
+                    )));
+                }
+                Some(bind_port(port)?)
+            }
+            _ => None,
+        };
+        save_to(&store_path(), &next).map_err(|e| (500, "mcp_save_failed", format!("保存失败：{e}")))?;
+        if !keep_listener {
+            state.listener = listener.filter(|_| next.enabled);
+        }
+        state.config = next;
+        state.port_error = None;
+        Ok(status_payload(state, local_port).to_string())
+    })
 }
 
-pub fn rotate_token(local_port: Option<u16>) -> Result<String, (u16, &'static str, String)> {
-    let mut cfg = state_lock();
-    let mut next = cfg.clone();
-    next.token = generate_token();
-    save_to(&store_path(), &next).map_err(|e| (500, "mcp_save_failed", format!("保存失败：{e}")))?;
-    *cfg = next.clone();
-    Ok(status_payload(&next, local_port).to_string())
+pub fn rotate_token(local_port: Option<u16>) -> Result<String, SettingsError> {
+    with_state(|state| {
+        let mut next = state.config.clone();
+        next.token = generate_token();
+        save_to(&store_path(), &next).map_err(|e| (500, "mcp_save_failed", format!("保存失败：{e}")))?;
+        state.config = next;
+        Ok(status_payload(state, local_port).to_string())
+    })
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -380,7 +467,7 @@ pub fn handle_http(
         }
     };
 
-    let snapshot = state_lock().clone();
+    let snapshot = with_state(|state| state.config.clone());
     if !snapshot.enabled {
         let payload = json!({
             "error": {

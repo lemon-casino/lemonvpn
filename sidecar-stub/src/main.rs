@@ -275,10 +275,7 @@ fn main() {
         });
     #[cfg(windows)]
     if let Some((pid, Err(error))) = &parent {
-        let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
-            &format!("127.0.0.1:{port}"),
-            *pid,
-        );
+        let _ = lemonvpn_engine_core::platform::system_proxy::release_owner(*pid);
         use std::io::Write;
         let _ = writeln!(
             io::stderr(),
@@ -307,10 +304,7 @@ fn main() {
     #[cfg(not(windows))]
     if let Some(pid) = parent_pid {
         if unsafe { getppid() } != pid as i32 {
-            let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
-                &format!("127.0.0.1:{port}"),
-                pid,
-            );
+            let _ = lemonvpn_engine_core::platform::system_proxy::release_owner(pid);
             use std::io::Write;
             let _ = writeln!(
                 io::stderr(),
@@ -343,10 +337,7 @@ fn main() {
         } else {
             // Release the proxy first, even if an in-flight remote dial takes
             // longer to cancel while the engine drains its own connections.
-            let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
-                &format!("127.0.0.1:{}", engine.local_addr().port()),
-                pid,
-            );
+            let _ = engine.restore_desktop_proxy(pid);
             let _ = engine.shutdown();
             // The desktop owned stderr's read end and may have crashed. Never
             // panic on a broken log pipe before restoring the user's network.
@@ -375,10 +366,7 @@ fn main() {
                 if last_parent_check.elapsed() >= std::time::Duration::from_secs(2) {
                     last_parent_check = std::time::Instant::now();
                     if unsafe { getppid() } != pid as i32 {
-                        let _ = lemonvpn_engine_core::platform::system_proxy::disable_owned(
-                            &format!("127.0.0.1:{}", engine.local_addr().port()),
-                            pid,
-                        );
+                        let _ = engine.restore_desktop_proxy(pid);
                         let _ = engine.shutdown();
                         use std::io::Write;
                         let _ = writeln!(

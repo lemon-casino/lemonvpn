@@ -194,7 +194,7 @@ pub fn refresh(app: &tauri::AppHandle) {
             ui.refresh_pending.store(false, Ordering::Release);
             let engine = handle.state::<Engine>();
             let running = engine.status().state == "running";
-            let proxy = proxy_for_port(engine.port());
+            let proxy = proxy_for_port(engine.system_proxy_port());
             let tun = if running {
                 tun_status(engine.port()).ok()
             } else {
@@ -303,7 +303,7 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
                 }
                 crate::set_tun(engine.port(), current["enabled"].as_bool() != Some(true))
             } else {
-                crate::set_system_proxy(&engine, !proxy_for_port(engine.port()).enabled)
+                crate::set_system_proxy(&engine, !proxy_for_port(engine.system_proxy_port()).enabled)
             }
         })();
         ui.busy.store(false, Ordering::Release);

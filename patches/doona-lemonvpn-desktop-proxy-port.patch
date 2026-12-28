@@ -1,0 +1,166 @@
+diff --git a/src/features/settings/DesktopSettings.tsx b/src/features/settings/DesktopSettings.tsx
+--- a/src/features/settings/DesktopSettings.tsx
++++ b/src/features/settings/DesktopSettings.tsx
+@@ -1,7 +1,9 @@
+ import {useEffect, useState} from 'react';
+ import {useT} from '../../i18n';
+ import {desktop, invokeDesktop} from '../../desktop';
+-import {Button, Card, ErrorMessage, Switch} from '../../ui/ui';
++import {Button, Card, ErrorMessage, Form, InlineAlert, Switch, TextField, Toolbar, toast} from '../../ui/ui';
++import {useCapabilities} from '../../store';
++import {useDesktopStatus} from '../../store/desktop';
+ type Status = {autostart: boolean; service_installed: boolean};
+ 
+ export function DesktopSettingsCard() {
+@@ -43,6 +45,7 @@
+   return (
+     <Card level={2} title={t(macos ? 'desktop.integrationMacos' : linux ? 'desktop.integrationLinux' : 'desktop.integration')} titleId="settings-desktop">
+       <ErrorMessage error={error} />
++      <SystemProxyPort />
+       <Switch
+         isSelected={status?.autostart ?? false}
+         isDisabled={busy || !status}
+@@ -63,3 +66,67 @@
+     </Card>
+   );
+ }
++
++type ProxyPort = {port: number; engine_port: number; error: string | null};
++
++function SystemProxyPort() {
++  const t = useT();
++  const capabilities = useCapabilities();
++  const {proxy} = useDesktopStatus(capabilities.data?.resources);
++  const [status, setStatus] = useState<ProxyPort>();
++  const [draft, setDraft] = useState<string>();
++  const [error, setError] = useState<Error | null>(null);
++  const [busy, setBusy] = useState(false);
++  const [request, retry] = useState(0);
++  useEffect(() => {
++    let active = true;
++    void invokeDesktop<ProxyPort>('proxy_port_settings').then(
++      result => { if (active) setStatus(result); },
++      error => { if (active) setError(new Error(String(error))); }
++    );
++    return () => { active = false; };
++  }, [request]);
++
++  const value = draft ?? (status ? String(status.port) : '');
++  const port = Number(value);
++  const valid = /^\d+$/.test(value.trim()) && port >= 1 && port <= 65535;
++  const save = async () => {
++    if (!status || busy || !valid || (status.port === port && !status.error)) return;
++    setBusy(true);
++    setError(null);
++    try {
++      setStatus(await invokeDesktop<ProxyPort>('proxy_port_settings', {port}));
++      setDraft(undefined);
++      void proxy.refetch();
++      toast('positive', t('desktop.proxyPortSaved'));
++    } catch (error) {
++      setError(new Error(String(error)));
++    } finally {
++      setBusy(false);
++    }
++  };
++  return (
++    <Form className="rp-col" onSubmit={event => { event.preventDefault(); void save(); }}>
++      <ErrorMessage error={error} onRetry={status ? undefined : () => { setError(null); retry(n => n + 1); }} />
++      <TextField
++        label={t('desktop.proxyPort')}
++        description={t('desktop.proxyPortHelp')}
++        value={value}
++        onChange={setDraft}
++        error={draft !== undefined && !valid ? t('desktop.proxyPortInvalid') : undefined}
++        isDisabled={busy || !status}
++      />
++      {status?.error && <InlineAlert tone="negative">{status.error}</InlineAlert>}
++      <Toolbar>
++        <Button type="submit" accent isPending={busy} isDisabled={!status || !valid || (status.port === port && !status.error)}>
++          {t('settings.save')}
++        </Button>
++        {status && (
++          <Button isDisabled={busy || port === status.engine_port} onPress={() => setDraft(String(status.engine_port))}>
++            {t('desktop.proxyPortDefault', {port: status.engine_port})}
++          </Button>
++        )}
++      </Toolbar>
++    </Form>
++  );
++}
+diff --git a/src/features/overview/desktopView.ts b/src/features/overview/desktopView.ts
+--- a/src/features/overview/desktopView.ts
++++ b/src/features/overview/desktopView.ts
+@@ -30,7 +30,7 @@
+ }
+ 
+ export function desktopDatapathFields(status: DesktopStatus, proxy: DesktopProxyStatus | undefined, t: Translator): KvItem[] {
+-  const systemProxyOn = proxy?.enabled === true && proxy.server === status.mixed.address;
++  const systemProxyOn = proxy?.enabled === true && proxy.server === (proxy.target ?? status.mixed.address);
+   const mode = status.tun.enabled ? t('desktop.modeTun') : !proxy || proxy.error ? '—' : t(systemProxyOn ? 'desktop.modeSystem' : 'desktop.modeManual');
+   return [
+     [t('desktop.mode'), mode],
+diff --git a/src/features/overview/desktopView.test.ts b/src/features/overview/desktopView.test.ts
+--- a/src/features/overview/desktopView.test.ts
++++ b/src/features/overview/desktopView.test.ts
+@@ -28,5 +28,9 @@
+   expect(desktopDatapathFields(status, proxy, t)[0]).toEqual(['Traffic mode', 'System proxy']);
+   expect(desktopDatapathFields(status, {...proxy, enabled: false}, t)[0]).toEqual(['Traffic mode', 'Manual proxy']);
+   expect(desktopDatapathFields(status, {...proxy, server: '127.0.0.1:19090'}, t)[0]).toEqual(['Traffic mode', 'Manual proxy']);
++  expect(desktopDatapathFields(status, {...proxy, server: '127.0.0.1:19090', target: '127.0.0.1:19090'}, t)[0]).toEqual([
++    'Traffic mode',
++    'System proxy'
++  ]);
+   expect(desktopDatapathFields(status, undefined, t)[0]).toEqual(['Traffic mode', '—']);
+   const tun = {...status, tun: {enabled: true, adapter: 'LemonVPN', host_address: '10.111.0.2'}};
+diff --git a/src/store/desktop.ts b/src/store/desktop.ts
+--- a/src/store/desktop.ts
++++ b/src/store/desktop.ts
+@@ -3,7 +3,7 @@
+ import type {DesktopStatus} from '../api/api';
+ import {hasDesktop, invokeDesktop} from '../desktop';
+ import {useResource} from './resource';
+-export type DesktopProxyStatus = {enabled: boolean; server: string | null; error: string | null; supported?: boolean; scope?: string};
++export type DesktopProxyStatus = {enabled: boolean; server: string | null; error: string | null; supported?: boolean; scope?: string; target?: string};
+ 
+ export function useDesktopStatus(resources: Capabilities['resources'] | undefined) {
+   const api = getApi();
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -701,4 +701,9 @@
+   "desktop.sidebarTools": "Network & tools",
+   "desktop.systemMemory": "System physical memory",
++  "desktop.proxyPort": "System proxy port",
++  "desktop.proxyPortHelp": "Applies without restarting. Only changes the local system proxy, not LAN sharing or MCP.",
++  "desktop.proxyPortInvalid": "Enter a whole number from 1 to 65535.",
++  "desktop.proxyPortDefault": "Use engine port ({port})",
++  "desktop.proxyPortSaved": "System proxy port saved",
+   "desktop.systemProxy": "System proxy",
+   "desktop.tun": "TUN mode",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -644,4 +644,9 @@
+   "desktop.sidebarTools": "网络与工具",
+   "desktop.systemMemory": "系统物理内存",
++  "desktop.proxyPort": "系统代理端口",
++  "desktop.proxyPortHelp": "保存后立即生效，只影响本机系统代理，不改变局域网共享或 MCP 端口。",
++  "desktop.proxyPortInvalid": "请输入 1–65535 之间的整数。",
++  "desktop.proxyPortDefault": "使用引擎端口（{port}）",
++  "desktop.proxyPortSaved": "系统代理端口已保存",
+   "desktop.systemProxy": "系统代理",
+   "desktop.tun": "TUN 模式",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -553,4 +553,9 @@
+   "desktop.sidebarTools": "網路與工具",
+   "desktop.systemMemory": "系統實體記憶體",
++  "desktop.proxyPort": "系統代理連接埠",
++  "desktop.proxyPortHelp": "儲存後立即生效，只影響本機系統代理，不變更區域網路分享或 MCP 連接埠。",
++  "desktop.proxyPortInvalid": "請輸入 1–65535 之間的整數。",
++  "desktop.proxyPortDefault": "使用引擎連接埠（{port}）",
++  "desktop.proxyPortSaved": "系統代理連接埠已儲存",
+   "desktop.systemProxy": "系統代理",
+   "desktop.tun": "TUN 模式",

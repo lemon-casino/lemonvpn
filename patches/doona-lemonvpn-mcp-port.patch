@@ -1,0 +1,119 @@
+diff --git a/src/features/settings/McpSettings.tsx b/src/features/settings/McpSettings.tsx
+--- a/src/features/settings/McpSettings.tsx
++++ b/src/features/settings/McpSettings.tsx
+@@ -5,12 +5,13 @@
+ import {useCapabilities} from '../../store';
+ import {useAction} from '../../store/action';
+ import {useResource} from '../../store/resource';
+-import {Badge, Button, Card, Empty, ErrorMessage, InlineAlert, Segmented, Switch, TextField, Toolbar, toast} from '../../ui/ui';
++import {Badge, Button, Card, Empty, ErrorMessage, Form, InlineAlert, Segmented, Switch, TextField, Toolbar, toast} from '../../ui/ui';
+ import {copyText} from '../shared/copy';
+ 
+ export type McpSettings = {
+   enabled: boolean;
+   allow_writes: boolean;
++  port?: number | null;
+ };
+ 
+ export type McpStatus = {
+@@ -19,6 +20,8 @@
+   revision: string;
+   endpoint_path: string;
+   local_url: string;
++  shared_port?: number;
++  port_error?: string | null;
+   stdio_command: string;
+   stdio_args: string[];
+   is_docker: boolean;
+@@ -54,11 +57,16 @@
+     setLastRead(resource.data);
+     setWritten(null);
+   }
++  const [portDraft, setPortDraft] = useState<string | null>(null);
+   const [showToken, setShowToken] = useState(false);
+   const [snippetKind, setSnippetKind] = useState<SnippetKind>('http');
+ 
+   const data = written ?? resource.data;
+   const busy = !!action.busy;
++  const portText = portDraft ?? String(data?.settings.port ?? '');
++  const port = portText.trim();
++  const validPort = !port || (/^\d+$/.test(port) && Number(port) >= 1 && Number(port) <= 65535);
++  const nextPort = port ? Number(port) : null;
+ 
+   const endpointUrl = useMemo(() => {
+     if (!data) return '';
+@@ -114,7 +122,8 @@
+     if (res) {
+       setWritten(res);
+       resource.refetch();
+-      toast('positive', t(res.settings.enabled ? 'mcp.saved' : 'mcp.disabledToast'));
++      if (patch.port !== undefined) setPortDraft(null);
++      toast('positive', t(patch.enabled === false ? 'mcp.disabledToast' : 'mcp.saved'));
+     }
+   };
+ 
+@@ -173,6 +182,31 @@
+ 
+           {!data.settings.allow_writes && data.settings.enabled && (
+             <InlineAlert tone="informative">{t('mcp.readOnlyBanner')}</InlineAlert>
++          )}
++
++          {data.shared_port !== undefined && (
++            <Form onSubmit={event => {
++              event.preventDefault();
++              if (validPort && (nextPort !== data.settings.port || data.port_error)) void updateSettings({port: nextPort});
++            }}>
++              <div className="rp-toolbar end">
++                <div className="rp-grow" style={{minWidth: 240}}>
++                  <TextField
++                    label={t('mcp.listenPort')}
++                    value={portText}
++                    placeholder={String(data.shared_port)}
++                    onChange={setPortDraft}
++                    isDisabled={busy}
++                    error={validPort ? undefined : t('mcp.listenPortInvalid')}
++                  />
++                </div>
++                <Button type="submit" isDisabled={busy || !validPort || (nextPort === data.settings.port && !data.port_error)}>
++                  {t('mcp.listenPortApply')}
++                </Button>
++              </div>
++              <p className="rp-note">{t(data.is_docker ? 'mcp.listenPortDockerHelp' : 'mcp.listenPortHelp', {port: data.shared_port})}</p>
++              {data.port_error && <InlineAlert tone="negative">{data.port_error}</InlineAlert>}
++            </Form>
+           )}
+ 
+           <div className="rp-toolbar end">
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -1091,2 +1091,7 @@
+   "mcp.readOnlyBanner": "当前处于「只读诊断模式」：AI 可查看状态、日志与路由追踪，所有修改操作均会被拒绝。",
++  "mcp.listenPort": "MCP 独立监听端口",
++  "mcp.listenPortInvalid": "请输入 1–65535 之间的整数，或留空。",
++  "mcp.listenPortApply": "保存端口",
++  "mcp.listenPortHelp": "仅在本机监听。留空时使用引擎端口（{port}）。保存后，如需使用新地址，请在 AI 客户端中更新 HTTP 配置。",
++  "mcp.listenPortDockerHelp": "仅在容器内的回环地址监听。留空时使用引擎端口（{port}）。Docker 对外的 MCP 地址和端口不变。",
+   "mcp.endpointUrl": "MCP HTTP 接入地址",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -1040,2 +1040,7 @@
+   "mcp.readOnlyBanner": "目前處於「唯讀診斷模式」：AI 可檢視狀態、日誌與路由追蹤，所有修改操作均會被拒絕。",
++  "mcp.listenPort": "MCP 獨立監聽連接埠",
++  "mcp.listenPortInvalid": "請輸入 1–65535 之間的整數，或留空。",
++  "mcp.listenPortApply": "儲存連接埠",
++  "mcp.listenPortHelp": "僅在本機監聽。留空時使用引擎連接埠（{port}）。儲存後若要使用新位址，請在 AI 用戶端更新 HTTP 設定。",
++  "mcp.listenPortDockerHelp": "僅在容器內的回送位址監聽。留空時使用引擎連接埠（{port}）。Docker 對外的 MCP 位址和連接埠不變。",
+   "mcp.endpointUrl": "MCP HTTP 接入位址",
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1208,2 +1208,7 @@
+   "mcp.readOnlyBanner": "Read-only diagnostic mode is active: AI can inspect state, logs, and route traces, but cannot modify any settings.",
++  "mcp.listenPort": "Dedicated MCP listen port",
++  "mcp.listenPortInvalid": "Enter a whole number from 1 to 65535, or leave it blank.",
++  "mcp.listenPortApply": "Save port",
++  "mcp.listenPortHelp": "Listens on this computer only. Leave blank to use the engine port ({port}). To use the new address, update your AI client’s HTTP configuration.",
++  "mcp.listenPortDockerHelp": "Listens on loopback inside the container. Leave blank to use the engine port ({port}). The public Docker MCP address and port do not change.",
+   "mcp.endpointUrl": "MCP HTTP Endpoint",

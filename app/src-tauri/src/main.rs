@@ -98,19 +98,19 @@ async fn engine_logs(app: tauri::AppHandle) -> Result<String, String> {
 #[cfg(not(any(target_os="linux",target_os="macos")))]
 #[tauri::command]
 fn proxy_status(engine: tauri::State<'_, Engine>) -> proxy::ProxyStatus {
-    proxy_for_port(engine.port())
+    proxy_for_port(engine.system_proxy_port())
 }
 
 #[cfg(any(target_os="linux",target_os="macos"))]
 #[tauri::command]
 async fn proxy_status(engine: tauri::State<'_, Engine>) -> Result<proxy::ProxyStatus,String> {
-    let port=engine.port();
+    let port=engine.system_proxy_port();
     tauri::async_runtime::spawn_blocking(move||proxy_for_port(port)).await.map_err(|e|e.to_string())
 }
 
 fn proxy_for_port(port: u16) -> proxy::ProxyStatus {
-    let mut status = proxy::status();
-    status.enabled &= status.server.as_deref() == Some(&format!("127.0.0.1:{port}"));
+    let mut status = proxy::status(format!("127.0.0.1:{port}"));
+    status.enabled &= status.server.as_deref() == Some(status.target.as_str());
     status
 }
 
@@ -129,20 +129,50 @@ async fn proxy_set(enabled: bool, app: tauri::AppHandle) -> Result<proxy::ProxyS
         let engine = app.state::<Engine>();
         set_system_proxy(&engine, enabled)?;
         tray::refresh(&app);
-        Ok(proxy_for_port(engine.port()))
+        Ok(proxy_for_port(engine.system_proxy_port()))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
+static PROXY_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[tauri::command]
+async fn proxy_port_settings(window: tauri::WebviewWindow, port: Option<u16>) -> Result<serde_json::Value, String> {
+    if window.label() != "main" {
+        return Err("仅主窗口可调整系统代理端口".into());
+    }
+    let app = window.app_handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let value = {
+            let _guard = PROXY_CHANGE.lock().unwrap();
+            if port.is_some() && isolated_ui_smoke() {
+                return Err("隔离测试窗口不能修改系统代理端口".into());
+            }
+            app.state::<Engine>().proxy_port_request(port)?
+        };
+        if port.is_some() {
+            tray::refresh(&app);
+        }
+        Ok(value)
+    }).await.map_err(|e| e.to_string())?
+}
+
 fn set_system_proxy(engine: &Engine, enabled: bool) -> Result<(), String> {
+    let _guard = PROXY_CHANGE.lock().unwrap();
     if !enabled {
-        return proxy::disable_for(&format!("127.0.0.1:{}", engine.port()));
+        return proxy::release_owner(std::process::id());
     }
     if engine.status().state != "running" {
         return Err("引擎未就绪,无法启用系统代理".to_string());
     }
-    proxy::enable(&format!("127.0.0.1:{}", engine.port()))
+    let port = engine.system_proxy_port();
+    if port != engine.port() {
+        if let Some(error) = engine.proxy_port_request(None)?["error"].as_str() {
+            return Err(error.to_owned());
+        }
+    }
+    proxy::enable(&format!("127.0.0.1:{port}"))
 }
 
 /// Asks the engine to turn TUN on or off. The UI normally makes this call
@@ -343,9 +373,8 @@ fn spawn_supervisor(handle: tauri::AppHandle) {
             continue;
         }
         eprintln!("lemonvpn: 引擎无法恢复,关闭系统代理");
-        let engine = handle.state::<Engine>();
-        let port = engine.port();
-        if let Err(err) = proxy::disable_for(&format!("127.0.0.1:{port}")) {
+        let _guard = PROXY_CHANGE.lock().unwrap();
+        if let Err(err) = proxy::release_owner(std::process::id()) {
             eprintln!("lemonvpn: 关闭系统代理失败: {err}");
         }
         if let Err(err) = build_menus(&handle) {
@@ -570,13 +599,13 @@ fn main() {
                     other => Err(format!("未知的 LEMONVPN_PROXY 动作: {other}")),
                 };
                 match &result {
-                    Ok(()) => eprintln!("proxy {action} ok: {:?}", proxy::status()),
+                    Ok(()) => eprintln!("proxy {action} ok: {:?}", proxy_for_port(engine.system_proxy_port())),
                     Err(err) => eprintln!("proxy {action} failed: {err}"),
                 }
                 engine.shutdown();
                 // This is a self-check, not a persistent background engine.
                 // Never leave its test proxy pointing at the stopped child.
-                if let Err(error) = proxy::disable_for(&format!("127.0.0.1:{}", engine.port())) {
+                if let Err(error) = proxy::release_owner(std::process::id()) {
                     eprintln!("lemonvpn: 代理自检后恢复失败：{error}");
                     result = Err(error);
                 }
@@ -688,6 +717,7 @@ fn main() {
             log_page_ready,
             proxy_status,
             proxy_set,
+            proxy_port_settings,
             tun_relaunch_as_admin
             ,windows_integration_status,autostart_set,windows_service_install,windows_service_remove
         ])
@@ -700,9 +730,8 @@ fn main() {
             }
             if let tauri::RunEvent::Exit = event {
                 tray::stop(app);
-                let mut port = None;
+                let _guard = PROXY_CHANGE.lock().unwrap();
                 if let Some(engine) = app.try_state::<Engine>() {
-                    port = Some(engine.port());
                     if engine.status().state == "running" && engine.owned_datapath() {
                         if let Err(err) = set_tun(engine.port(), false) {
                             eprintln!("lemonvpn: 退出时关闭 TUN 失败: {err}");
@@ -714,10 +743,8 @@ fn main() {
                 // proxy/routes. Another installed instance may still own them.
                 if !isolated_ui_smoke() {
                     // Never leave the user's system proxy pointing at a dead port.
-                    if let Some(port) = port {
-                        if let Err(err) = proxy::disable_for(&format!("127.0.0.1:{port}")) {
-                            eprintln!("lemonvpn: 退出时恢复系统代理失败: {err}");
-                        }
+                    if let Err(err) = proxy::release_owner(std::process::id()) {
+                        eprintln!("lemonvpn: 退出时恢复系统代理失败: {err}");
                     }
                 }
                 #[cfg(any(windows, unix))]

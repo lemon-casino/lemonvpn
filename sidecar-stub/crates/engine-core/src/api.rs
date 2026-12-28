@@ -46,6 +46,12 @@ pub fn handle(
     };
 
     match (method, path) {
+        (_, crate::desktop_proxy::PATH) => {
+            return match crate::desktop_proxy::request(method, headers, &body) {
+                Ok(status) => http::respond_with(&mut client, 200, &serde_json::to_string(&status)?, CACHE_HEADERS),
+                Err((status, code, message)) => error(&mut client, status, code, &message, ""),
+            };
+        }
         ("GET", "/api/v1/rules/runtime") | ("GET", "/api/v1/rule-providers") => {
             return http::respond_with(&mut client,200,&crate::rules_runtime::status().to_string(),&format!("{CACHE_HEADERS}{cors}"));
         }

@@ -5,7 +5,8 @@ import {dirname, join, resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 
 const patch = resolve(dirname(fileURLToPath(import.meta.url)), '../../patches/doona-lemonvpn-mcp.patch');
-const git = (directory, args) => spawnSync('git', ['apply', ...args, patch], {cwd: directory, encoding: 'utf8'});
+const portPatch = resolve(dirname(patch), 'doona-lemonvpn-mcp-port.patch');
+const git = (directory, args, file = patch) => spawnSync('git', ['apply', ...args, file], {cwd: directory, encoding: 'utf8'});
 
 function ensureClientRoute(directory) {
   const clientPath = join(directory, 'src/api/client.ts');
@@ -126,6 +127,12 @@ export function prepareMcp(directory) {
     const applied = git(directory, ['--whitespace=nowarn']);
     if (applied.error || applied.status !== 0) {
       throw new Error('MCP settings frontend patch could not be applied');
+    }
+  }
+  if (git(directory, ['--reverse', '--check'], portPatch).status !== 0) {
+    const applied = git(directory, ['--whitespace=nowarn'], portPatch);
+    if (applied.error || applied.status !== 0) {
+      throw new Error(`Cannot apply MCP port settings patch.\n${applied.stderr ?? ''}`);
     }
   }
   ensureClientRoute(directory);

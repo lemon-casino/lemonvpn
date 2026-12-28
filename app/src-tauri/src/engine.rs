@@ -55,6 +55,7 @@ pub struct Engine {
     child: Mutex<Option<Child>>,
     status: Mutex<EngineStatus>,
     port: u16,
+    desktop_proxy_secret: Option<String>,
     /// Engine stderr plus the shell's supervision lines, shared with the
     /// reader thread and the log window.
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -96,6 +97,7 @@ impl Engine {
             wake: (Mutex::new(()), Condvar::new()),
             child: Mutex::new(None),
             port,
+            desktop_proxy_secret: lemonvpn_engine_platform::managed::random_secret().ok(),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             started: Instant::now(),
             stopping: AtomicBool::new(false),
@@ -139,6 +141,10 @@ impl Engine {
         let mut command = Command::new(&path);
         command.env("LEMONVPN_ENGINE_PORT", port.to_string());
         command.env("LEMONVPN_PARENT_PID", std::process::id().to_string());
+        command.env_remove("LEMONVPN_DESKTOP_PROXY_SECRET");
+        if let Some(secret) = &self.desktop_proxy_secret {
+            command.env("LEMONVPN_DESKTOP_PROXY_SECRET", secret);
+        }
         if let Some(directory) = &self.data_dir {
             command.env("LEMONVPN_DATA_DIR", directory);
         }
@@ -380,6 +386,44 @@ impl Engine {
     }
 
     /// The loopback port this engine was started on.
+    pub fn system_proxy_port(&self) -> u16 {
+        self.data_dir.as_ref()
+            .and_then(|dir| std::fs::read(dir.join("desktop-proxy-port.json")).ok())
+            .and_then(|raw| serde_json::from_slice::<u16>(&raw).ok())
+            .filter(|port| *port != 0)
+            .unwrap_or(self.port)
+    }
+
+    pub fn proxy_port_request(&self, port: Option<u16>) -> Result<serde_json::Value, String> {
+        let _lifecycle = self.lifecycle.lock().unwrap();
+        if self.stopping.load(Ordering::SeqCst) || self.status().state != "running" {
+            return Err("引擎未就绪".into());
+        }
+        let secret = self.desktop_proxy_secret.as_deref().ok_or("无法初始化系统代理设置通道")?;
+        let address = SocketAddr::from(([127, 0, 0, 1], self.port));
+        let method = if port.is_some() { "PUT" } else { "GET" };
+        let body = port.map(|port| port.to_string()).unwrap_or_default();
+        let result = (|| -> std::io::Result<String> {
+            let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+            stream.set_read_timeout(Some(Duration::from_secs(90)))?;
+            stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+            write!(stream,
+                "{method} /api/v1/desktop/proxy-port HTTP/1.1\r\nHost: {address}\r\nX-LemonVPN-Desktop-Proxy: {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )?;
+            let mut response = String::new();
+            stream.take(32 * 1024).read_to_string(&mut response)?;
+            Ok(response)
+        })().map_err(|e| format!("读取引擎端口设置失败：{e}"))?;
+        let (head, body) = result.split_once("\r\n\r\n").ok_or("引擎响应格式无效")?;
+        let value: serde_json::Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
+        if head.lines().next().and_then(|line| line.split_whitespace().nth(1)) != Some("200") {
+            return Err(value.pointer("/error/message").and_then(|v| v.as_str())
+                .unwrap_or("当前引擎不支持修改系统代理端口").to_owned());
+        }
+        Ok(value)
+    }
+
     pub fn port(&self) -> u16 {
         self.port
     }

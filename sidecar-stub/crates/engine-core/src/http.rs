@@ -14,21 +14,29 @@ use crate::state;
 
 #[cfg(test)]
 pub fn handle(client: TcpStream) -> io::Result<()> {
-    handle_inner(client, false, None, None, None, false)
+    handle_inner(client, false, None, None, None, false, false, false)
 }
 pub(crate) fn handle_local_with_mode(
     client: TcpStream,
     headers: crate::admission::Permit,
     health_only: bool,
+    proxy_only: bool,
 ) -> io::Result<()> {
-    handle_inner(client, false, None, None, Some(headers), health_only)
+    handle_inner(client, false, None, None, Some(headers), health_only, false, proxy_only)
+}
+pub(crate) fn handle_mcp(
+    client: TcpStream,
+    headers: crate::admission::Permit,
+    health_only: bool,
+) -> io::Result<()> {
+    handle_inner(client, false, None, None, Some(headers), health_only, true, false)
 }
 pub(crate) fn handle_lan(
     client: TcpStream,
     auth: Option<&crate::lan::Credentials>,
     stop: &std::sync::atomic::AtomicBool,
 ) -> io::Result<()> {
-    handle_inner(client, true, auth, Some(stop), None, false)
+    handle_inner(client, true, auth, Some(stop), None, false, false, false)
 }
 fn handle_inner(
     mut client: TcpStream,
@@ -37,6 +45,8 @@ fn handle_inner(
     stop: Option<&std::sync::atomic::AtomicBool>,
     headers_permit: Option<crate::admission::Permit>,
     health_only: bool,
+    mcp_only: bool,
+    proxy_only: bool,
 ) -> io::Result<()> {
     let headers = proxy::read_headers(&mut client)?;
     drop(headers_permit);
@@ -58,7 +68,21 @@ fn handle_inner(
     }
 
     let path = path_of(&target);
-    if !lan
+    if proxy_only && (target.starts_with('/')
+        || !(method.eq_ignore_ascii_case("CONNECT") || target.starts_with("http://")))
+    {
+        return respond(&mut client, 403, r#"{"error":"proxy_only"}"#);
+    }
+    if mcp_only {
+        if !target.starts_with('/') || !crate::mcp::is_mcp_path(path) {
+            return respond(&mut client, 404, r#"{"error":"not_found"}"#);
+        }
+        let Some(_permit) = (!health_only).then(crate::admission::api).flatten() else {
+            return respond(&mut client, 503, r#"{"error":"connection_limit"}"#);
+        };
+        return crate::mcp::handle_http(client, &method, &target, &text);
+    }
+    if !lan && !proxy_only
         && method == "GET"
         && path == "/health"
         && (target.starts_with('/') || local_api_authority(&text))
@@ -613,7 +637,7 @@ mod tests {
             let worker = std::thread::spawn(move || {
                 let (server_stream, _) = listener.accept().unwrap();
                 let permit = crate::admission::health_fallback().unwrap();
-                super::handle_local_with_mode(server_stream, permit, true).unwrap();
+                super::handle_local_with_mode(server_stream, permit, true, false).unwrap();
             });
             let mut client = TcpStream::connect(addr).unwrap();
             client.write_all(raw_req).unwrap();

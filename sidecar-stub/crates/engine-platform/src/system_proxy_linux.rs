@@ -323,6 +323,10 @@ fn server_parts(server: &str) -> Result<(String, u16), String> {
     Ok((address.ip().to_string(), address.port()))
 }
 pub fn enable(server: &str) -> Result<(), String> {
+    enable_owned(server, std::process::id())
+}
+
+pub fn enable_owned(server: &str, owner: u32) -> Result<(), String> {
     let _lock = LOCK.lock().unwrap();
     let (host, port) = server_parts(server)?;
     let mut state = match load()? {
@@ -343,16 +347,16 @@ pub fn enable(server: &str) -> Result<(), String> {
             State {
                 backend,
                 settings: values,
-                owner_pid: std::process::id(),
+                owner_pid: owner,
                 owner_boot_id: current_boot_id(),
-                owner_start_time: proc_start_time(std::process::id()),
+                owner_start_time: proc_start_time(owner),
                 server: server.to_owned(),
             }
         }
     };
-    state.owner_pid = std::process::id();
+    state.owner_pid = owner;
     state.owner_boot_id = current_boot_id();
-    state.owner_start_time = proc_start_time(std::process::id());
+    state.owner_start_time = proc_start_time(owner);
     state.server = server.to_owned();
     // Preserve each original value across a restart/port change.
     for (schema, key, value) in settings(&state.backend, &host, port)? {
@@ -456,6 +460,19 @@ pub fn disable_owned(server: &str, owner: u32) -> Result<(), String> {
     }
     Ok(())
 }
+pub fn owns(server: &str, owner: u32) -> Result<bool, String> {
+    let _lock = LOCK.lock().unwrap();
+    Ok(load()?.is_some_and(|state| state.owner_pid == owner && state.server == server))
+}
+
+pub fn release_owner(owner: u32) -> Result<(), String> {
+    let _lock = LOCK.lock().unwrap();
+    if let Some(state) = load()?.filter(|state| state.owner_pid == owner) {
+        restore(&state)?;
+    }
+    Ok(())
+}
+
 pub fn recover_stale() -> Result<(), String> {
     let _lock = LOCK.lock().unwrap();
     if let Some(state) = load()? {

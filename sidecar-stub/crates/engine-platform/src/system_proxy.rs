@@ -55,14 +55,23 @@ mod imp {
     /// Points the system proxy at `server` (`host:port`), remembering whatever
     /// was configured before the first time this runs.
     pub fn enable(server: &str) -> Result<(), String> {
+        enable_owned(server, std::process::id())
+    }
+
+    pub fn enable_owned(server: &str, owner: u32) -> Result<(), String> {
         let settings = RegKey::open(INTERNET_SETTINGS, false)?;
         let own = RegKey::open(OWN_KEY, true)?;
-        let result = enable_in(&settings, &own, server);
+        let result = enable_in_owned(&settings, &own, server, owner);
         notify();
         result
     }
 
+    #[cfg(test)]
     fn enable_in(settings: &RegKey, own: &RegKey, server: &str) -> Result<(), String> {
+        enable_in_owned(settings, own, server, std::process::id())
+    }
+
+    fn enable_in_owned(settings: &RegKey, own: &RegKey, server: &str, owner: u32) -> Result<(), String> {
         if own.get_dword(RESTORING)?.unwrap_or(0) != 0 {
             if let Some(previous) = own.get_string(OUR_SERVER)? {
                 disable_in_owned(settings, own, &previous, None)?;
@@ -76,16 +85,31 @@ mod imp {
             own.set_dword(SAVED, 1)?;
         }
 
-        own.set_string(OUR_SERVER, server)?;
-        own.set_dword(OUR_OWNER, std::process::id())?;
+        let previous = if own.get_dword(OUR_OWNER)? == Some(owner) {
+            let actual = settings.get_string(PROXY_SERVER)?;
+            own.get_string(OUR_SERVER)?.filter(|server| actual.as_ref() == Some(server))
+        } else {
+            None
+        };
         let applied = (|| {
+            own.set_string(OUR_SERVER, server)?;
+            own.set_dword(OUR_OWNER, owner)?;
             settings.set_string(PROXY_SERVER, server)?;
             settings.set_string(PROXY_OVERRIDE, APPLIED_OVERRIDE)?;
             settings.set_dword(PROXY_ENABLE, 1)
         })();
         match applied {
             Ok(()) => Ok(()),
-            Err(error) => match disable_in_owned(settings, own, server, Some(std::process::id())) {
+            Err(error) if previous.is_some() => {
+                let previous = previous.unwrap();
+                let restored = settings.set_string(PROXY_SERVER, &previous)
+                    .and_then(|_| own.set_string(OUR_SERVER, &previous));
+                match restored {
+                    Ok(()) => Err(error),
+                    Err(restore) => Err(format!("{error}，恢复代理失败：{restore}")),
+                }
+            }
+            Err(error) => match disable_in_owned(settings, own, server, Some(owner)) {
                 Ok(_) => Err(error),
                 Err(restore_error) => Err(format!("{error}，恢复代理失败：{restore_error}")),
             },
@@ -102,6 +126,19 @@ mod imp {
     /// Used by the sidecar watchdog after its desktop parent has exited.
     pub fn disable_owned(server: &str, owner: u32) -> Result<(), String> {
         disable_impl(server, Some(owner))
+    }
+
+    pub fn owns(server: &str, owner: u32) -> Result<bool, String> {
+        let Ok(own) = RegKey::open(OWN_KEY, false) else { return Ok(false); };
+        Ok(own.get_dword(OUR_OWNER)? == Some(owner) && own.get_string(OUR_SERVER)?.as_deref() == Some(server))
+    }
+
+    pub fn release_owner(owner: u32) -> Result<(), String> {
+        let Ok(own) = RegKey::open(OWN_KEY, false) else { return Ok(()); };
+        match own.get_string(OUR_SERVER)? {
+            Some(server) => disable_owned(&server, owner),
+            None => Ok(()),
+        }
     }
 
     fn disable_impl(server: &str, owner: Option<u32>) -> Result<(), String> {
@@ -264,7 +301,11 @@ mod imp {
                 own.get_string(SAVED_SERVER).unwrap().as_deref(),
                 Some("previous.example:8080")
             );
-            assert!(disable_in(&settings, &own, "127.0.0.1:18080").unwrap());
+            let owner = std::process::id();
+            enable_in_owned(&settings, &own, "127.0.0.1:19090", owner).unwrap();
+            assert_eq!(settings.get_string(PROXY_SERVER).unwrap().as_deref(), Some("127.0.0.1:19090"));
+            assert!(!disable_in(&settings, &own, "127.0.0.1:18080").unwrap());
+            assert!(disable_in_owned(&settings, &own, "127.0.0.1:19090", Some(owner)).unwrap());
             assert_eq!(settings.get_dword(PROXY_ENABLE).unwrap(), Some(0));
             assert_eq!(
                 settings.get_string(PROXY_SERVER).unwrap().as_deref(),
@@ -810,9 +851,12 @@ mod imp {
     /// Points the system proxy at `server`, remembering the pre-takeover
     /// settings of every network service the first time this runs.
     pub fn enable(server: &str) -> Result<(), String> {
+        enable_owned(server, std::process::id())
+    }
+
+    pub fn enable_owned(server: &str, owner_pid: u32) -> Result<(), String> {
         let services = network_services()?;
         let (host, port) = split_server(server)?;
-        let owner_pid = std::process::id();
         let owner_started_at = process_start_time(owner_pid);
         let state = match load_state() {
             // A snapshot only exists for the original user settings; keep it
@@ -876,6 +920,17 @@ mod imp {
     /// Used by the sidecar watchdog after its desktop parent has exited.
     pub fn disable_owned(server: &str, owner: u32) -> Result<(), String> {
         disable_impl(server, Some(owner)).map(|_| ())
+    }
+
+    pub fn owns(server: &str, owner: u32) -> Result<bool, String> {
+        Ok(load_state().is_some_and(|state| state.owner_pid == owner && state.server == server))
+    }
+
+    pub fn release_owner(owner: u32) -> Result<(), String> {
+        match load_state() {
+            Some(state) => disable_owned(&state.server, owner),
+            None => Ok(()),
+        }
     }
 
     fn disable_impl(server: &str, owner: Option<u32>) -> Result<bool, String> {
@@ -1042,6 +1097,12 @@ mod imp {
         Err(UNSUPPORTED.to_string())
     }
 
+    pub fn enable_owned(server: &str, _owner: u32) -> Result<(), String> { enable(server) }
+
+    pub fn owns(_server: &str, _owner: u32) -> Result<bool, String> { Ok(false) }
+
+    pub fn release_owner(_owner: u32) -> Result<(), String> { Ok(()) }
+
     pub fn disable_for(_server: &str) -> Result<(), String> {
         Ok(())
     }
@@ -1055,7 +1116,7 @@ mod imp {
     }
 }
 
-pub use imp::{disable_for, disable_owned, enable, recover_stale, status};
+pub use imp::{disable_for, disable_owned, enable, enable_owned, owns, recover_stale, release_owner, status};
 
 pub fn supported() -> bool {
     #[cfg(target_os="linux")]
