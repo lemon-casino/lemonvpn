@@ -184,8 +184,7 @@ fn set_tun(port: u16, enabled: bool) -> Result<(), String> {
         "POST /api/v1/tun/set HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(3))
+    let mut stream = lemonvpn_engine_platform::managed::connect_loopback(port, Duration::from_secs(3))
         .map_err(|err| format!("连接引擎失败：{err}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
     stream

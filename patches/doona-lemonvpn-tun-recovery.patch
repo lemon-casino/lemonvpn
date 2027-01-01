@@ -1,0 +1,338 @@
+diff --git a/src/api/api.ts b/src/api/api.ts
+index 80ed515..c5c0558 100644
+--- a/src/api/api.ts
++++ b/src/api/api.ts
+@@ -80,6 +80,7 @@ export type NodeGroupsResult = {generation_id: string; node_id: string; group_id
+ export type ProviderSettings = {name: string; url: string; update_interval: number; user_agent: string; cache: boolean};
+ export type TunStatus = {
+   enabled: boolean;
++  desired?: boolean;
+   supported?: boolean;
+   adapter?: string;
+   address?: string;
+diff --git a/src/features/overview/desktopView.test.ts b/src/features/overview/desktopView.test.ts
+index aca39c7..4e6535a 100644
+--- a/src/features/overview/desktopView.test.ts
++++ b/src/features/overview/desktopView.test.ts
+@@ -1,6 +1,7 @@
+ import {expect, it} from 'vitest';
+ import type {DesktopStatus} from '../../api/api';
+ import {translate} from '../../i18n';
++import {tunState} from '../../store/tunState';
+ import {desktopDatapathFields, desktopMemoryFields} from './desktopView';
+
+ const t = translate.bind(null, 'en');
+@@ -37,3 +38,21 @@ it('distinguishes a running TUN, system proxy, manual proxy and unreadable proxy
+   expect(desktopDatapathFields(tun, proxy, t)).toContainEqual(['Adapter address', '10.111.0.2']);
+   expect(desktopDatapathFields(tun, proxy, t)[0]).toEqual(['Traffic mode', 'TUN mode']);
+ });
++
++it('keeps a recovering TUN selected so a click cancels recovery without implying a live adapter', () => {
++  for (const tun of [{enabled: false, desired: true}, {enabled: false, recovering: 'Waiting for network'}]) {
++    expect(tunState(tun)).toEqual({selected: true, recovering: true});
++    const fields = desktopDatapathFields({...status, tun}, undefined, t);
++    expect(fields[0]).toEqual(['Traffic mode', 'TUN recovering']);
++    expect(fields).toContainEqual(['TUN mode', 'TUN recovering']);
++    expect(fields).not.toContainEqual(['Adapter address', expect.anything()]);
++  }
++});
++
++it('respects explicit cancellation and treats a blank legacy error as off', () => {
++  for (const tun of [{enabled: false, desired: false, recovering: 'Old error'}, {enabled: false, recovering: '  '}, {enabled: false}]) {
++    expect(tunState(tun)).toEqual({selected: false, recovering: false});
++  }
++  expect(tunState({enabled: true})).toEqual({selected: true, recovering: false});
++  expect(tunState({enabled: true, desired: true})).toEqual({selected: true, recovering: false});
++});
+diff --git a/src/features/overview/desktopView.ts b/src/features/overview/desktopView.ts
+index 1d1a26c..226218d 100644
+--- a/src/features/overview/desktopView.ts
++++ b/src/features/overview/desktopView.ts
+@@ -1,4 +1,5 @@
+ import type {DesktopStatus} from '../../api/api';
++import {tunState} from '../../store/tunState';
+ import type {Translator} from '../../i18n';
+ import {formatBytes} from '../../i18n/format';
+ import type {KvItem} from '../../ui/ui';
+@@ -31,12 +32,19 @@ export function desktopMemoryFields(status: DesktopStatus, t: Translator, locale
+
+ export function desktopDatapathFields(status: DesktopStatus, proxy: DesktopProxyStatus | undefined, t: Translator): KvItem[] {
+   const systemProxyOn = proxy?.enabled === true && proxy.server === (proxy.target ?? status.mixed.address);
+-  const mode = status.tun.enabled ? t('desktop.modeTun') : !proxy || proxy.error ? '—' : t(systemProxyOn ? 'desktop.modeSystem' : 'desktop.modeManual');
++  const {recovering} = tunState(status.tun);
++  const mode = recovering
++    ? t('desktop.tunRecovering')
++    : status.tun.enabled
++      ? t('desktop.modeTun')
++      : !proxy || proxy.error
++        ? '—'
++        : t(systemProxyOn ? 'desktop.modeSystem' : 'desktop.modeManual');
+   return [
+     [t('desktop.mode'), mode],
+     [t('desktop.mixed'), status.mixed.address ?? '—'],
+     [t('desktop.systemProxy'), !proxy ? '—' : proxy.supported === false || proxy.error ? t('ov.unavailable') : t(systemProxyOn ? 'desktop.enabled' : 'desktop.disabled')],
+-    [t('desktop.tun'), status.tun.supported === false ? t('ov.unavailable') : t(status.tun.enabled ? 'desktop.enabled' : 'desktop.disabled')],
++    [t('desktop.tun'), status.tun.supported === false ? t('ov.unavailable') : recovering ? t('desktop.tunRecovering') : t(status.tun.enabled ? 'desktop.enabled' : 'desktop.disabled')],
+     ...(status.tun.enabled
+       ? ([
+           [t('desktop.adapter'), status.tun.adapter ?? '—'],
+diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSettings.tsx
+index b5def00..88ce51f 100644
+--- a/src/features/settings/TunSettings.tsx
++++ b/src/features/settings/TunSettings.tsx
+@@ -3,6 +3,7 @@ import {useT} from '../../i18n';
+ import {ApiError} from '../../api/error';
+ import {Button, Card, ErrorMessage, InlineAlert, Switch, Toolbar} from '../../ui/ui';
+ import {useCapabilities, useTun} from '../../store';
++import {tunState} from '../../store/tunState';
+ import {hasDesktop, invokeDesktop} from '../../shell/desktop';
+ import {desktop} from '../../desktop';
+ import {settingsCard} from './nav';
+@@ -44,6 +45,8 @@ export function TunSettingsCard() {
+   if (!available) return null;
+
+   const status = tun.data;
++  const {selected, recovering} = tunState(status);
++  const serviceLocked = !status || selected || tun.busy || restarting;
+   const repair = async (enableAfter = false) => {
+     setActionError(null);
+     setRestarting(true);
+@@ -91,14 +94,14 @@ export function TunSettingsCard() {
+       <span className="rp-label">{t('settings.tunHelp')}</span>
+       <ErrorMessage error={tun.error} onRetry={tun.refetch} />
+       {actionError && <InlineAlert>{actionError.message}</InlineAlert>}
+-      {status?.recovering && <InlineAlert>{status.recovering}</InlineAlert>}
++      {recovering && status?.recovering && <InlineAlert>{status.recovering}</InlineAlert>}
+       <Toolbar>
+         <div className="rp-contents">
+           <Switch
+-            isSelected={status?.enabled === true}
+-            isDisabled={tun.busy || tun.loading || restarting}
++            isSelected={selected}
++            isDisabled={!status || tun.busy || tun.loading || restarting}
+             onChange={enabled => void toggle(enabled)}
+-            description={status ? (status.enabled ? t('settings.tunOn') : t('settings.tunOff')) : undefined}
++            description={status ? t(recovering ? 'settings.tunRecovering' : status.enabled ? 'settings.tunOn' : 'settings.tunOff') : undefined}
+           >
+             {t('settings.tunEnable')}
+           </Switch>
+@@ -127,11 +130,11 @@ export function TunSettingsCard() {
+                       : 'desktop.serviceMissing'
+               )}
+             </span>
+-            <Button isPending={restarting} isDisabled={!service || tun.busy || status?.enabled === true} onPress={() => void repair(admin)}>
++            <Button isPending={restarting} isDisabled={!service || serviceLocked} onPress={() => void repair(admin)}>
+               {t(service?.service_installed ? 'desktop.serviceRepair' : 'desktop.serviceInstall')}
+             </Button>
+             {service?.service_installed && (
+-              <Button quiet isDisabled={restarting || tun.busy || status?.enabled === true} onPress={() => void remove()}>
++              <Button quiet isDisabled={serviceLocked} onPress={() => void remove()}>
+                 {t('desktop.serviceRemove')}
+               </Button>
+             )}
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index f410a2d..2429015 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -707,6 +707,7 @@
+   "desktop.proxyPortSaved": "System proxy port saved",
+   "desktop.systemProxy": "System proxy",
+   "desktop.tun": "TUN mode",
++  "desktop.tunRecovering": "TUN recovering",
+   "desktop.tunAddress": "Adapter address",
+   "desktop.tunUdpFull": "TCP / UDP · IPv4 / IPv6",
+   "desktop.windowClose": "Close",
+@@ -2713,9 +2714,10 @@
+   "settings.tunAdminHelp": "Windows needs administrator rights to create the TUN adapter. Restart LemonVPN elevated; TUN turns on automatically.",
+   "settings.tunDesktopHelp": "TUN needs administrator rights. Restart LemonVPN from the desktop app to enable it.",
+   "settings.tunEnable": "TUN mode",
+-  "settings.tunHelp": "Routes all IPv4 traffic through a virtual adapter. TCP is tunneled; UDP is answered only for DNS.",
++  "settings.tunHelp": "Routes traffic through a virtual adapter. Protocol support depends on the current engine.",
++  "settings.tunRecovering": "TUN is recovering. Traffic capture is unavailable. Turn off TUN to cancel recovery.",
+   "settings.tunOff": "Off; traffic follows the system proxy or goes direct.",
+-  "settings.tunOn": "On; all IPv4 TCP traffic goes through the engine.",
++  "settings.tunOn": "On. The virtual adapter is capturing traffic.",
+   "settings.tunRestart": "Restart as administrator",
+   "settings.tunUdpDnsOnly": "DNS only",
+   "settings.unauthorized": "Token required. Enter a valid token and retry.",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 195f87c..b9e1768 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -650,6 +650,7 @@
+   "desktop.proxyPortSaved": "系统代理端口已保存",
+   "desktop.systemProxy": "系统代理",
+   "desktop.tun": "TUN 模式",
++  "desktop.tunRecovering": "TUN 恢复中",
+   "desktop.tunAddress": "虚拟网卡地址",
+   "desktop.tunUdpFull": "TCP / UDP · IPv4 / IPv6",
+   "desktop.windowClose": "关闭",
+@@ -2503,9 +2504,10 @@
+   "settings.tunAdminHelp": "Windows 创建 TUN 网卡需要管理员权限。点击「以管理员身份重启」，重启后会自动开启 TUN。",
+   "settings.tunDesktopHelp": "TUN 需要管理员权限，请在 LemonVPN 桌面应用中重启并开启。",
+   "settings.tunEnable": "TUN 模式",
+-  "settings.tunHelp": "通过虚拟网卡接管全部 IPv4 流量。TCP 走引擎隧道；UDP 目前只应答 DNS。",
++  "settings.tunHelp": "通过虚拟网卡接管流量。支持的协议取决于当前内核。",
++  "settings.tunRecovering": "TUN 正在恢复，当前未接管流量。关闭开关可取消恢复。",
+   "settings.tunOff": "已关闭；流量仍走系统代理或直连。",
+-  "settings.tunOn": "已开启；全部 IPv4 TCP 流量经引擎转发。",
++  "settings.tunOn": "已开启，流量由虚拟网卡接管。",
+   "settings.tunRestart": "以管理员身份重启",
+   "settings.tunUdpDnsOnly": "仅 DNS",
+   "settings.unauthorized": "后端要求提供 Token。请填写有效的 Token 后重试。",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index a2bd91a..5e94f1a 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -559,6 +559,7 @@
+   "desktop.proxyPortSaved": "系統代理連接埠已儲存",
+   "desktop.systemProxy": "系統代理",
+   "desktop.tun": "TUN 模式",
++  "desktop.tunRecovering": "TUN 復原中",
+   "desktop.tunAddress": "虛擬網卡位址",
+   "desktop.tunUdpFull": "TCP / UDP · IPv4 / IPv6",
+   "desktop.windowClose": "关闭",
+@@ -2487,9 +2488,10 @@
+   "settings.tunAdminHelp": "Windows 建立 TUN 網路卡需要系統管理員權限。點選「以系統管理員身分重新啟動」，重新啟動後會自動開啟 TUN。",
+   "settings.tunDesktopHelp": "TUN 需要系統管理員權限，請在 LemonVPN 桌面應用程式中重新啟動並開啟。",
+   "settings.tunEnable": "TUN 模式",
+-  "settings.tunHelp": "透過虛擬網路卡接管全部 IPv4 流量。TCP 走引擎通道；UDP 目前只回應 DNS。",
++  "settings.tunHelp": "透過虛擬網路卡接管流量。支援的通訊協定取決於目前的核心。",
++  "settings.tunRecovering": "TUN 正在復原，目前尚未接管流量。關閉開關即可取消復原。",
+   "settings.tunOff": "已關閉；流量仍走系統代理或直連。",
+-  "settings.tunOn": "已開啟；全部 IPv4 TCP 流量經引擎轉送。",
++  "settings.tunOn": "已開啟，流量由虛擬網路卡接管。",
+   "settings.tunRestart": "以系統管理員身分重新啟動",
+   "settings.tunUdpDnsOnly": "僅 DNS",
+   "settings.unauthorized": "後端要求 Token。請填寫有效的 Token 後重試。",
+diff --git a/src/shell/DesktopControls.tsx b/src/shell/DesktopControls.tsx
+index a765e94..e2c4af9 100644
+--- a/src/shell/DesktopControls.tsx
++++ b/src/shell/DesktopControls.tsx
+@@ -3,6 +3,7 @@ import {useT} from '../i18n';
+ import {Button, Link} from '../ui/ui';
+ import {useCapabilities, useTun} from '../store';
+ import {lanAvailable, tunAvailable, useDesktopStatus} from '../store/desktop';
++import {tunState} from '../store/tunState';
+ import {desktop, hasDesktop, invokeDesktop} from '../desktop';
+ import {getApi} from '../api';
+ import {ApiError} from '../api/error';
+@@ -18,6 +19,7 @@ export function DesktopControls() {
+   const tunUsable = tunAvailable(caps.data?.resources);
+   const proxyUsable = desktop?.platform === 'windows' || desktop?.platform === 'macos' || (desktop?.platform === 'linux' && proxy.data?.supported === true);
+   const tun = useTun(tunUsable);
++  const {selected: tunSelected, recovering} = tunState(tun.data);
+   const lanUsable = !hasDesktop && lanAvailable(caps.data?.resources) && !!api.lanSettings && !!api.setLanSettings;
+   const lan = useResource({key: ['lanSettings'], every: 10000, fetch: signal => api.lanSettings!(signal)}, {enabled: lanUsable});
+   const lanAction = useAction<'set'>({shared: 'lan-settings', rethrow: true});
+@@ -47,8 +49,8 @@ export function DesktopControls() {
+     }
+   };
+   const changeTun = async () => {
+-    if (tunRepairing) return;
+-    const nextEnabled = !tun.data?.enabled;
++    if (!tun.data || tunRepairing || tun.busy) return;
++    const nextEnabled = !tunSelected;
+     setErrorCard('tun');
+     setError(null);
+     try {
+@@ -134,7 +136,7 @@ export function DesktopControls() {
+           <Button
+             appearance="plain"
+             className="rp-desktop-toggle"
+-            isSelected={tun.data?.enabled === true}
++            isSelected={tunSelected}
+             isDisabled={!tun.data || tun.busy || tunRepairing}
+             onPress={() => void changeTun()}
+           >
+@@ -145,7 +147,7 @@ export function DesktopControls() {
+               </svg>
+               <span className="rp-desktop-toggle-track" aria-hidden="true" />
+             </span>
+-            <span>{t('desktop.tun')}</span>
++            <span aria-live="polite">{t(recovering ? 'desktop.tunRecovering' : 'desktop.tun')}</span>
+           </Button>
+         )}
+       </div>
+diff --git a/src/store/tunState.ts b/src/store/tunState.ts
+new file mode 100644
+index 0000000..408a5d1
+--- /dev/null
++++ b/src/store/tunState.ts
+@@ -0,0 +1,8 @@
++import type {TunStatus} from '../api/api';
++
++// The switch follows capture intent. Adapter details still require a live data path.
++export function tunState(status: TunStatus | undefined) {
++  const legacyRecovery = status?.desired === undefined && !!status?.recovering?.trim();
++  const recovering = legacyRecovery || (status?.desired === true && !status.enabled);
++  return {selected: status?.enabled === true || recovering, recovering};
++}
+diff --git a/src/features/settings/TunSettings.test.tsx b/src/features/settings/TunSettings.test.tsx
+new file mode 100644
+index 0000000..0a50d9f
+--- /dev/null
++++ b/src/features/settings/TunSettings.test.tsx
+@@ -0,0 +1,33 @@
++import {expect, it, vi} from 'vitest';
++import {renderToStaticMarkup} from 'react-dom/server';
++import type {TunStatus} from '../../api/api';
++import {TunSettingsCard} from './TunSettings';
++
++let status: TunStatus;
++vi.mock('../../store', () => ({
++  useCapabilities: () => ({data: {resources: {tun: {available: true}}}}),
++  useTun: () => ({data: status})
++}));
++
++it.each([
++  {enabled: true, desired: true, recovering: 'Waiting for network'},
++  {enabled: true, desired: false, recovering: 'Waiting for stop confirmation'},
++  {enabled: false, desired: true, recovering: 'Retrying service'}
++])('shows the current service message when $recovering', state => {
++  status = state;
++  const markup = renderToStaticMarkup(<TunSettingsCard />);
++  expect(markup).toContain(state.recovering);
++  expect(markup).toMatch(/checked=""|aria-checked="true"/);
++});
++
++it('shows a pending stop reason without reselecting a cancelled switch', () => {
++  status = {enabled: false, desired: false, recovering: 'Waiting for stop confirmation'};
++  const markup = renderToStaticMarkup(<TunSettingsCard />);
++  expect(markup).toContain(status.recovering);
++  expect(markup).not.toMatch(/checked=""|aria-checked="true"/);
++});
++
++it('does not show an empty status alert', () => {
++  status = {enabled: false, recovering: '  '};
++  expect(renderToStaticMarkup(<TunSettingsCard />)).not.toContain('class="rp-alert');
++});
+diff --git a/src/features/settings/TunSettings.tsx b/src/features/settings/TunSettings.tsx
+index 88ce51f..bb888d5 100644
+--- a/src/features/settings/TunSettings.tsx
++++ b/src/features/settings/TunSettings.tsx
+@@ -46,6 +46,7 @@ export function TunSettingsCard() {
+
+   const status = tun.data;
+   const {selected, recovering} = tunState(status);
++  const reason = status?.recovering?.trim();
+   const serviceLocked = !status || selected || tun.busy || restarting;
+   const repair = async (enableAfter = false) => {
+     setActionError(null);
+@@ -94,14 +95,14 @@ export function TunSettingsCard() {
+       <span className="rp-label">{t('settings.tunHelp')}</span>
+       <ErrorMessage error={tun.error} onRetry={tun.refetch} />
+       {actionError && <InlineAlert>{actionError.message}</InlineAlert>}
+-      {recovering && status?.recovering && <InlineAlert>{status.recovering}</InlineAlert>}
++      {reason && <InlineAlert>{reason}</InlineAlert>}
+       <Toolbar>
+         <div className="rp-contents">
+           <Switch
+             isSelected={selected}
+             isDisabled={!status || tun.busy || tun.loading || restarting}
+             onChange={enabled => void toggle(enabled)}
+-            description={status ? t(recovering ? 'settings.tunRecovering' : status.enabled ? 'settings.tunOn' : 'settings.tunOff') : undefined}
++            description={status && (!reason || recovering) ? t(recovering ? 'settings.tunRecovering' : status.enabled ? 'settings.tunOn' : 'settings.tunOff') : undefined}
+           >
+             {t('settings.tunEnable')}
+           </Switch>

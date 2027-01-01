@@ -755,7 +755,16 @@ fn a_probe_measures_the_node_and_records_health() {
     assert!(accepted.starts_with("HTTP/1.1 202"), "响应: {accepted}");
     assert!(accepted.contains(r#""kind":"probe""#), "响应: {accepted}");
     assert!(accepted.contains(r#""status":"queued""#), "响应: {accepted}");
-    let operation = engine.get(operation_path(&accepted));
+    // The operation is asynchronous. A healthy local dial can still be in
+    // progress on the first GET when the TCP stack is busy.
+    let mut operation = engine.get(operation_path(&accepted));
+    for _ in 0..100 {
+        if !operation.contains(r#""status":"queued""#) && !operation.contains(r#""status":"running""#) {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+        operation = engine.get(operation_path(&accepted));
+    }
     assert!(operation.starts_with("HTTP/1.1 200"), "响应: {operation}");
     assert!(
         operation.contains(r#""status":"succeeded""#),

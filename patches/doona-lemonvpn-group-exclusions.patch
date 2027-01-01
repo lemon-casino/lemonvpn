@@ -1,0 +1,921 @@
+diff --git a/src/dae/groupFilters.ts b/src/dae/groupFilters.ts
+index e2e826f..8efbf9f 100644
+--- a/src/dae/groupFilters.ts
++++ b/src/dae/groupFilters.ts
+@@ -7,8 +7,12 @@ import {isBuiltinOutbound} from './vocab';
+ // term `name(...)` or `subtag(...)`, optionally negated with `!`; arguments are exact values, `keyword:` substrings
+ // or `regex:` patterns. Lines are joined by OR; a line honk cannot read is ignored.
+-type Term = {call: ExactCall; negated: boolean; exact: string[]; tests: Array<(value: string) => boolean>};
+-function parseTerm(raw: string): Term | null {
++type Term = {call: ExactCall | 'group' | 'outbound'; negated: boolean; exact: string[]; tests: Array<(value: string) => boolean>};
++function parseTerm(raw: string, lemonvpn: boolean): Term | null {
+   const negated = raw.startsWith('!');
+   const body = negated ? raw.slice(1).trim() : raw;
++  if (lemonvpn && body.startsWith('group(') && body.endsWith(')')) {
++    const exact = splitTop(body.slice(6, -1), ',').flatMap(argument => unquote(argument).split(/[|,]/).map(name => name.trim()).filter(Boolean));
++    return exact.length ? {call: 'group', negated, exact, tests: []} : null;
++  }
+   const call = body.startsWith('name(') ? 'name' : body.startsWith('subtag(') ? 'subtag' : null;
+   if (!call || !body.endsWith(')')) return null;
+@@ -32,14 +36,21 @@ function parseTerm(raw: string): Term | null {
+   return tests.length ? {call, negated, exact, tests} : null;
+ }
+-function parseLine(filter: string): Term[] | null {
+-  const terms = splitTop(filter, '&&').map(parseTerm);
++export function outboundArguments(filter: string): string[] | null {
++  return filter.startsWith('outbound(') && filter.endsWith(')') && splitTop(filter, '&&').length === 1
++    ? splitTop(filter.slice(9, -1), ',').map(unquote)
++    : null;
++}
++function parseLine(filter: string, lemonvpn: boolean): Term[] | null {
++  const outbounds = lemonvpn ? outboundArguments(filter) : null;
++  if (outbounds) return [{call: 'outbound', negated: false, exact: outbounds, tests: []}];
++  const terms = splitTop(filter, '&&').map(term => parseTerm(term, lemonvpn));
+   return terms.every((term): term is Term => term !== null) && terms.length ? terms : null;
+ }
+-type FilterNode = {name: string; subscription_tag: string | null; provider_id?: string | null};
++type FilterNode = {name: string; subscription_tag: string | null; provider_id?: string | null; group_ids?: string[]};
+ const effectiveSubtag = (node: FilterNode): string | null =>
+   node.subscription_tag ?? (node.provider_id === 'inline' ? 'inline' : null);
+ // A group's filter lines parsed and compiled once, as a test honk would apply to each node.
+-export function compileFilters(filters: string[]): (node: FilterNode) => boolean {
+-  const lines = filters.map(parseLine).filter((line): line is Term[] => line !== null);
++export function compileFilters(filters: string[], lemonvpn = false): (node: FilterNode) => boolean {
++  const lines = filters.map(filter => parseLine(filter, lemonvpn)).filter((line): line is Term[] => line !== null);
+   if (!lines.length) {
+     return node => filters.length === 0 && !isBuiltinOutbound(node.name);
+@@ -50,10 +61,10 @@ export function compileFilters(filters: string[]): (node: FilterNode) => boolean
+       line =>
+         (!isBuiltinOutbound(node.name) || line.some(term => term.call === 'name' && !term.negated && term.exact.includes(node.name))) &&
+-        line.every(
+-          term =>
+-            (term.call === 'subtag' && subtag === null
+-              ? false
+-              : term.tests.some(test => test(term.call === 'name' ? node.name : subtag!))) !== term.negated
+-        )
++        line.every(term => {
++          if (term.call === 'group') return term.exact.some(name => node.group_ids?.includes(`group-${name}`)) !== term.negated;
++          if (term.call === 'outbound') return term.exact.includes(node.name);
++          const value = term.call === 'name' ? node.name : subtag;
++          return (value !== null && term.tests.some(test => test(value))) !== term.negated;
++        })
+     );
+   };
+diff --git a/src/dae/groups.ts b/src/dae/groups.ts
+index ccc5956..7b22885 100644
+--- a/src/dae/groups.ts
++++ b/src/dae/groups.ts
+@@ -7,4 +7,5 @@ export type GroupEntry = {
+   written: string;
+   filters: string[];
++  exclude?: string | null;
+   policy: string | null;
+   // `default` and `final` as written, quotes included, or null when the entry sets none.
+@@ -31,4 +32,5 @@ export function readGroupEntries(text: string): GroupEntry[] {
+           written: head ? text.slice(head.from, head.to) : entry.name,
+           filters: fields.filter(field => field.name === 'filter').map(field => field.value),
++          ...(last('exclude') !== null ? {exclude: last('exclude')} : {}),
+           policy: last('policy'),
+           default: last('default'),
+@@ -55,4 +57,5 @@ export function groupNameProblem(name: string, taken: ReadonlySet<string>): 'inv
+ export type GroupEntryUpdate = {
+   filters: string[];
++  exclude?: string | null;
+   policy: string | null;
+   default?: string | null;
+@@ -77,5 +80,7 @@ export function writeGroupEntry(text: string, name: string, next: GroupEntryUpda
+       current.filters.every((filter, i) => filter === next.filters[i]) &&
+       current.policy === next.policy &&
+-      (['default', 'final', 'interrupt', 'dialer', 'landing'] as const).every(key => next[key] === undefined || next[key] === current[key])
++      (['default', 'final', 'interrupt', 'dialer', 'landing', 'exclude'] as const).every(
++        key => next[key] === undefined || next[key] === (current[key] ?? null)
++      )
+     )
+       return text;
+@@ -101,4 +106,5 @@ export function writeGroupEntry(text: string, name: string, next: GroupEntryUpda
+     `${indent}${quoteName(name)} {`,
+     ...next.filters.map(filter => `${indent}${indent}filter: ${filter}`),
++    ...(next.exclude ? [`${indent}${indent}exclude: ${next.exclude}`] : []),
+     ...(next.policy ? [`${indent}${indent}policy: ${next.policy}`] : []),
+     ...(next.default ? [`${indent}${indent}default: ${next.default}`] : []),
+@@ -119,5 +125,5 @@ export function writeGroupEntry(text: string, name: string, next: GroupEntryUpda
+ // Changes fields where they stand, so comments and other fields keep their place.
+ // A new line goes after the last line of its own key or of a key listed before it, in the order a group is written.
+-const singleKeys = ['policy', 'default', 'final', 'interrupt', 'dialer', 'landing'] as const;
++const singleKeys = ['policy', 'exclude', 'default', 'final', 'interrupt', 'dialer', 'landing'] as const;
+ const fieldName = (key: (typeof singleKeys)[number]) => (key === 'interrupt' ? 'interrupt_connections' : key);
+ function rewriteFields(text: string, entry: TextBlock, fields: TextField[], inner: string, next: GroupEntryUpdate): string {
+diff --git a/src/dae/groupExclusions.ts b/src/dae/groupExclusions.ts
+new file mode 100644
+index 0000000..00a94c3
+--- /dev/null
++++ b/src/dae/groupExclusions.ts
+@@ -0,0 +1,41 @@
++import {splitTop} from './groups';
++import {isQuotable, quote, unquote} from './text';
++
++export type GroupExclusions = {names: string[]; keywords: string[]};
++
++export function isGroupExclusionValue(value: string): boolean {
++  return value.trim().length > 0 && !/[\r\n]/.test(value);
++}
++
++export function readGroupExclusions(field: string | null | undefined): GroupExclusions {
++  const result: GroupExclusions = {names: [], keywords: []};
++  const call = /^name\s*\((.*)\)$/.exec(unquote(field?.trim() ?? ''));
++  if (!call) return result;
++  for (const argument of splitTop(call[1], ',')) {
++    const keyword = argument.startsWith('keyword:');
++    const raw = (keyword ? argument.slice(8) : argument).trim();
++    let value = unquote(raw);
++    if (raw.startsWith('"')) {
++      try {
++        const decoded: unknown = JSON.parse(raw);
++        if (typeof decoded === 'string') value = decoded;
++      } catch {
++        // The engine also accepts old double-quoted literals.
++      }
++    }
++    const entries = keyword ? result.keywords : result.names;
++    if (isGroupExclusionValue(value) && !entries.includes(value)) entries.push(value);
++  }
++  return result;
++}
++
++export function writeGroupExclusions(rules: GroupExclusions): string | null {
++  const literal = (value: string) => (isQuotable(value) ? quote(value) : JSON.stringify(value));
++  const args = [...rules.names.map(literal), ...rules.keywords.map(value => `keyword: ${literal(value)}`)];
++  return args.length ? `name(${args.join(', ')})` : null;
++}
++
++export function groupNodeAllowed(rules: GroupExclusions): (node: {name: string}) => boolean {
++  const names = new Set(rules.names);
++  return node => !names.has(node.name) && !rules.keywords.some(keyword => node.name.includes(keyword));
++}
+diff --git a/src/dae/groupExclusions.test.ts b/src/dae/groupExclusions.test.ts
+new file mode 100644
+index 0000000..8613a6f
+--- /dev/null
++++ b/src/dae/groupExclusions.test.ts
+@@ -0,0 +1,87 @@
++import {expect, it} from 'vitest';
++import {groupNodeAllowed, isGroupExclusionValue, readGroupExclusions, writeGroupExclusions} from './groupExclusions';
++import {compileFilters} from './groupFilters';
++import {readGroupEntries, writeGroupEntry} from './groups';
++
++const filters = ["name(keyword: '🇺🇸')", "subtag('office-sub')", 'name(explicit)'];
++const names = ['🇺🇸 edge (#1), VIP', '🇺🇸 It\'s "fast"'];
++const keywords = ['Trial.[1]', "Director's pick"];
++const rules = {names, keywords};
++const exclude = writeGroupExclusions(rules);
++
++it('round-trips exact node names and literal keywords in a new group', () => {
++  const text = writeGroupEntry('', 'office', {filters, exclude, policy: 'select'});
++  const [saved] = readGroupEntries(text);
++  expect(saved).toMatchObject({filters, policy: 'select', exclude});
++  expect(readGroupExclusions(saved.exclude)).toEqual(rules);
++  expect(groupNodeAllowed(rules)({name: names[0] + '-backup'})).toBe(true);
++  expect(groupNodeAllowed(rules)({name: names[0]})).toBe(false);
++  expect(groupNodeAllowed(rules)({name: 'Trialx1'})).toBe(true);
++  expect(groupNodeAllowed(rules)({name: 'trial.[1]'})).toBe(true);
++  expect(isGroupExclusionValue(' \t ')).toBe(false);
++  expect(isGroupExclusionValue('first\nsecond')).toBe(false);
++});
++
++it('adds, edits and removes exclusions without changing existing filters, comments or routes', () => {
++  const original = `group {
++    office {
++        filter: ${filters[0]} # region
++        filter: ${filters[1]}
++        policy: select
++        final: direct # keep
++    }
++}
++
++routing {
++    fallback: office
++}
++`;
++  const [opened] = readGroupEntries(original);
++  const saved = writeGroupEntry(original, 'office', {filters: opened.filters, policy: opened.policy, exclude});
++  expect(saved).toBe(original.replace('        final:', `        exclude: ${exclude}\n        final:`));
++  expect(readGroupExclusions(readGroupEntries(saved)[0].exclude)).toEqual(rules);
++  const fewer = writeGroupEntry(saved, 'office', {
++    filters: opened.filters,
++    policy: opened.policy,
++    exclude: writeGroupExclusions({names: names.slice(1), keywords: []})
++  });
++  expect(readGroupExclusions(readGroupEntries(fewer)[0].exclude)).toEqual({names: names.slice(1), keywords: []});
++  const restored = writeGroupEntry(fewer, 'office', {
++    filters: opened.filters,
++    policy: opened.policy,
++    exclude: writeGroupExclusions({names: [], keywords: []})
++  });
++  expect(restored).toBe(original);
++});
++
++it('applies exclusions after combining region, subscription and specified node filters', () => {
++  const text = writeGroupEntry('', 'office', {
++    filters,
++    policy: 'select',
++    exclude: writeGroupExclusions({...rules, names: [...names, 'explicit']})
++  });
++  const [entry] = readGroupEntries(text);
++  const nodes = [
++    {name: names[0], subscription_tag: 'office-sub'},
++    {name: '🇺🇸 new Trial.[1]', subscription_tag: null},
++    {name: 'Tokyo new Trial.[1]', subscription_tag: 'office-sub'},
++    {name: '🇺🇸 kept', subscription_tag: null},
++    {name: '🇸🇬 office', subscription_tag: 'office-sub'},
++    {name: 'explicit', subscription_tag: null},
++    {name: '🇨🇦 outside scope', subscription_tag: null}
++  ];
++  const includes = compileFilters(entry.filters, true);
++  const allows = groupNodeAllowed(readGroupExclusions(entry.exclude));
++  expect(nodes.filter(includes).map(node => node.name)).toEqual(nodes.slice(0, 6).map(node => node.name));
++  expect(nodes.filter(node => includes(node) && allows(node)).map(node => node.name)).toEqual(['🇺🇸 kept', '🇸🇬 office']);
++});
++
++it('keeps exclusions when the underlying scope switches to all nodes', () => {
++  const text = writeGroupEntry('', 'office', {filters: [], exclude, policy: 'select'});
++  const [entry] = readGroupEntries(text);
++  expect(entry.filters).toEqual([]);
++  const includes = compileFilters(entry.filters, true);
++  const allows = groupNodeAllowed(readGroupExclusions(entry.exclude));
++  const nodes = [...names, '🇨🇦 anywhere'].map(name => ({name, subscription_tag: null}));
++  expect(nodes.filter(node => includes(node) && allows(node)).map(node => node.name)).toEqual(['🇨🇦 anywhere']);
++});
+diff --git a/src/features/policies/group/groupIncludes.ts b/src/features/policies/group/groupIncludes.ts
+index 9c66082..2ee180f 100644
+--- a/src/features/policies/group/groupIncludes.ts
++++ b/src/features/policies/group/groupIncludes.ts
+@@ -199,5 +199,5 @@ export function setRegionSubscriptionScope(filters: string[], scopeRegionToSub:
+ // Nodes matching a set of filter lines, each distinct line compiled once, and none while there are no nodes to match:
+ // a closed group dialog still lists every region.
+-function matcher(nodes: Node[]) {
++function matcher(nodes: Node[], lemonvpn = false) {
+   const cache = new Map<string, Node[]>();
+   return (filters: string[]) => {
+@@ -206,5 +206,5 @@ function matcher(nodes: Node[]) {
+     const matched = new Set(
+       filters.flatMap(filter => {
+-        if (!cache.has(filter)) cache.set(filter, nodes.filter(compileFilters([filter])));
++        if (!cache.has(filter)) cache.set(filter, nodes.filter(compileFilters([filter], lemonvpn)));
+         return cache.get(filter)!;
+       })
+@@ -230,7 +230,7 @@ function regionLines(lines: string[], region: (typeof regionFilters)[number], sc
+ }
+ // Counts and previews share the matches of the exact filter strings kept in the draft.
+-export function includeMatches(filters: string[], nodes: Node[], scopeRegionToSub = false) {
++export function includeMatches(filters: string[], nodes: Node[], scopeRegionToSub = false, lemonvpn = false) {
+   const lines = includeLines(filters);
+-  const matching = matcher(nodes);
++  const matching = matcher(nodes, lemonvpn);
+   const scopeSubs = scopeRegionToSub ? selectedIncludes(lines, 'subscription') : undefined;
+   return {selected: matching(lines), regions: new Map(regionFilters.map(region => [region.id, matching(regionLines(lines, region, scopeSubs))]))};
+@@ -277,7 +277,8 @@ export function includeChoices(
+   declaredTags: string[] = [],
+   inlineLabel?: string,
+-  scopeRegionToSub = false
++  scopeRegionToSub = false,
++  lemonvpn = false
+ ) {
+-  const matches = includeMatches(filters, nodes, scopeRegionToSub);
++  const matches = includeMatches(filters, nodes, scopeRegionToSub, lemonvpn);
+   const names = new Map(flagChoices(locale).map(region => [region.id, region.label]));
+   const regions = regionFilters.map(region => ({
+diff --git a/src/features/policies/group/useGroupDialog.ts b/src/features/policies/group/useGroupDialog.ts
+index 37f90ec..dc76456 100644
+--- a/src/features/policies/group/useGroupDialog.ts
++++ b/src/features/policies/group/useGroupDialog.ts
+@@ -6,4 +6,5 @@ import {engineOf} from '../../../api/engines';
+ import {useConfig} from '../../../store/config';
+ import {readSubscriptionEntries} from '../../../dae/subscriptions';
++import {groupNodeAllowed, isGroupExclusionValue, readGroupExclusions, writeGroupExclusions, type GroupExclusions} from '../../../dae/groupExclusions';
+ import {
+   groupFilterDraft,
+@@ -149,5 +150,12 @@ export type GroupDialogView = {
+     count: string;
+     names: string[];
+-    matched: Array<{name: string; latency?: string; tone?: 'ok' | 'warn' | 'err'}>;
++    matched: Array<{name: string; canExclude: boolean; latency?: string; tone?: 'ok' | 'warn' | 'err'}>;
++    exclusions: GroupExclusions & {
++      available: boolean;
++      excludeNode: (name: string) => void;
++      restoreNode: (name: string) => void;
++      addKeyword: (keyword: string) => void;
++      removeKeyword: (keyword: string) => void;
++    };
+     everyNode: boolean;
+     changeEveryNode: (value: boolean) => void;
+@@ -203,4 +211,5 @@ type Draft = {
+   fixedIndex: string;
+   filters: GroupFilterDraft[];
++  exclusions: GroupExclusions;
+   scopeRegionToSub: boolean;
+   default: string | null;
+@@ -225,4 +234,6 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const engine = engineOf(useVersion().data);
+   const capabilities = useCapabilities().data;
++  const exclusionsSupported =
++    (capabilities?.extensions?.['x-group-management'] as {member_exclusions?: boolean} | undefined)?.member_exclusions === true;
+   const chainCapability = capabilities?.extensions?.['x-proxy-chain'] as {available?: boolean; exit_groups?: boolean} | undefined;
+   const chainAvailable = engine.chainProxy === true && chainCapability?.available === true && chainCapability.exit_groups === true;
+@@ -254,4 +265,9 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const nodes = draft ? (allNodes.data ?? (creating ? input.nodes : noNodes)) : noNodes;
+   const filters = useMemo(() => (draft ? groupFilterTexts(draft.filters) : noFilters), [draft]);
++  const originalExclude = draft?.opened?.exclude ?? null;
++  const originalExclusions = readGroupExclusions(originalExclude);
++  const exclusions = draft?.exclusions ?? originalExclusions;
++  const excludeChanged = JSON.stringify(exclusions) !== JSON.stringify(originalExclusions);
++  const exclude = excludeChanged ? writeGroupExclusions(exclusions) : originalExclude;
+   const filterInvalid = !!draft?.filters.some(filter => groupFilterText(filter) === null);
+   const quickFilters = draft ? groupFilterTexts(draft.filters.filter(filter => !advancedFilter(filter))) : noFilters;
+@@ -265,7 +281,8 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const scopeRegionToSub = draft?.scopeRegionToSub ?? true;
+   const choices = useMemo(
+-    () => includeChoices(filters, nodes, providers.data?.providers ?? [], lang, declaredTags, snapshotLabel, scopeRegionToSub),
+-    [filters, nodes, providers.data, lang, declaredTags, snapshotLabel, scopeRegionToSub]
++    () => includeChoices(filters, nodes, providers.data?.providers ?? [], lang, declaredTags, snapshotLabel, scopeRegionToSub, exclusionsSupported),
++    [filters, nodes, providers.data, lang, declaredTags, snapshotLabel, scopeRegionToSub, exclusionsSupported]
+   );
++  const matchedNodes = choices.matchedNodes.filter(groupNodeAllowed(exclusions));
+   const rawRoutes: RouteField[] = creating
+     ? manualPolicy(draft?.policy ?? null)
+@@ -275,5 +292,6 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const routes: RouteField[] =
+     engine.id === 'lemonvpn' && !selectorOnlyPolicy(draft?.policy ?? null) ? rawRoutes.filter(id => id !== 'default_member_id') : rawRoutes;
+-  const members = draft && manualPolicy(draft.policy) ? draftMembers(filters, nodes, t) : creating ? [] : context.members;
++  const members =
++    draft && manualPolicy(draft.policy) ? draftMembers(filters, nodes, t, {exclude, flatGroupFilters: exclusionsSupported}) : creating ? [] : context.members;
+   const groupName = creating ? (draft?.name.trim() ?? '') : (draft?.name ?? '');
+   const excluded = finalExcluded(groupName, context.outbounds.links);
+@@ -307,5 +325,7 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           walk(l);
+         } else {
+-          for (const member of draftMembers(gEntry.filters, nodes, t)) result.add(member.name);
++          for (const member of draftMembers(gEntry.filters, nodes, t, {exclude: gEntry.exclude, flatGroupFilters: exclusionsSupported})) {
++            result.add(member.name);
++          }
+         }
+       };
+@@ -313,5 +333,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+       return result;
+     };
+-  }, [groupEntriesByName, nodes, t]);
++  }, [groupEntriesByName, nodes, t, exclusionsSupported]);
+   const legacyChain = !creating && !!entry?.dialer && !entry?.landing && entry.filters.length > 0;
+   const chainOverlap = useMemo(() => {
+@@ -353,5 +373,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+   const fixedIndexValid = /^\d+$/.test(fixedIndexTrimmed) && Number.isSafeInteger(Number(fixedIndexTrimmed));
+   const fixedIndexInvalid = isFixedPolicy && !fixedIndexValid;
+-  const invalid = draft?.chainEnabled ? !!chainError : filterInvalid || fixedIndexInvalid;
++  const invalid = (draft?.chainEnabled ? !!chainError : filterInvalid || fixedIndexInvalid) || (excludeChanged && !exclusionsSupported);
+   const [tried, setTried] = useState(false);
+   const saving = useRef(false);
+@@ -372,4 +392,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+             (context.g?.members.length === 1 ? context.g.members[0].name : (selectedIncludes(entry?.filters ?? [], 'node')[0] ?? null)))) ||
+       invalid ||
++      excludeChanged ||
+       JSON.stringify(filters) !== JSON.stringify(creating ? [] : entry?.filters) ||
+       routes.some(id => draft[routeKeys[id]] !== routeValue(entry?.[routeKeys[id]] ?? null)));
+@@ -403,4 +424,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     const mine = {
+       filters,
++      exclude: exclusionsSupported ? exclude : undefined,
+       policy,
+       interrupt: draft.interrupt,
+@@ -436,4 +458,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     const update: GroupEntryUpdate = {
+       filters,
++      exclude: mine.exclude,
+       policy,
+       ...(!creating ? {interrupt: draft.interrupt} : {}),
+@@ -489,4 +512,14 @@ export function useGroupDialog(input: Input): GroupDialogView {
+     }
+   };
++  const changeExclusions = (kind: keyof GroupExclusions, value: string, add: boolean) => {
++    if (!exclusionsSupported || !isGroupExclusionValue(value)) return;
++    edit(prev => {
++      const values = prev.exclusions[kind];
++      return {
++        ...prev,
++        exclusions: {...prev.exclusions, [kind]: add ? [...new Set([...values, value])] : values.filter(item => item !== value)}
++      };
++    });
++  };
+   return {
+     title: creating ? t(draft?.chainEnabled ? 'chain.newGroup' : 'group.newGroup') : t(draft ? 'policy.editTitle' : 'policy.viewTitle', {name}),
+@@ -654,17 +687,26 @@ export function useGroupDialog(input: Input): GroupDialogView {
+             filters: editMembership(prev.filters, filters => setScopedIncludes(filters, kind, value, prev.scopeRegionToSub))
+           })),
+-        count: t('group.memberCount', {n: choices.matchedNodes.length}),
+-        names: [...new Set(choices.matchedNodes.map(node => node.name))],
++        count: t('group.memberCount', {n: new Set(matchedNodes.map(node => node.name)).size}),
++        names: [...new Set(matchedNodes.map(node => node.name))],
++        exclusions: {
++          ...exclusions,
++          available: exclusionsSupported && !!draft && !draft.chainEnabled,
++          excludeNode: name => changeExclusions('names', name, true),
++          restoreNode: name => changeExclusions('names', name, false),
++          addKeyword: keyword => changeExclusions('keywords', keyword.trim(), true),
++          removeKeyword: keyword => changeExclusions('keywords', keyword, false)
++        },
+         matched: (() => {
+           const seen = new Set<string>();
+-          const list: Array<{name: string; latency?: string; tone?: 'ok' | 'warn' | 'err'}> = [];
+-          for (const node of choices.matchedNodes) {
++          const list: GroupDialogView['includes']['matched'] = [];
++          for (const node of matchedNodes) {
+             if (seen.has(node.name)) continue;
+             seen.add(node.name);
++            const item = {name: node.name, canExclude: isGroupExclusionValue(node.name)};
+             const health = preferredHealth(node);
+             const ms = healthMillis(health);
+-            if (ms !== undefined) list.push({name: node.name, latency: formatLatency(ms, t), tone: latencyTone(ms)});
+-            else if (health?.state === 'unavailable') list.push({name: node.name, latency: '-1', tone: 'err'});
+-            else list.push({name: node.name});
++            if (ms !== undefined) list.push({...item, latency: formatLatency(ms, t), tone: latencyTone(ms)});
++            else if (health?.state === 'unavailable') list.push({...item, latency: '-1', tone: 'err'});
++            else list.push(item);
+           }
+           return list;
+@@ -716,5 +758,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           const prior = history.at(-1)?.filters;
+           if (!prior) return '';
+-          const retained = retainedIncludes(groupFilterTexts(prior), filters, nodes);
++          const retained = retainedIncludes(groupFilterTexts(prior), filters, nodes.filter(groupNodeAllowed(exclusions)));
+           return retained.length ? t('group.stillIn', {n: retained.length}) : '';
+         })()
+@@ -760,4 +802,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           fixedIndex: String(fixedPolicyIndex(defaultPolicy) ?? 0),
+           filters: draftFilters,
++          exclusions: readGroupExclusions(null),
+           scopeRegionToSub: !hasSeparateRegionAndSubscription(quick),
+           default: null,
+@@ -782,4 +825,5 @@ export function useGroupDialog(input: Input): GroupDialogView {
+           fixedIndex: String(fixedPolicyIndex(declared.entry.policy) ?? 0),
+           filters: draftFilters,
++          exclusions: readGroupExclusions(declared.entry.exclude),
+           scopeRegionToSub: !hasSeparateRegionAndSubscription(quick),
+           default: routeValue(declared.entry.default),
+diff --git a/src/features/policies/group/groupMerge.ts b/src/features/policies/group/groupMerge.ts
+index 3c8c0ab..d26b151 100644
+--- a/src/features/policies/group/groupMerge.ts
++++ b/src/features/policies/group/groupMerge.ts
+@@ -6,4 +6,5 @@ import {routeValue} from '../../shared/groupText';
+ export type GroupFields = {
+   filters: string[];
++  exclude?: string | null;
+   policy: string | null;
+   default: string | null;
+@@ -42,4 +43,10 @@ export function mergeGroupRetry(
+   if (changed.some(key => read(current, key) !== read(opened, key))) return {kind: 'conflict'};
+   const keep: Partial<GroupEntryUpdate> = {};
++  const previousExclusions = opened.exclude ?? null;
++  const currentExclusions = current.exclude ?? null;
++  if (mine.exclude !== undefined) {
++    if (mine.exclude === previousExclusions || mine.exclude === currentExclusions) keep.exclude = undefined;
++    else if (previousExclusions !== currentExclusions) return {kind: 'conflict'};
++  }
+   for (const key of keys) if (!changed.includes(key)) Object.assign(keep, {[key]: key === 'filters' || key === 'policy' ? current[key] : undefined});
+   return {kind: 'merge', keep};
+diff --git a/src/features/policies/group/groupMerge.test.ts b/src/features/policies/group/groupMerge.test.ts
+index dc1a4e7..d005b64 100644
+--- a/src/features/policies/group/groupMerge.test.ts
++++ b/src/features/policies/group/groupMerge.test.ts
+@@ -38,2 +38,27 @@ it('refuses when the entry is gone', () => {
+   expect(mergeGroupRetry(mine, entry(opened), undefined, routes)).toStrictEqual({kind: 'gone'});
+ });
++
++it('preserves independent edits to exclusions and policy on retry', () => {
++  const exclude = "name('duplicate', keyword: 'trial')";
++  const disk = opened.replace('policy: select', 'policy: score');
++  const localRules = {...mine, exclude};
++  const retry = mergeGroupRetry(localRules, entry(opened), entry(disk), routes);
++  expect(retry.kind).toBe('merge');
++  if (retry.kind !== 'merge') throw new Error('Expected independent edits to merge');
++  const saved = writeGroupEntry(disk, 'office', {...localRules, ...retry.keep});
++  expect(entry(saved)).toMatchObject({policy: 'score', exclude});
++
++  const diskRules = writeGroupEntry(opened, 'office', {...entry(opened), exclude});
++  const localPolicy = {...mine, policy: 'fixed(0)', exclude: null};
++  const policyRetry = mergeGroupRetry(localPolicy, entry(opened), entry(diskRules), routes);
++  expect(policyRetry.kind).toBe('merge');
++  if (policyRetry.kind !== 'merge') throw new Error('Expected unchanged rules to preserve disk state');
++  const kept = writeGroupEntry(diskRules, 'office', {...localPolicy, ...policyRetry.keep});
++  expect(entry(kept)).toMatchObject({policy: 'fixed(0)', exclude});
++});
++
++it('refuses different edits to exclusions', () => {
++  const localRules = {...mine, exclude: "name('local-only')"};
++  const disk = writeGroupEntry(opened, 'office', {...entry(opened), exclude: "name('disk-only')"});
++  expect(mergeGroupRetry(localRules, entry(opened), entry(disk), routes)).toEqual({kind: 'conflict'});
++});
+diff --git a/src/features/shared/groupText.ts b/src/features/shared/groupText.ts
+index 208c923..b6ccf04 100644
+--- a/src/features/shared/groupText.ts
++++ b/src/features/shared/groupText.ts
+@@ -1,5 +1,6 @@
+ import type {ConfigSource, Group, HealthObservation, Node} from '../../api/model';
+ import {isWritableName, nestedIn, readGroupEntries, type GroupEntry} from '../../dae/groups';
+-import {compileFilters} from '../../dae/groupFilters';
++import {compileFilters, outboundArguments} from '../../dae/groupFilters';
++import {groupNodeAllowed, readGroupExclusions} from '../../dae/groupExclusions';
+ import {unquote} from '../../dae/text';
+ import {builtinOutboundNames} from '../../dae/vocab';
+@@ -139,9 +140,35 @@ export function healthStatus(health: Pick<HealthObservation, 'state' | 'latency_
+ 
+ // Member choices follow the draft filters, including before a new group exists on the backend.
+-export function draftMembers(filters: string[], nodes: Node[], t: Translator): Array<{name: string; nodeName: boolean; status: NodeStatus}> {
++export function draftMembers(
++  filters: string[],
++  nodes: Node[],
++  t: Translator,
++  options?: {exclude: string | null | undefined; flatGroupFilters: boolean}
++): Array<{name: string; nodeName: boolean; status: NodeStatus}> {
++  const allows = groupNodeAllowed(readGroupExclusions(options?.exclude));
++  const nodeMember = (node: Node) => ({name: node.name, nodeName: true, status: healthStatus(preferredHealth(node), t)});
++  const otherMember = (name: string) => ({name, nodeName: false, status: {text: '', badge: t('ui.group')}});
++  if (options?.flatGroupFilters) {
++    // The engine resolves each filter in declaration order and keeps its
++    // first occurrence. Default and fixed-index previews use that order.
++    const byName = new Map(nodes.map(node => [node.name, node]));
++    const members = new Map<string, ReturnType<typeof nodeMember> | ReturnType<typeof otherMember>>();
++    for (const line of filters.length ? filters : ['']) {
++      const filter = line.trim();
++      const explicit = outboundArguments(filter);
++      const names = explicit ?? nodes.filter(compileFilters(filter ? [filter] : [], true)).map(node => node.name);
++      for (const name of names) {
++        if (members.has(name)) continue;
++        const node = byName.get(name);
++        if (node && allows(node)) members.set(name, nodeMember(node));
++        else if (!node && explicit) members.set(name, otherMember(name));
++      }
++    }
++    return [...members.values()];
++  }
+   const admits = compileFilters(filters);
+   return [
+-    ...nestedIn({filters}).map(name => ({name, nodeName: false, status: {text: '', badge: t('ui.group')}})),
+-    ...nodes.filter(admits).map(node => ({name: node.name, nodeName: true, status: healthStatus(preferredHealth(node), t)}))
++    ...nestedIn({filters}).map(otherMember),
++    ...nodes.filter(node => admits(node) && allows(node)).map(nodeMember)
+   ];
+ }
+diff --git a/src/features/policies/group/IncludesEditor.tsx b/src/features/policies/group/IncludesEditor.tsx
+index fbb3074..fe7f0f7 100644
+--- a/src/features/policies/group/IncludesEditor.tsx
++++ b/src/features/policies/group/IncludesEditor.tsx
+@@ -3,4 +3,5 @@ import {NodeName} from '../../../ui/NodeName';
+ import {ConditionActions, ConditionRow} from '../../../ui/ConditionRow';
+ import type {GroupConditionKind} from '../../../dae/groupConditions';
++import {isGroupExclusionValue} from '../../../dae/groupExclusions';
+ import {useT} from '../../../i18n';
+ import {Button, DialogSection, Disclosure, InlineAlert, LabeledSelect, Link, Segmented, Switch, Tag, Tags, TextField} from '../../../ui/ui';
+@@ -25,4 +26,21 @@ export function IncludesEditor({
+   const t = useT();
+   const [showAllPreview, setShowAllPreview] = useState(false);
++  const [keywordInput, setKeywordInput] = useState('');
++  const {exclusions} = m.includes;
++  const keyword = keywordInput.trim();
++  const keywordError = keyword
++    ? !isGroupExclusionValue(keyword)
++      ? t('group.editor.exclusionKeywordInvalid')
++      : exclusions.keywords.includes(keyword)
++        ? t('group.editor.exclusionKeywordDuplicate')
++        : undefined
++    : undefined;
++  const canAddKeyword = exclusions.available && !m.busy && !!keyword && !keywordError;
++  const addKeyword = () => {
++    if (!canAddKeyword) return;
++    exclusions.addKeyword(keyword);
++    setKeywordInput('');
++  };
++  const hasExclusions = exclusions.keywords.length > 0 || exclusions.names.length > 0;
+ 
+   const toggleRegionSubset = (subsetIds: Set<string>, nextSubsetSelected: string[]) => {
+@@ -150,5 +168,7 @@ export function IncludesEditor({
+           <div className="rp-group-preview-title">
+             <span className="rp-group-section-title">{t('group.matchingNodes')}</span>
+-            <Tag>{m.includes.count}</Tag>
++            <span role="status">
++              <Tag>{m.includes.count}</Tag>
++            </span>
+           </div>
+           {m.nodesHref && (
+@@ -158,12 +178,74 @@ export function IncludesEditor({
+           )}
+         </div>
+-        <p className="rp-group-hint">{t('group.editor.previewHint')}</p>
++        <p className="rp-group-hint">{t(exclusions.available ? 'group.editor.exclusionPreviewHint' : 'group.editor.previewHint')}</p>
++        {exclusions.available && (
++          <div className="rp-group-subblock">
++            <TextField
++              label={t('group.editor.exclusionKeywordLabel')}
++              value={keywordInput}
++              onChange={setKeywordInput}
++              onInputKeyDown={event => {
++                if (event.key !== 'Enter' || event.nativeEvent.isComposing) return;
++                event.preventDefault();
++                addKeyword();
++              }}
++              description={t('group.editor.exclusionKeywordHint')}
++              error={keywordError}
++              spellCheck={false}
++              isDisabled={m.busy}
++              action={
++                <Button small type="button" onPress={addKeyword} isDisabled={!canAddKeyword}>
++                  {t('group.editor.exclusionKeywordAdd')}
++                </Button>
++              }
++            />
++            {exclusions.keywords.length > 0 && (
++              <Tags label={t('group.editor.exclusionKeywords')}>
++                {exclusions.keywords.map(value => (
++                  <Tag
++                    key={value}
++                    action={
++                      <Button
++                        quiet
++                        icon
++                        small
++                        label={t('group.editor.exclusionKeywordRemove', {value})}
++                        isDisabled={m.busy}
++                        onPress={() => exclusions.removeKeyword(value)}
++                      >
++                        <Close />
++                      </Button>
++                    }
++                  >
++                    {value}
++                  </Tag>
++                ))}
++              </Tags>
++            )}
++          </div>
++        )}
+         {m.includes.matched.length === 0 ? (
+-          <InlineAlert tone="notice">{t('group.editor.previewEmpty')}</InlineAlert>
++          <InlineAlert tone="notice">{t(hasExclusions ? 'group.editor.exclusionPreviewEmpty' : 'group.editor.previewEmpty')}</InlineAlert>
+         ) : (
+           <>
+             <Tags label={t('group.matchingNodes')}>
+               {visibleMatched.map(item => (
+-                <Tag key={item.name}>
++                <Tag
++                  key={item.name}
++                  action={
++                    exclusions.available && item.canExclude && (
++                      <Button
++                        quiet
++                        icon
++                        small
++                        label={t('group.editor.exclusionNodeAdd', {name: item.name})}
++                        isDisabled={m.busy}
++                        onPress={() => exclusions.excludeNode(item.name)}
++                      >
++                        <Close />
++                      </Button>
++                    )
++                  }
++                >
+                   <NodeName name={item.name} />
+                   {item.latency && <span className={item.tone ? `ms ${item.tone}` : 'ms'}> {item.latency}</span>}
+@@ -182,4 +264,30 @@ export function IncludesEditor({
+           </>
+         )}
++        {exclusions.available && exclusions.names.length > 0 && (
++          <div className="rp-group-subblock">
++            <span className="rp-label">{t('group.editor.exclusionNodes')}</span>
++            <Tags label={t('group.editor.exclusionNodes')}>
++              {exclusions.names.map(name => (
++                <Tag
++                  key={name}
++                  action={
++                    <Button
++                      quiet
++                      icon
++                      small
++                      label={t('group.editor.exclusionNodeRestore', {name})}
++                      isDisabled={m.busy}
++                      onPress={() => exclusions.restoreNode(name)}
++                    >
++                      <AddCircle />
++                    </Button>
++                  }
++                >
++                  <NodeName name={name} />
++                </Tag>
++              ))}
++            </Tags>
++          </div>
++        )}
+       </div>
+ 
+diff --git a/src/ui/Fields.tsx b/src/ui/Fields.tsx
+index ae5afc3..d690648 100644
+--- a/src/ui/Fields.tsx
++++ b/src/ui/Fields.tsx
+@@ -99,4 +99,5 @@ type TextFieldProps = Pick<
+     error?: string;
+     action?: ReactNode;
++    onInputKeyDown?: ComponentProps<typeof RInput>['onKeyDown'];
+     // A secret's show or hide toggle, inside the field as in S2; `label` names what pressing it does now.
+     reveal?: {shown: boolean; label: string; onToggle: () => void};
+@@ -118,4 +119,5 @@ export function TextField(fieldProps: TextFieldProps) {
+     error,
+     action,
++    onInputKeyDown,
+     reveal,
+     prefix,
+@@ -167,5 +169,5 @@ export function TextField(fieldProps: TextFieldProps) {
+         </span>
+       )}
+-      <RInput placeholder={placeholder} autoComplete={autoComplete} spellCheck={spellCheck} />
++      <RInput placeholder={placeholder} autoComplete={autoComplete} spellCheck={spellCheck} onKeyDown={onInputKeyDown} />
+       {suffix && (
+         <span className="affix" id={`${affixId}-suffix`}>
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 2429015..beba7e9 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -1074,4 +1074,16 @@
+   "group.editor.advancedRulesHelp": "Filter nodes by name or subscription tag keywords/regex (for example, negate to exclude high-multiplier or info nodes). Optional.",
+   "group.editor.advancedRulesTitle": "Custom keyword / regex filter rules",
++  "group.editor.exclusionKeywordAdd": "Add keyword",
++  "group.editor.exclusionKeywordDuplicate": "This keyword has already been added.",
++  "group.editor.exclusionKeywordHint": "Exclude nodes whose names contain this text. Matching is case-sensitive.",
++  "group.editor.exclusionKeywordInvalid": "Enter a keyword on a single line.",
++  "group.editor.exclusionKeywordLabel": "Exclude by name keyword",
++  "group.editor.exclusionKeywordRemove": "Remove exclusion keyword {value}",
++  "group.editor.exclusionKeywords": "Excluded name keywords",
++  "group.editor.exclusionNodeAdd": "Exclude {name} from this group",
++  "group.editor.exclusionNodeRestore": "Undo exclusion for {name}",
++  "group.editor.exclusionNodes": "Individually excluded nodes",
++  "group.editor.exclusionPreviewEmpty": "No nodes are active. Adjust the filters or undo an exclusion.",
++  "group.editor.exclusionPreviewHint": "Nodes are shown after applying the filters and exclusions. Select × next to a node to exclude it from this group.",
+   "group.editor.fallbackSectionTitle": "Emergency fallback & custom filter rules (optional)",
+   "group.editor.manualNodesHelp": "Explicitly include specific individual nodes in addition to (or instead of) region and subscription filters.",
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index b9e1768..df2281b 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -966,4 +966,16 @@
+   "group.editor.advancedRulesHelp": "按节点名称或订阅标签的关键字、正则表达式精细筛选（例如开启“排除”过滤掉含“高倍率 / 到期”字样的节点）。普通分流无需添加。",
+   "group.editor.advancedRulesTitle": "自定义关键字 / 正则过滤规则",
++  "group.editor.exclusionKeywordAdd": "添加关键词",
++  "group.editor.exclusionKeywordDuplicate": "已添加此关键词。",
++  "group.editor.exclusionKeywordHint": "节点名称包含此关键词时，从本组排除。区分大小写。",
++  "group.editor.exclusionKeywordInvalid": "请输入单行关键词。",
++  "group.editor.exclusionKeywordLabel": "按名称关键词排除",
++  "group.editor.exclusionKeywordRemove": "移除排除关键词 {value}",
++  "group.editor.exclusionKeywords": "已排除的名称关键词",
++  "group.editor.exclusionNodeAdd": "从本组排除 {name}",
++  "group.editor.exclusionNodeRestore": "撤销对 {name} 的排除",
++  "group.editor.exclusionNodes": "已排除的指定节点",
++  "group.editor.exclusionPreviewEmpty": "当前没有生效节点。可调整筛选条件或撤销排除。",
++  "group.editor.exclusionPreviewHint": "下方显示应用筛选和排除规则后的节点。点击节点旁的 × 可将它从本组排除。",
+   "group.editor.fallbackSectionTitle": "故障兜底与高级过滤设置（可选）",
+   "group.editor.manualNodesHelp": "除上方地区/订阅外，额外点名加入本组的具体单个节点；也可不勾选地区，仅靠此处手动挑选几个节点建组。",
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index 5e94f1a..9c7087f 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -875,4 +875,16 @@
+   "group.editor.advancedRulesHelp": "依節點名稱或訂閱標籤的關鍵字、正規表示式精細篩選（例如開啟「排除」過濾掉含「高倍率 / 到期」字樣的節點）。一般分流無需新增。",
+   "group.editor.advancedRulesTitle": "自訂關鍵字 / 正規表示式過濾規則",
++  "group.editor.exclusionKeywordAdd": "新增關鍵字",
++  "group.editor.exclusionKeywordDuplicate": "已新增此關鍵字。",
++  "group.editor.exclusionKeywordHint": "節點名稱包含此關鍵字時，從本組排除。區分大小寫。",
++  "group.editor.exclusionKeywordInvalid": "請輸入單行關鍵字。",
++  "group.editor.exclusionKeywordLabel": "依名稱關鍵字排除",
++  "group.editor.exclusionKeywordRemove": "移除排除關鍵字 {value}",
++  "group.editor.exclusionKeywords": "已排除的名稱關鍵字",
++  "group.editor.exclusionNodeAdd": "從本組排除 {name}",
++  "group.editor.exclusionNodeRestore": "撤銷對 {name} 的排除",
++  "group.editor.exclusionNodes": "已排除的指定節點",
++  "group.editor.exclusionPreviewEmpty": "目前沒有生效節點。可調整篩選條件或撤銷排除。",
++  "group.editor.exclusionPreviewHint": "下方顯示套用篩選和排除規則後的節點。點選節點旁的 × 可將它從本組排除。",
+   "group.editor.fallbackSectionTitle": "故障兜底與進階過濾設定（可選）",
+   "group.editor.manualNodesHelp": "除上方地區/訂閱外，額外點名加入本組的具體單個節點；也可不勾選地區，僅靠此處手動挑選幾個節點建組。",
+diff --git a/mock/activation.ts b/mock/activation.ts
+index b746494..535eb83 100644
+--- a/mock/activation.ts
++++ b/mock/activation.ts
+@@ -4,4 +4,5 @@ import {blockFields, quote, scanConfig, unquote} from '../src/dae/text';
+ import {nestedIn, nameText, readGroupEntries, writeGroupEntry} from '../src/dae/groups';
+ import {groupAdmits} from '../src/dae/groupFilters';
++import {groupNodeAllowed, readGroupExclusions} from '../src/dae/groupExclusions';
+ import {policyKind} from '../src/dae/vocab';
+ import {readSubscriptionEntries} from '../src/dae/subscriptions';
+@@ -82,5 +83,6 @@ export function activateInventory(
+   const nextGroups = entries.map((entry): Group => {
+     const previous = groups.find(group => group.name === entry.name);
+-    const memberNodes = nextNodes.filter(node => groupAdmits(entry.filters, node));
++    const allows = groupNodeAllowed(readGroupExclusions(entry.exclude));
++    const memberNodes = nextNodes.filter(node => groupAdmits(entry.filters, node) && allows(node));
+     const members: Group['members'] = [
+       ...nestedIn(entry)
+diff --git a/mock/fixtures/capabilities.ts b/mock/fixtures/capabilities.ts
+index d26ac98..7bce282 100644
+--- a/mock/fixtures/capabilities.ts
++++ b/mock/fixtures/capabilities.ts
+@@ -3,4 +3,5 @@ import {observedAt} from './clock';
+ import {eventKinds, logLevels} from '../../src/api/selectors';
+ const extensions = {
++  'x-group-management': {member_exclusions: true},
+   'x-honk': {
+     config_export: {available: true},
+diff --git a/e2e/group-exclusions.spec.ts b/e2e/group-exclusions.spec.ts
+new file mode 100644
+index 0000000..aaa4bcc
+--- /dev/null
++++ b/e2e/group-exclusions.spec.ts
+@@ -0,0 +1,52 @@
++import {expect, mockBackend, test} from './fixtures';
++import {readGroupEntries} from '../src/dae/groups';
++import {readGroupExclusions} from '../src/dae/groupExclusions';
++
++test('filters by region, excludes nodes by exact name or keyword and restores them after reopening', async ({page}) => {
++  const {api} = await mockBackend(page);
++  const groupName = 'regional-exclusions';
++  await page.goto('/#/policies?new=1');
++  const create = page.getByRole('dialog', {name: 'New group', exact: true});
++  await create.getByRole('textbox', {name: 'Group name', exact: true}).fill(groupName);
++  const regionToggle = create.getByRole('button', {name: 'Regions', exact: true});
++  if (await regionToggle.isVisible()) await regionToggle.click();
++  for (const country of [/^Hong Kong/, /^Japan/]) {
++    const checkbox = create.getByRole('checkbox', {name: country});
++    await create.locator('label').filter({has: page.getByRole('checkbox', {name: country})}).click();
++    await expect(checkbox).toBeChecked();
++  }
++  const exact = create.getByRole('button', {name: 'Exclude hk-01 from this group', exact: true});
++  const japan = create.getByRole('button', {name: 'Exclude jp-01 from this group', exact: true});
++  await expect(japan).toBeVisible();
++  await exact.click();
++  await expect(exact).toHaveCount(0);
++  const keyword = create.getByRole('textbox', {name: 'Exclude by name keyword'});
++  await keyword.fill('jp-');
++  await keyword.press('Enter');
++  await expect(create).toBeVisible();
++  await expect(japan).toHaveCount(0);
++  await create.getByRole('button', {name: 'Create', exact: true}).click();
++  await expect(create).toHaveCount(0);
++  const group = async () => {
++    const summary = (await api.groups()).find(item => item.name === groupName)!;
++    return api.group(summary.id);
++  };
++  const config = async () => {
++    const main = (await api.config()).sources.find(source => source.kind === 'main')!;
++    return readGroupEntries(main.content).find(entry => entry.name === groupName)!;
++  };
++  await expect.poll(async () => readGroupExclusions((await config()).exclude)).toEqual({names: ['hk-01'], keywords: ['jp-']});
++  await expect.poll(async () => (await group()).members.filter(item => ['hk-01', 'jp-01'].includes(item.name))).toEqual([]);
++  const card = page.getByRole('region', {name: groupName, exact: true});
++  await card.getByRole('button', {name: 'Edit group', exact: true}).click();
++  const edit = page.getByRole('dialog', {name: `Edit group ${groupName}`, exact: true});
++  await edit.getByRole('button', {name: 'Undo exclusion for hk-01', exact: true}).click();
++  await edit.getByRole('button', {name: 'Remove exclusion keyword jp-', exact: true}).click();
++  await expect(edit.getByRole('button', {name: 'Exclude hk-01 from this group', exact: true})).toBeVisible();
++  await expect(edit.getByRole('button', {name: 'Exclude jp-01 from this group', exact: true})).toBeVisible();
++  await edit.getByRole('button', {name: 'Apply', exact: true}).click();
++  await expect(edit).toHaveCount(0);
++  expect((await config()).exclude).toBeUndefined();
++  expect((await group()).members.map(item => item.name)).toEqual(expect.arrayContaining(['hk-01', 'jp-01']));
++  expect((await api.nodes({limit: 1000})).nodes.map(item => item.name)).toEqual(expect.arrayContaining(['hk-01', 'jp-01']));
++});
+diff --git a/src/main.tsx b/src/main.tsx
+index 0948150..a95507e 100644
+--- a/src/main.tsx
++++ b/src/main.tsx
+@@ -16,4 +16,5 @@ import {hasOwnStyles, loadStyles} from './shell/useAppearance';
+ import {isChunkLoadError, reloadForStaleChunk} from './ui/staleChunk';
+ import {appName, hasDesktop} from './desktop';
++import './ui/styles/desktop-interactions.css';
+ 
+ if (hasDesktop) document.title = appName;
+diff --git a/src/desktop.ts b/src/desktop.ts
+index 406b585..7ceb38c 100644
+--- a/src/desktop.ts
++++ b/src/desktop.ts
+@@ -1,6 +1,4 @@
+ // The native host publishes this before the frontend starts. Web and desktop
+ // share the LemonVPN shell; only native integrations depend on this marker.
+-import './ui/styles/desktop-interactions.css';
+-
+ export type DesktopInfo = {name: string; version: string; platform: string; arch: string; engineUrl: string};
+ type Invoke = (command: string, args?: Record<string, unknown>) => Promise<unknown>;
+diff --git a/src/features/policies/group/groupIncludes.test.ts b/src/features/policies/group/groupIncludes.test.ts
+index a7cb3d9..ed1bd6b 100644
+--- a/src/features/policies/group/groupIncludes.test.ts
++++ b/src/features/policies/group/groupIncludes.test.ts
+@@ -67,6 +67,6 @@ describe('visual group includes', () => {
+     const original = [advanced, hk, 'name( \'old\', "kept" )', 'subtag( paid )'];
+     const changed = setIncludes(original, 'node', ['kept', '新節點']);
+-    expect(changed).toEqual([advanced, hk, 'name("kept")', 'subtag( paid )', "name('新節點')"]);
+-    expect(setIncludes(changed, 'region', ['CN'])).toEqual([advanced, 'name("kept")', 'subtag( paid )', "name('新節點')", cn]);
++    expect(changed).toEqual([advanced, hk, 'name("kept")', 'subtag( paid )', 'name(新節點)']);
++    expect(setIncludes(changed, 'region', ['CN'])).toEqual([advanced, 'name("kept")', 'subtag( paid )', 'name(新節點)', cn]);
+     expect(setIncludes(changed, 'subscription', ['paid', 'second tag'])).toEqual([...changed, "subtag('second tag')"]);
+     const source = writeGroupEntry('group {\n}\n', 'g', {filters: changed, policy: 'select'});

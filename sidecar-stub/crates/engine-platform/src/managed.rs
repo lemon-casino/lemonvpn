@@ -180,6 +180,47 @@ pub struct CoreProcess {
 }
 unsafe impl Send for CoreProcess {}
 
+// Network changes reapply the same configuration. The watcher needs only
+// the controller, leaving the child in the session for liveness/DNS queries.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+pub(crate) struct TunReload {
+    port: u16,
+    secret: String,
+    config: Value,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+impl TunReload {
+    pub(crate) fn run(self, changed: bool, check: impl Fn() -> io::Result<()>) -> io::Result<()> {
+        if changed {
+            check()?;
+            api(self.port, &self.secret, "DELETE", "/connections", None)?;
+        }
+        check()?;
+        apply_configuration(self.port, &self.secret, self.config, true)?;
+        check()?;
+        api(self.port, &self.secret, "POST", "/cache/dns/flush", None)?;
+        Ok(())
+    }
+}
+
+fn apply_configuration(port: u16, secret: &str, mut config: Value, force: bool) -> io::Result<()> {
+    config["external-controller"] = format!("127.0.0.1:{port}").into();
+    config["secret"] = secret.into();
+    api(
+        port,
+        secret,
+        "PUT",
+        if force {
+            "/configs?force=true"
+        } else {
+            "/configs?force=false"
+        },
+        Some(&serde_json::json!({"payload":config.to_string()})),
+    )?;
+    verify_tun_endpoint(port, secret, &config)
+}
+
 impl CoreProcess {
     pub fn start(
         binary: &Path,
@@ -348,24 +389,19 @@ impl CoreProcess {
     pub fn configure_incremental(&self, config: Value) -> io::Result<()> {
         self.configure_with_force(config, false)
     }
-    fn configure_with_force(&self, mut config: Value, force: bool) -> io::Result<()> {
-        config["external-controller"] = format!("127.0.0.1:{}", self.api_port).into();
-        config["secret"] = self.secret.clone().into();
-        self.request(
-            "PUT",
-            if force {
-                "/configs?force=true"
-            } else {
-                "/configs?force=false"
-            },
-            Some(&serde_json::json!({"payload":config.to_string()})),
-        )?;
-        self.verify_tun(&config)?;
-        self.persistent_dns.store(
-            config["profile"]["store-fake-ip"].as_bool() == Some(true),
-            Ordering::Relaxed,
-        );
+    fn configure_with_force(&self, config: Value, force: bool) -> io::Result<()> {
+        let persistent = config["profile"]["store-fake-ip"].as_bool() == Some(true);
+        apply_configuration(self.api_port, &self.secret, config, force)?;
+        self.persistent_dns.store(persistent, Ordering::Relaxed);
         Ok(())
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub(crate) fn tun_reload(&self, config: Value) -> TunReload {
+        TunReload {
+            port: self.api_port,
+            secret: self.secret.clone(),
+            config,
+        }
     }
     pub fn probe_socks_listener(&self, port: u16, password: &str) -> io::Result<()> {
         probe_socks(port, password)?;
@@ -565,6 +601,32 @@ impl Drop for CoreProcess {
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(350);
 
+fn timed_out(error: &io::Error) -> bool {
+    matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+}
+
+/// A lost loopback SYN can outlast a local watchdog. Try one fresh socket
+/// inside the caller's deadline, before sending any request bytes.
+pub fn connect_loopback(port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let deadline = Instant::now() + timeout;
+    match TcpStream::connect_timeout(&address, timeout.min(PROBE_TIMEOUT)) {
+        Err(error) if timed_out(&error) && timeout > PROBE_TIMEOUT => {
+            TcpStream::connect_timeout(&address, remaining(deadline)?)
+        }
+        result => result,
+    }
+}
+
+// Only for read-only readiness checks. Never replay a configuration write
+// or a forwarded user's request after an ambiguous response.
+fn confirm_probe<T>(mut probe: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    match probe() {
+        Err(error) if timed_out(&error) => probe(),
+        result => result,
+    }
+}
+
 #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 pub(crate) struct TunHealthProbe {
     child_id: u32,
@@ -588,7 +650,7 @@ fn verify_tun_endpoint(api_port: u16, secret: &str, config: &Value) -> io::Resul
     if config["tun"]["enable"].as_bool() != Some(true) {
         return Ok(());
     }
-    let state = api_with_timeout(api_port, secret, "GET", "/configs", None, PROBE_TIMEOUT)?;
+    let state = confirm_probe(|| api_with_timeout(api_port, secret, "GET", "/configs", None, PROBE_TIMEOUT))?;
     let state: Value = serde_json::from_str(&state)?;
     if state["tun"]["enable"].as_bool() != Some(true) {
         return Err(io::Error::new(
@@ -601,7 +663,7 @@ fn verify_tun_endpoint(api_port: u16, secret: &str, config: &Value) -> io::Resul
         .and_then(|address| address.parse().ok())
         .filter(|address: &SocketAddr| address.ip().is_loopback())
         .ok_or_else(|| io::Error::other("TUN 本地 DNS 地址无效"))?;
-    probe_dns(dns).map_err(|error| {
+    confirm_probe(|| probe_dns(dns)).map_err(|error| {
         io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("TUN 本地 DNS 未就绪：{error}"),
@@ -632,11 +694,12 @@ pub fn socks_handshake(stream: &mut (impl Read + Write), password: &str) -> io::
 }
 
 pub fn probe_socks(port: u16, password: &str) -> io::Result<()> {
-    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let mut stream = TcpStream::connect_timeout(&address, PROBE_TIMEOUT)?;
-    stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-    stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
-    socks_handshake(&mut stream, password)
+    confirm_probe(|| {
+        let mut stream = connect_loopback(port, PROBE_TIMEOUT)?;
+        stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
+        stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
+        socks_handshake(&mut stream, password)
+    })
 }
 
 pub(crate) const DNS_HEALTH_NAME: &str = "lemonvpn-kernel-health.invalid";
@@ -710,10 +773,7 @@ fn api_with_timeout(
     timeout: Duration,
 ) -> io::Result<String> {
     let deadline = Instant::now() + timeout;
-    let mut socket = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        timeout.min(Duration::from_millis(350)),
-    )?;
+    let mut socket = connect_loopback(port, timeout)?;
     socket.set_write_timeout(Some(remaining(deadline)?))?;
     let body = value.map(Value::to_string).unwrap_or_default();
     write!(socket, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
@@ -840,6 +900,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn confirms_transient_probe_timeouts_only_once() {
+        let mut calls = 0;
+        let result = confirm_probe(|| {
+            calls += 1;
+            if calls == 1 { Err(io::ErrorKind::TimedOut.into()) } else { Ok(42) }
+        });
+        assert_eq!(result.unwrap(), 42);
+        for (kind, attempts) in [(io::ErrorKind::WouldBlock, 2), (io::ErrorKind::InvalidData, 1)] {
+            let mut calls = 0;
+            let error = confirm_probe::<()>(|| {
+                calls += 1;
+                Err(kind.into())
+            }).unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(calls, attempts);
+        }
+    }
+
+    #[test]
     fn pinned_kernel_checks_datapath_endpoints() {
         let Some(binary) = std::env::var_os("LEMONVPN_PINNED_KERNEL_TEST") else {
             return;
@@ -920,6 +999,45 @@ mod tests {
         let available = config["listeners"][0]["port"].as_u64().unwrap() as u16;
         core.probe_socks_listener(available, &password).unwrap();
         probe_dns(dns).unwrap();
+    }
+
+    #[test]
+    fn reload_preserves_controller_and_cancellation_skips_flush() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancelled = std::sync::Arc::new(AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let headers: Vec<_> = reader.by_ref().lines().map(Result::unwrap)
+                .take_while(|line| !line.is_empty()).collect();
+            assert_eq!(headers[0], "PUT /configs?force=true HTTP/1.1");
+            let size: usize = headers.iter().find_map(|s| s.strip_prefix("Content-Length: "))
+                .unwrap().parse().unwrap();
+            let mut body = vec![0; size];
+            reader.read_exact(&mut body).unwrap();
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let config: Value = serde_json::from_str(request["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(config["external-controller"], format!("127.0.0.1:{port}"));
+            assert_eq!(config["secret"], "fixture");
+            stop.store(true, Ordering::Release);
+            socket.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").unwrap();
+        });
+        let reload = TunReload {
+            port,
+            secret: "fixture".to_owned(),
+            config: serde_json::json!({}),
+        };
+        let result = reload.run(false, || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            Ok(())
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        server.join().unwrap();
     }
 
     #[test]

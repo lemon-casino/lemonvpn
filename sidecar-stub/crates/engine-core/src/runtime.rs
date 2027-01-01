@@ -89,6 +89,8 @@ impl Engine {
         crate::lan::start();
         crate::mcp::start();
         crate::desktop_proxy::start(address.port());
+        // Read the previous engine's intent before accepting a new switch request.
+        let resume_tun = tun::session::init();
         let shutdown = Shutdown::default();
         let mut tasks = vec![
             providers::start(shutdown.clone()),
@@ -151,6 +153,11 @@ impl Engine {
             Some(logs::fields(&[("address", &address.to_string())])),
         );
         crate::dns_server::start();
+        if resume_tun {
+            // The router and DNS forwarder must be ready before installing routes.
+            let shutdown = shutdown.clone();
+            tasks.push(thread::spawn(move || tun::session::resume(shutdown)));
+        }
         Ok(Self {
             address,
             shutdown,
@@ -201,7 +208,7 @@ impl Engine {
         crate::lan::shutdown();
         crate::dns_server::shutdown();
         crate::connections::close_all();
-        let result = tun::disable();
+        let result = tun::session::shutdown();
         crate::compat::shutdown();
         for task in self.tasks.drain(..) {
             let _ = task.join();

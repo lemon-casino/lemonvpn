@@ -7,7 +7,9 @@
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
+#[cfg(test)]
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,8 +20,9 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_PORT: u16 = 18080;
 
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 const READ_TIMEOUT: Duration = Duration::from_millis(500);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const RETRY_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Exit code the engine uses when it cannot bind its port; see
@@ -34,6 +37,9 @@ static JOURNAL: OnceLock<Option<lemonvpn_engine_platform::diagnostics::Journal>>
 const MAX_RESTARTS: u32 = 5;
 /// Require repeated failed local checks before recovering a live but hung child.
 const MAX_HEALTH_FAILURES: u32 = 3;
+// Three full probe budgets plus two 2s supervisor intervals. Fast failures
+// (e.g. connections reset under load) must not shorten this grace period.
+const SILENCE_GRACE: Duration = Duration::from_secs(10);
 
 /// An engine that stays up this long earns a fresh restart budget.
 const STABLE_PERIOD: Duration = Duration::from_secs(60);
@@ -56,6 +62,8 @@ pub struct Engine {
     status: Mutex<EngineStatus>,
     port: u16,
     desktop_proxy_secret: Option<String>,
+    // Non-secret. The same desktop's replacement engines share this ID.
+    desktop_session: Option<String>,
     /// Engine stderr plus the shell's supervision lines, shared with the
     /// reader thread and the log window.
     logs: Arc<Mutex<VecDeque<String>>>,
@@ -63,7 +71,7 @@ pub struct Engine {
     /// Set by `shutdown` so the supervisor does not fight an intentional stop.
     stopping: AtomicBool,
     restarts: Mutex<u32>,
-    health_failures: Mutex<u32>,
+    health_failures: Mutex<HealthFailures>,
     last_start: Mutex<Option<Instant>>,
     path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
@@ -98,11 +106,12 @@ impl Engine {
             child: Mutex::new(None),
             port,
             desktop_proxy_secret: lemonvpn_engine_platform::managed::random_secret().ok(),
+            desktop_session: lemonvpn_engine_platform::managed::random_secret().ok(),
             logs: Arc::new(Mutex::new(VecDeque::new())),
             started: Instant::now(),
             stopping: AtomicBool::new(false),
             restarts: Mutex::new(0),
-            health_failures: Mutex::new(0),
+            health_failures: Mutex::new(HealthFailures::default()),
             last_start: Mutex::new(None),
             path,
             data_dir,
@@ -115,6 +124,31 @@ impl Engine {
         };
         engine.spawn_once();
         engine
+    }
+
+    fn child_command(&self, path: &std::path::Path) -> Command {
+        let mut command = Command::new(path);
+        command.env("LEMONVPN_ENGINE_PORT", self.port.to_string());
+        command.env("LEMONVPN_PARENT_PID", std::process::id().to_string());
+        command.env_remove("LEMONVPN_DESKTOP_SESSION");
+        if let Some(session) = &self.desktop_session {
+            command.env("LEMONVPN_DESKTOP_SESSION", session);
+        }
+        command.env_remove("LEMONVPN_DESKTOP_PROXY_SECRET");
+        if let Some(secret) = &self.desktop_proxy_secret {
+            command.env("LEMONVPN_DESKTOP_PROXY_SECRET", secret);
+        }
+        if let Some(directory) = &self.data_dir {
+            command.env("LEMONVPN_DATA_DIR", directory);
+        }
+        if let Some(directory) = &self.resources {
+            command.env("LEMONVPN_RESOURCE_DIR", directory);
+        }
+        // Piped so the log window can show what the engine says; in a GUI
+        // build inherited stdio goes nowhere.
+        command.stderr(Stdio::piped());
+        suppress_console_window(&mut command);
+        command
     }
 
     /// Spawns the engine and waits for health. Used for the first start and
@@ -138,25 +172,7 @@ impl Engine {
 
         self.log(format!("启动引擎 {} (端口 {port})", path.display()));
 
-        let mut command = Command::new(&path);
-        command.env("LEMONVPN_ENGINE_PORT", port.to_string());
-        command.env("LEMONVPN_PARENT_PID", std::process::id().to_string());
-        command.env_remove("LEMONVPN_DESKTOP_PROXY_SECRET");
-        if let Some(secret) = &self.desktop_proxy_secret {
-            command.env("LEMONVPN_DESKTOP_PROXY_SECRET", secret);
-        }
-        if let Some(directory) = &self.data_dir {
-            command.env("LEMONVPN_DATA_DIR", directory);
-        }
-        if let Some(directory) = &self.resources {
-            command.env("LEMONVPN_RESOURCE_DIR", directory);
-        }
-        // Piped so the log window can show what the engine says; in a GUI
-        // build inherited stdio goes nowhere.
-        command.stderr(Stdio::piped());
-        suppress_console_window(&mut command);
-
-        match command.spawn() {
+        match self.child_command(path).spawn() {
             Ok(mut child) => {
                 if let Some(stderr) = child.stderr.take() {
                     let logs = Arc::clone(&self.logs);
@@ -225,7 +241,7 @@ impl Engine {
                 };
                 self.log(&status.detail);
                 if status.state == "running" {
-                    *self.health_failures.lock().unwrap() = 0;
+                    *self.health_failures.lock().unwrap() = HealthFailures::default();
                     *self.last_start.lock().unwrap() = Some(Instant::now());
                     self.owned_datapath.store(true, Ordering::SeqCst);
                     *self.child.lock().unwrap() = Some(child);
@@ -259,9 +275,19 @@ impl Engine {
         match self.child_state() {
             ChildState::Running => {
                 let pid = self.child.lock().unwrap().as_ref().map(Child::id);
-                let health = pid.map(|pid| probe(self.port, pid)).unwrap_or(Probe::Silent);
+                let started = Instant::now();
+                let health = pid
+                    .map(|pid| probe_until(self.port, pid, started + PROBE_TIMEOUT, &self.stopping))
+                    .unwrap_or(Probe::Silent);
+                if self.stopping.load(Ordering::SeqCst) {
+                    return false;
+                }
+                let (recover, failures) = {
+                    let mut streak = self.health_failures.lock().unwrap();
+                    let recover = streak.record(&health, started, Instant::now());
+                    (recover, streak.count)
+                };
                 if matches!(health, Probe::Ready) {
-                    *self.health_failures.lock().unwrap() = 0;
                     if let Some(started) = *self.last_start.lock().unwrap() {
                         if started.elapsed() >= STABLE_PERIOD {
                             *self.restarts.lock().unwrap() = 0;
@@ -269,13 +295,15 @@ impl Engine {
                     }
                     return false;
                 }
-                let failures = {
-                    let mut count = self.health_failures.lock().unwrap();
-                    *count += 1;
-                    *count
-                };
-                if failures < MAX_HEALTH_FAILURES {
-                    self.log(format!("本机引擎健康检查失败 {failures}/{MAX_HEALTH_FAILURES}"));
+                if !recover {
+                    let reason = if health == Probe::Foreign {
+                        "响应身份不匹配"
+                    } else {
+                        "未收到完整响应"
+                    };
+                    self.log(format!(
+                        "本机引擎健康检查失败，已连续 {failures} 次（{reason}）"
+                    ));
                     return false;
                 }
                 // Kill only the child we spawned. A different process answering
@@ -404,7 +432,7 @@ impl Engine {
         let method = if port.is_some() { "PUT" } else { "GET" };
         let body = port.map(|port| port.to_string()).unwrap_or_default();
         let result = (|| -> std::io::Result<String> {
-            let mut stream = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT)?;
+            let mut stream = lemonvpn_engine_platform::managed::connect_loopback(self.port, CONNECT_TIMEOUT)?;
             stream.set_read_timeout(Some(Duration::from_secs(90)))?;
             stream.set_write_timeout(Some(Duration::from_secs(3)))?;
             write!(stream,
@@ -584,6 +612,25 @@ enum Probe {
     Silent,
 }
 
+#[derive(Default)]
+struct HealthFailures {
+    count: u32,
+    since: Option<Instant>,
+}
+
+impl HealthFailures {
+    fn record(&mut self, probe: &Probe, started: Instant, now: Instant) -> bool {
+        if *probe == Probe::Ready {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert(started);
+        self.count = self.count.saturating_add(1);
+        self.count >= MAX_HEALTH_FAILURES
+            && (*probe == Probe::Foreign || now.duration_since(since) >= SILENCE_GRACE)
+    }
+}
+
 fn wait_for_health(
     port: u16,
     child: &mut Child,
@@ -606,13 +653,22 @@ fn wait_for_health(
             Err(_) => return Err(HealthFailure::ChildExited(None)),
         }
 
-        match probe(port, pid) {
+        let result = probe_until(
+            port,
+            pid,
+            deadline.min(Instant::now() + PROBE_TIMEOUT),
+            stopping,
+        );
+        if stopping.load(Ordering::SeqCst) {
+            return Err(HealthFailure::Cancelled);
+        }
+        match result {
             Probe::Ready => return Ok(()),
             Probe::Foreign => return Err(HealthFailure::PortInUse),
             Probe::Silent => {}
         }
 
-        std::thread::sleep(RETRY_INTERVAL);
+        std::thread::sleep(RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
     }
 
     Err(HealthFailure::TimedOut)
@@ -621,60 +677,82 @@ fn wait_for_health(
 /// Only a listener that names itself as `lemonvpn-{pid}` for the child we just
 /// spawned is adopted: a bare `200` could come from any process that won the
 /// port first, which is exactly the silent failure this check exists to catch.
-fn probe(port: u16, pid: u32) -> Probe {
-    let address = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, CONNECT_TIMEOUT) else {
+fn probe_until(port: u16, pid: u32, deadline: Instant, stopping: &AtomicBool) -> Probe {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if stopping.load(Ordering::SeqCst) || remaining.is_zero() {
+        return Probe::Silent;
+    }
+    let Ok(mut stream) = lemonvpn_engine_platform::managed::connect_loopback(port, CONNECT_TIMEOUT.min(remaining))
+    else {
         return Probe::Silent;
     };
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
-
-    if stream
-        .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-        .is_err()
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero()
+        || stream
+            .set_write_timeout(Some(READ_TIMEOUT.min(remaining)))
+            .is_err()
+        || stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .is_err()
     {
         return Probe::Silent;
     }
 
-    let mut response = Vec::new();
-    let mut chunk = [0u8; 512];
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut eof = false;
-    while response.len() < 4096 {
+    let mut response = [0u8; 4096];
+    let mut used = 0;
+    while used < response.len() && !stopping.load(Ordering::SeqCst) {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() { break; }
-        let _ = stream.set_read_timeout(Some(READ_TIMEOUT.min(remaining)));
-        match stream.read(&mut chunk) {
-            Ok(0) => { eof = true; break; }
-            Ok(read) => response.extend_from_slice(&chunk[..read]),
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+        if remaining.is_zero()
+            || stream
+                .set_read_timeout(Some(READ_TIMEOUT.min(remaining)))
+                .is_err()
+        {
+            break;
+        }
+        match stream.read(&mut response[used..]) {
+            Ok(0) => return probe_response(&response[..used], pid, true).unwrap_or(Probe::Silent),
+            Ok(read) => {
+                used += read;
+                if let Some(result) = probe_response(&response[..used], pid, false) {
+                    return result;
+                }
+            }
+            // A read timeout is only a cancellation checkpoint. Neither a
+            // timeout nor a partial response resets the overall budget.
+            Err(err) => match err.kind() {
+                std::io::ErrorKind::Interrupted
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::WouldBlock => continue,
+                _ => break,
+            },
         }
     }
-
-    if response.is_empty() {
-        return Probe::Silent;
-    }
-
-    let identity = format!(r#""instance":"lemonvpn-{pid}""#);
-    if response.starts_with(b"HTTP/1.1 200") && contains(&response, identity.as_bytes()) {
-        return Probe::Ready;
-    }
-    let complete = response.windows(4).position(|b| b == b"\r\n\r\n").is_some_and(|end| {
-        let head = String::from_utf8_lossy(&response[..end]);
-        head.lines().find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.eq_ignore_ascii_case("content-length")
-                .then(|| value.trim().parse::<usize>().ok()).flatten()
-        }).is_some_and(|length| length <= response.len() - end - 4)
-    });
-    if eof || complete { Probe::Foreign } else { Probe::Silent }
+    Probe::Silent
 }
 
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack
-        .windows(needle.len())
-        .any(|window| window == needle)
+// Never accept an identity from a header or a truncated response, nor mistake
+// a slow partial body for a complete response from a foreign process.
+fn probe_response(response: &[u8], pid: u32, eof: bool) -> Option<Probe> {
+    let end = response.windows(4).position(|b| b == b"\r\n\r\n")?;
+    let head = String::from_utf8_lossy(&response[..end]);
+    let body = &response[end + 4..];
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-length")
+            .then(|| value.trim())
+    });
+    let body = match length {
+        Some(len) => body.get(..len.parse::<usize>().ok()?)?,
+        None if eof => body,
+        None => return None,
+    };
+    let mut status = head.lines().next()?.split_whitespace();
+    let ours = status.next() == Some("HTTP/1.1")
+        && status.next() == Some("200")
+        && serde_json::from_slice::<serde_json::Value>(body).is_ok_and(|value| {
+            value["instance"] == format!("lemonvpn-{pid}") && value["pid"] == pid
+        });
+    Some(if ours { Probe::Ready } else { Probe::Foreign })
 }
 
 #[cfg(unix)]
@@ -724,6 +802,40 @@ fn suppress_console_window(_command: &mut Command) {}
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    fn probe(port: u16, pid: u32) -> Probe {
+        probe_until(
+            port,
+            pid,
+            Instant::now() + PROBE_TIMEOUT,
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn replacement_commands_share_only_the_current_desktop_session() {
+        let session_env = |engine: &Engine| {
+            engine
+                .child_command(std::path::Path::new("unused"))
+                .get_envs()
+                .find(|(key, _)| *key == "LEMONVPN_DESKTOP_SESSION")
+                .expect("session must be explicitly set or removed")
+                .1
+                .map(|v| v.to_str().unwrap().to_owned())
+        };
+        let mut engine = Engine::start_at(0, None, None);
+        let session = session_env(&engine).unwrap();
+        assert_eq!(session.len(), 64);
+        assert!(session.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(Some(&session), engine.desktop_proxy_secret.as_ref());
+        assert_eq!(session_env(&engine).as_ref(), Some(&session));
+        assert_ne!(
+            session_env(&Engine::start_at(0, None, None)).as_ref(),
+            Some(&session)
+        );
+        engine.desktop_session = None;
+        assert_eq!(session_env(&engine), None);
+    }
 
     #[cfg(windows)]
     fn sidecar() -> PathBuf {
@@ -792,14 +904,23 @@ mod tests {
 
         let foreign = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = foreign.local_addr().unwrap().port();
+        let (release, held) = std::sync::mpsc::channel::<()>();
         let foreign_server = std::thread::spawn(move || {
             if let Ok((mut socket, _)) = foreign.accept() {
+                // Consume the request before closing to avoid a Windows TCP
+                // reset. Keep the listener bound until the spawn has resolved.
+                let mut request = [0u8; 256];
+                let _ = socket.read(&mut request);
                 let _ = socket.write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
                 );
+                let _ = held.recv_timeout(HEALTH_TIMEOUT);
             }
         });
-        let engine = Engine::start_at(port, Some(sidecar()), None);
+        let directory =
+            std::env::temp_dir().join(format!("lemonvpn-foreign-port-{}", std::process::id()));
+        let engine = Engine::start_at(port, Some(sidecar()), Some(directory));
+        drop(release);
         assert_eq!(engine.status().state, "port_in_use");
         assert!(!engine.owned_datapath());
         assert!(engine.child.lock().unwrap().is_none());
@@ -837,27 +958,125 @@ mod tests {
         drop(occupying_listener);
     }
 
-    /// Serves one canned HTTP response, then closes.
-    fn serve_once(response: &'static str) -> u16 {
+    fn serve_with(handler: impl FnOnce(TcpStream) + Send + 'static) -> u16 {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("绑定测试端口");
         let port = listener.local_addr().expect("读取端口").port();
         std::thread::spawn(move || {
             if let Ok((mut socket, _)) = listener.accept() {
                 let mut request = [0u8; 256];
                 let _ = socket.read(&mut request);
-                let _ = socket.write_all(response.as_bytes());
+                handler(socket);
             }
         });
         port
     }
 
+    fn serve_once(response: &'static str) -> u16 {
+        serve_with(move |mut socket| {
+            let _ = socket.write_all(response.as_bytes());
+        })
+    }
+
+    const HEALTH_RESPONSE: &str =
+        "HTTP/1.1 200 OK\r\nContent-Length: 53\r\nConnection: close\r\n\r\n\
+        {\"status\":\"ok\",\"instance\":\"lemonvpn-4242\",\"pid\":4242}";
+
     #[test]
     fn probe_accepts_its_own_identity() {
-        let port = serve_once(
-            "HTTP/1.1 200 OK\r\nContent-Length: 53\r\nConnection: close\r\n\r\n\
-             {\"status\":\"ok\",\"instance\":\"lemonvpn-4242\",\"pid\":4242}",
-        );
+        let port = serve_once(HEALTH_RESPONSE);
         assert_eq!(probe(port, 4242), Probe::Ready);
+    }
+
+    #[test]
+    fn probe_waits_across_read_timeouts_but_not_for_eof() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let delay = READ_TIMEOUT + Duration::from_millis(200);
+        let port = serve_with(move |mut socket| {
+            let (first, last) = HEALTH_RESPONSE.split_at(HEALTH_RESPONSE.len() - 10);
+            let _ = socket.write_all(first.as_bytes());
+            std::thread::sleep(delay);
+            let _ = socket.write_all(last.as_bytes());
+            let _ = held.recv_timeout(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        assert_eq!(probe(port, 4242), Probe::Ready);
+        let elapsed = started.elapsed();
+        drop(release);
+        assert!(elapsed >= delay && elapsed < PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn slow_bytes_do_not_extend_the_probe_deadline() {
+        let port = serve_with(move |mut socket| {
+            for byte in HEALTH_RESPONSE.bytes().take(15) {
+                if socket.write_all(&[byte]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(600);
+        assert_eq!(
+            probe_until(port, 4242, deadline, &AtomicBool::new(false)),
+            Probe::Silent
+        );
+        assert!(Instant::now() >= deadline && started.elapsed() < Duration::from_millis(1200));
+    }
+
+    #[test]
+    fn incomplete_response_is_silent_even_if_it_contains_the_instance() {
+        let partial = &HEALTH_RESPONSE[..HEALTH_RESPONSE.len() - 2];
+        assert_eq!(probe(serve_once(partial), 4242), Probe::Silent);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let port = serve_with(move |mut socket| {
+            let _ = socket.write_all(partial.as_bytes());
+            let _ = held.recv_timeout(Duration::from_secs(4));
+        });
+        let started = Instant::now();
+        assert_eq!(probe(port, 4242), Probe::Silent);
+        let elapsed = started.elapsed();
+        drop(release);
+        assert!(elapsed >= PROBE_TIMEOUT && elapsed < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn probe_cancels_a_stalled_read_before_the_full_deadline() {
+        let stopping = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stopping);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let port = serve_with(move |_socket| {
+            flag.store(true, Ordering::SeqCst);
+            let _ = held.recv_timeout(Duration::from_secs(3));
+        });
+        let started = Instant::now();
+        assert_eq!(
+            probe_until(port, 4242, started + PROBE_TIMEOUT, &stopping),
+            Probe::Silent
+        );
+        drop(release);
+        assert!(stopping.load(Ordering::SeqCst));
+        assert!(started.elapsed() < PROBE_TIMEOUT);
+    }
+
+    #[test]
+    fn recovery_requires_consecutive_failures_and_a_bounded_silence() {
+        let mut streak = HealthFailures::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        for t in [0, 2, 4, 6, 8] {
+            assert!(!streak.record(&Probe::Silent, at(t), at(t)));
+        }
+        assert!(streak.record(&Probe::Silent, at(10), at(10)));
+        assert!(!streak.record(&Probe::Ready, at(11), at(11)));
+        assert_eq!(streak.count, 0);
+        assert!(!streak.record(&Probe::Silent, at(12), at(14)));
+        assert!(!streak.record(&Probe::Silent, at(16), at(18)));
+        assert!(streak.record(&Probe::Silent, at(20), at(22)));
+        assert!(!streak.record(&Probe::Ready, at(23), at(23)));
+        assert!(!streak.record(&Probe::Foreign, at(24), at(24)));
+        assert!(!streak.record(&Probe::Foreign, at(26), at(26)));
+        assert!(streak.record(&Probe::Foreign, at(28), at(28)));
     }
 
     #[test]
@@ -867,6 +1086,11 @@ mod tests {
              {\"status\":\"ok\",\"instance\":\"lemonvpn-1111\",\"pid\":1111}",
         );
         assert_eq!(probe(port, 4242), Probe::Foreign);
+        let mismatch = HEALTH_RESPONSE.replace("\"pid\":4242", "\"pid\":1111");
+        assert_eq!(
+            probe_response(mismatch.as_bytes(), 4242, false),
+            Some(Probe::Foreign)
+        );
     }
 
     #[test]

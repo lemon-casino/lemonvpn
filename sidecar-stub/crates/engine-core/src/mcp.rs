@@ -1962,7 +1962,7 @@ fn execute_tool(name: &str, args: &Value, allow_writes: bool) -> Value {
                     let Some(enabled) = args.get("enabled").and_then(Value::as_bool) else {
                         return tool_err("`set_tun` 需要布尔字段 `enabled`");
                     };
-                    if !crate::tun::supported() {
+                    if enabled && !crate::tun::supported() {
                         return tool_err("当前平台或容器未提供 TUN 适配器支持");
                     }
                     if !enabled && std::env::var("LEMONVPN_DOCKER_TUN_REQUIRED").as_deref() == Ok("1") {
@@ -1970,10 +1970,8 @@ fn execute_tool(name: &str, args: &Value, allow_writes: bool) -> Value {
                     }
                     let res = if enabled {
                         crate::tun::enable()
-                    } else if crate::tun::active() {
-                        crate::tun::disable()
                     } else {
-                        Ok(())
+                        crate::tun::disable()
                     };
                     match res {
                         Ok(()) => tool_ok(parse_json_or_raw(&crate::tun::status_json())),

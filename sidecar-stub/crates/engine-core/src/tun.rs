@@ -1,4 +1,6 @@
 //! Platform-independent IPv4 TCP / DNS packet stack and TUN lifecycle.
+pub(crate) mod session;
+pub(crate) use session::{disable, enable};
 use crate::platform::{self, TunConfig, TunSession};
 use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Checksum, Device, DeviceCapabilities, Medium, RxToken, TxToken};
@@ -688,7 +690,11 @@ struct TunState {
 static TUN: Mutex<Option<TunState>> = Mutex::new(None);
 
 pub(crate) fn active() -> bool {
-    crate::compat::tun_active() || TUN.lock().unwrap().is_some()
+    !session::pending() && (crate::compat::tun_active() || TUN.lock().unwrap().is_some())
+}
+
+pub(crate) fn controllable() -> bool {
+    session::pending() || supported()
 }
 
 pub(crate) fn supported() -> bool {
@@ -700,7 +706,7 @@ pub(crate) fn supported() -> bool {
     platform::current().tun_supported()
 }
 
-pub(crate) fn enable() -> io::Result<()> {
+fn start_capture() -> io::Result<()> {
     if !supported() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -742,7 +748,7 @@ pub(crate) fn enable_with_config(config: TunConfig) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn disable() -> io::Result<()> {
+fn stop_capture() -> io::Result<()> {
     crate::compat::disable_tun()?;
     // Serialize disable with enable until routes and the physical binding are
     // gone. Otherwise an old session could tear down a newly enabled one.
@@ -757,8 +763,14 @@ pub(crate) fn disable() -> io::Result<()> {
 }
 
 pub(crate) fn status_json() -> String {
+    // A new kernel can take seconds to start. Do not block the UI or tray
+    // behind the adapter lock, even if the host is temporarily unavailable.
+    if session::pending() {
+        return serde_json::json!({"enabled":false, "supported":true, "desired":true,
+            "recovering":"引擎已重启，正在恢复 TUN"}).to_string();
+    }
     if !supported() {
-        return r#"{"enabled":false,"supported":false}"#.to_owned();
+        return r#"{"enabled":false,"supported":false,"desired":false}"#.to_owned();
     }
     if crate::compat::available() {
         let ipv4 = crate::dns_settings::current().map(|settings|
@@ -766,12 +778,10 @@ pub(crate) fn status_json() -> String {
         ).unwrap_or_else(|_|"198.18.0.1".to_owned());
         let ipv6=crate::dns_settings::current().is_ok_and(|settings|settings.ipv6_enabled);
         let address=if ipv6{format!("{ipv4} / fdfe:dcba:9876::1")}else{ipv4};
-        return serde_json::json!({"enabled":crate::compat::tun_active(),"supported":true,"adapter":"LemonVPN",
+        let (enabled, desired, recovery) = crate::compat::tun_status();
+        return serde_json::json!({"enabled":enabled,"desired":desired,"supported":true,"adapter":"LemonVPN",
             "address":address,"udp":"full","ipv6":ipv6,"backend":"mihomo",
-            "recovering":crate::compat::tun_recovery()}).to_string();
-    }
-    if !supported() {
-        return r#"{"enabled":false,"supported":false}"#.to_owned();
+            "recovering":recovery}).to_string();
     }
     let guard = TUN.lock().unwrap();
     let defaults = TunConfig::default();
@@ -780,7 +790,8 @@ pub(crate) fn status_json() -> String {
         .map(|state| &state.config)
         .unwrap_or(&defaults);
     format!(
-        r#"{{"enabled":{},"supported":true,"adapter":"{}","address":"{}","host_address":"{}","udp":"dns_only"}}"#,
+        r#"{{"enabled":{},"desired":{},"supported":true,"adapter":"{}","address":"{}","host_address":"{}","udp":"dns_only"}}"#,
+        guard.is_some(),
         guard.is_some(),
         crate::json::escape(&config.name),
         config.stack_address,

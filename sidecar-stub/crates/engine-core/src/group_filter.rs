@@ -42,6 +42,53 @@ impl Matcher {
     }
 }
 
+/// A group's exclusion applies after all its inclusion lines are combined.
+pub(crate) struct NodeExclusions(Vec<Matcher>);
+
+impl NodeExclusions {
+    pub(crate) fn parse(value: &str) -> Result<Self, String> {
+        let (call, args) = value.split_once('(').ok_or_else(invalid_exclusion)?;
+        let args = args.strip_suffix(')').ok_or_else(invalid_exclusion)?;
+        if call.trim() != "name" {
+            return Err(invalid_exclusion());
+        }
+        let matchers = split_top(args, ",")?
+            .into_iter()
+            .map(|arg| {
+                if arg.starts_with("regex:") {
+                    return Err(invalid_exclusion());
+                }
+                Matcher::parse(arg)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self(matchers))
+    }
+
+    pub(crate) fn matches(&self, name: &str) -> bool {
+        self.0.iter().any(|matcher| matcher.matches(name))
+    }
+
+    pub(crate) fn exact_names(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().filter_map(|matcher| match matcher {
+            Matcher::Exact(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn remove_nodes(&self, members: &mut Vec<String>, nodes: &[Node]) {
+        let excluded: HashSet<&str> = nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .filter(|name| !matches!(*name, "direct" | "block") && self.matches(name))
+            .collect();
+        members.retain(|name| !excluded.contains(name.as_str()));
+    }
+}
+
+fn invalid_exclusion() -> String {
+    "策略组 exclude 只支持 name(完整节点名, keyword: '名称关键词')".to_owned()
+}
+
 pub(crate) fn evaluate(
     filter: &str,
     groups: &[Group],
