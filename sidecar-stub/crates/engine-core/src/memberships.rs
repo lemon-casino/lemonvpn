@@ -195,7 +195,7 @@ fn apply_updates(
             .into_iter()
             .find(|raw| raw.name == group.name)
             .ok_or_else(|| conflict("策略组已变更"))?;
-        let mut members = resolve_members(&raw.filters, &resolved, &config.nodes)?;
+        let mut members = resolve_members(&raw, &resolved, &config.nodes)?;
         let add = edits
             .iter()
             .filter(|edit| edit.wanted.contains(&group.name) && !members.contains(&edit.name))
@@ -210,6 +210,13 @@ fn apply_updates(
             .map(|edit| edit.name.clone())
             .collect::<Vec<_>>();
         if !add.is_empty() || !remove.is_empty() {
+            if raw.exclude.as_ref().is_some_and(|exclude| {
+                add.iter().any(|name| exclude.matches(name))
+            }) {
+                return Err(conflict(
+                    "目标策略组的排除规则匹配所选节点，请先在组设置中调整排除规则",
+                ));
+            }
             sources[owner].1 = rewrite_memberships(&sources[owner].1, &raw, &add, &remove)?;
             if sources[owner].1.len() > MAX_BYTES {
                 return Err(write_error(
@@ -223,7 +230,7 @@ fn apply_updates(
                 .into_iter()
                 .find(|raw| raw.name == group.name)
                 .ok_or_else(|| conflict("策略组编辑失败"))?;
-            members = resolve_members(&edited.filters, &resolved, &config.nodes)?;
+            members = resolve_members(&edited, &resolved, &config.nodes)?;
         }
         let mut next = group.clone();
         next.members = members;
@@ -375,15 +382,16 @@ fn apply_updates(
 }
 
 fn resolve_members(
-    filters: &[String],
+    group: &RawGroup,
     groups: &[Group],
     nodes: &[Node],
 ) -> Result<Vec<String>, SourceWriteError> {
-    if filters.is_empty() {
-        return Ok(nodes.iter().map(|node| node.name.clone()).collect());
-    }
-    let mut members = Vec::new();
-    for filter in filters {
+    let mut members = if group.filters.is_empty() {
+        nodes.iter().map(|node| node.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    for filter in &group.filters {
         for member in crate::group_filter::evaluate(filter, groups, nodes)
             .map_err(|message| write_error(422, "invalid_config", message))?
         {
@@ -391,6 +399,9 @@ fn resolve_members(
                 members.push(member);
             }
         }
+    }
+    if let Some(exclude) = &group.exclude {
+        exclude.remove_nodes(&mut members, nodes);
     }
     Ok(members)
 }
@@ -559,4 +570,44 @@ fn rewrite_memberships(
         result.push_str(eol);
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn membership_edits_preserve_group_exclusions() {
+        let source = r#"
+node {
+  us-keep: 'socks5://10.0.0.1:1080'
+  us-skip: 'socks5://10.0.0.2:1080'
+  de-keep: 'socks5://10.0.0.3:1080'
+}
+group {
+  proxy {
+    filter: name(keyword: 'us-')
+    exclude: name(keyword: 'skip') # keep this line
+    policy: select
+  }
+}
+"#;
+        let parsed = parse(source);
+        let raw = &parsed.groups[0];
+        let members = resolve_members(raw, &[], &parsed.nodes)
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(members, ["us-keep"]);
+        let edited = rewrite_memberships(
+            source,
+            raw,
+            &["de-keep".to_owned()],
+            &["us-keep".to_owned()],
+        )
+        .unwrap_or_else(|err| panic!("{}", err.message));
+        assert!(edited.contains("exclude: name(keyword: 'skip') # keep this line"));
+        let edited = parse(&edited);
+        let members = resolve_members(&edited.groups[0], &[], &edited.nodes)
+            .unwrap_or_else(|err| panic!("{}", err.message));
+        assert_eq!(members, ["de-keep"]);
+    }
 }

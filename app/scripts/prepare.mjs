@@ -37,6 +37,9 @@ import {prepareRequests} from './prepare-requests.mjs';
 import {prepareLanDirect} from './prepare-lan-direct.mjs';
 import {prepareChartPolish} from './prepare-chart-polish.mjs';
 import {prepareDesktopProxyPort} from './prepare-desktop-proxy-port.mjs';
+import {prepareTunRecovery, tunRecoveryApplied} from './prepare-tun-recovery.mjs';
+import {prepareDesktopChecks} from './prepare-desktop-checks.mjs';
+import {prepareGroupExclusions} from './prepare-group-exclusions.mjs';
 
 /** Sidecar binary name, without the target triple Tauri appends. */
 const SIDECAR = 'lemonvpn-engine-stub';
@@ -162,7 +165,13 @@ function prepareFrontend(pnpm) {
   prepareRequests(doonaDir);
   prepareLanDirect(doonaDir);
   prepareChartPolish(doonaDir);
-  prepareDesktopProxyPort(doonaDir);
+  // The recovery layer changes the desktop proxy patch's overview context.
+  if (!tunRecoveryApplied(doonaDir)) {
+    prepareDesktopProxyPort(doonaDir);
+    prepareTunRecovery(doonaDir);
+  }
+  prepareDesktopChecks(doonaDir);
+  prepareGroupExclusions(doonaDir);
   if (!existsSync(join(doonaDir, 'node_modules'))) {
     throw new Error(`${doonaDir} 尚未安装依赖:先运行 pnpm --dir doona install`);
   }
@@ -257,10 +266,11 @@ async function prepareSidecar(cargo) {
 }
 
 try {
-  const pnpm = tool('pnpm');
-  const cargo = tool('cargo');
-  if (!process.argv.includes('--engine-only')) prepareFrontend(pnpm);
-  await prepareSidecar(cargo);
+  const engineOnly = process.argv.includes('--engine-only');
+  const frontendOnly = process.argv.includes('--frontend-only');
+  if (engineOnly && frontendOnly) throw new Error('不能同时指定 --engine-only 和 --frontend-only');
+  if (!engineOnly) prepareFrontend(tool('pnpm'));
+  if (!frontendOnly) await prepareSidecar(tool('cargo'));
   console.log('[prepare] 完成');
 } catch (err) {
   console.error(`[prepare] 失败:${err.message}`);

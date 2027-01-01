@@ -1,0 +1,33 @@
+diff --git a/src/api/model.ts b/src/api/model.ts
+--- a/src/api/model.ts
++++ b/src/api/model.ts
+@@ -26,5 +26,10 @@
+ export type DatapathDetail = components['parameters']['Detail'];
+ export type RuntimeMemory = Schema['RuntimeMemory'];
+-export type Node = Schema['Node'];
++// LemonVPN node metadata is optional on backends using the upstream schema.
++export type Node = Schema['Node'] & {
++  tls_fingerprint?: string | null;
++  tls_fingerprint_label?: string | null;
++  tls_alpn?: string[] | null;
++};
+ export type NodeList = Schema['NodeList'];
+ export type HealthObservation = Schema['HealthObservation'];
+diff --git a/src/features/overview/desktopView.test.ts b/src/features/overview/desktopView.test.ts
+--- a/src/features/overview/desktopView.test.ts
++++ b/src/features/overview/desktopView.test.ts
+@@ -19,6 +19,12 @@
+   const fields = desktopMemoryFields(status, t, 'en');
+   const labels = fields.map(item => (Array.isArray(item) ? item[0] : item.label));
+-  expect(labels).toEqual(['Engine resident memory', 'Peak resident memory', 'Private committed memory', 'System physical memory', 'System memory usage']);
+-  expect(fields[2]).toEqual(['Private committed memory', '0 B']);
++  expect(labels).toEqual([
++    'Backend process resident memory',
++    'Backend process peak memory',
++    'Backend process private memory',
++    'System physical memory',
++    'System memory usage'
++  ]);
++  expect(fields[2]).toEqual(['Backend process private memory', '0 B']);
+   expect(fields.at(-1)).toMatchObject({value: '50%', meter: {value: 50}});
+   expect(JSON.stringify(fields)).not.toMatch(/cgroup|OOM/);

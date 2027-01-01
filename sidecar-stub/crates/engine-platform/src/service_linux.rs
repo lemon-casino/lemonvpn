@@ -5,11 +5,12 @@
 //!
 //! Only SO_BINDTODEVICE sockets bypass capture via per-interface rules.
 //! Ordinary same-user browser sockets remain captured.
+use crate::{service_socket, service_unix};
 use serde_json::{json, Value};
 use std::os::unix::net::UnixStream;
 use std::{
     fs,
-    io::{self, Read, Write},
+    io,
     os::unix::{fs::PermissionsExt, io::AsRawFd, net::UnixListener},
     path::{Path, PathBuf},
     sync::{
@@ -23,21 +24,7 @@ use std::{
 const SOCKET: &str = "/run/lemonvpn-tun.sock";
 const SERVICE_DIR: &str = "/var/lib/lemonvpn/Service";
 static STOP: AtomicBool = AtomicBool::new(false);
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-struct Session {
-    pid: u32,
-    process: Option<crate::managed::CoreProcess>,
-    config: Value,
-    egress: Option<crate::egress::Egress>,
-    recovering: Option<String>,
-    next_health: Instant,
-    health_failures: u8,
-}
-impl Session {
-    fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
-        self.process.as_ref().ok_or_else(|| err("TUN 内核恢复中"))
-    }
-}
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -181,82 +168,11 @@ pub fn update_required() -> bool {
     required
 }
 
-/// Bounded reads/writes on the socket: timeouts only gate each chunk, the
-/// deadline decides when the whole transfer has failed.
-fn transfer(
-    stream: &mut UnixStream,
-    bytes: &mut [u8],
-    write: bool,
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "TUN 服务通信超时"));
-        }
-        let step = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(500));
-        stream.set_read_timeout(Some(step))?;
-        stream.set_write_timeout(Some(step))?;
-        let result = if write {
-            stream.write(&bytes[offset..])
-        } else {
-            stream.read(&mut bytes[offset..])
-        };
-        match result {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    if write {
-                        io::ErrorKind::WriteZero
-                    } else {
-                        io::ErrorKind::UnexpectedEof
-                    },
-                    if write {
-                        "TUN 服务写入未完成"
-                    } else {
-                        "TUN 服务响应提前结束"
-                    },
-                ))
-            }
-            Ok(n) => offset += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
-                ) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-fn send(stream: &mut UnixStream, value: &Value, deadline: Instant) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > 128 * 1024 {
-        return Err(err("服务消息过大"));
-    }
-    let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
-    frame.extend(bytes);
-    transfer(stream, &mut frame, true, deadline)
-}
-fn receive(stream: &mut UnixStream, deadline: Instant) -> io::Result<Value> {
-    let mut len = [0; 4];
-    transfer(stream, &mut len, false, deadline)?;
-    let length = u32::from_le_bytes(len) as usize;
-    if length > 128 * 1024 {
-        return Err(err("服务消息过大"));
-    }
-    let mut bytes = vec![0; length];
-    transfer(stream, &mut bytes, false, deadline)?;
-    serde_json::from_slice(&bytes).map_err(|_| err("服务消息无效"))
-}
-
 pub(crate) fn reachable()->bool {
     // A normal user may not read /proc/<root-pid>/exe (ptrace restrictions).
     // Kernel-authenticated socket credentials still identify the root broker.
-    UnixStream::connect(SOCKET).is_ok_and(|stream|peer_credentials(&stream).is_ok_and(|peer|peer.uid==0))
+    service_socket::try_connect(SOCKET, Instant::now() + Duration::from_millis(100))
+        .is_ok_and(|stream| peer_credentials(&stream).is_ok_and(|peer| peer.uid == 0))
 }
 pub fn needs_start()->bool {installed() && !crate::linux_service_manager::running()}
 
@@ -269,35 +185,12 @@ pub fn request(value: &Value) -> io::Result<Value> {
             "TUN 服务需要更新，请在 TUN 模式内点击修复服务并完成管理员授权",
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(18);
-    let mut stream = loop {
-        match UnixStream::connect(SOCKET) {
-            Ok(stream) => break stream,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-                ) && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(30))
-            }
-            Err(e) => return Err(e),
-        }
-    };
+    let deadline = service_socket::request_deadline(value);
+    let mut stream = service_socket::connect(SOCKET, deadline)?;
     if peer_credentials(&stream)?.uid!=0 {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied,"TUN 服务端身份异常"));
     }
-    send(&mut stream, value, deadline)?;
-    let response = receive(&mut stream, deadline)?;
-    let mut ack = [1];
-    let _ = transfer(&mut stream, &mut ack, true, deadline);
-    if response.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(err(response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("TUN 服务请求失败")));
-    }
-    Ok(response)
+    service_socket::exchange(&mut stream, value, deadline)
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -313,134 +206,8 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
         return Err(err("当前用户无权使用此服务"));
     }
     let pid = u32::try_from(credentials.pid).map_err(|_| err("无法识别引擎进程"))?;
-    let value = receive(stream, Instant::now() + Duration::from_secs(3));
-    let result = (|| {
-        let value = value?;
-        let mut session = SESSION.lock().unwrap();
-        if session.as_ref().is_some_and(|s| s.pid != pid) {
-            return Err(err("TUN 已由其他引擎使用"));
-        }
-        match value.get("action").and_then(Value::as_str).unwrap_or("") {
-            "start" => {
-                if let Some(session) = session.as_mut() {
-                    return if session.process.as_mut().is_some_and(|process| process.alive()) {
-                        Ok(json!({"ok":true,"enabled":true}))
-                    } else {
-                        Err(err("TUN 内核恢复中"))
-                    };
-                }
-                if let Some(reason) = crate::egress::foreign_tun()? {
-                    return Err(err(reason));
-                }
-                if Path::new("/sys/class/net/LemonVPN").exists() {
-                    return Err(err("上一个 TUN 内核尚未退出，请稍后重试"));
-                }
-                crate::egress::cleanup_stale()?;
-                crate::egress::capture_slots_available()?;
-                let port = value
-                    .get("router_port")
-                    .and_then(Value::as_u64)
-                    .filter(|p| *p >= 1024 && *p <= 65535)
-                    .ok_or_else(|| err("无效引擎端口"))? as u16;
-                let password = value
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| err("缺少桥接凭证"))?;
-                let dns_port = value
-                    .get("dns_port")
-                    .and_then(Value::as_u64)
-                    .filter(|p| *p >= 1024 && *p <= 65535)
-                    .ok_or_else(|| err("无效 DNS 端口"))? as u16;
-                let mut config = crate::tun_bridge::configuration(port, dns_port, password)?;
-                crate::dns_settings::DnsSettings::from_request(&value)?.apply(&mut config);
-                crate::tun_bridge::apply_processes(
-                    &mut config,
-                    &crate::tun_bridge::process_list(&value)?,
-                )?;
-                // RAII also rolls back when secret generation/core startup fails.
-                let egress = crate::egress::Egress::new()?;
-                let binary = std::env::current_exe()?
-                    .parent()
-                    .ok_or_else(|| err("无效服务目录"))?
-                    .join(crate::managed::CORE_BINARY_NAME);
-                let directory = binary
-                    .parent()
-                    .ok_or_else(|| err("无效服务目录"))?
-                    .join("runtime");
-                let process = crate::tun_bridge::start_tun_core(&binary, directory, &mut config)?;
-                *session = Some(Session {
-                    pid,
-                    process: Some(process),
-                    config,
-                    egress: Some(egress),
-                    recovering: None,
-                    next_health: Instant::now() + Duration::from_secs(2),
-                    health_failures: 0,
-                });
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "dns_artifact_begin" | "dns_artifact_part" | "dns_artifact_commit" => crate::dns_artifact::handle(&value).unwrap(),
-            "dns_settings" => {
-                let settings = crate::dns_settings::DnsSettings::from_request(&value)?;
-                let session = session.as_mut().ok_or_else(||err("TUN 未运行"))?;
-                let mut next = session.config.clone();
-                settings.apply(&mut next);
-                crate::dns_settings::hot_apply(session.process()?,&session.config,&next)?;
-                session.config = next;
-                Ok(json!({"ok":true,"enabled":true,"dns_settings_version":3,"dns_settings_sha256":crate::dns_artifact::settings_digest(&settings)?}))
-            }
-            "process_rules" => {
-                let names = crate::tun_bridge::process_list(&value)?;
-                let session = session.as_mut().ok_or_else(|| err("TUN 未运行"))?;
-                let mut next = session.config.clone();
-                crate::tun_bridge::apply_processes(&mut next, &names)?;
-                session.process()?.configure(next.clone())?;
-                session.config = next;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "flush_fakeip" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?.request("POST", "/cache/fakeip/flush", None)?;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "connections" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                let raw = session.process()?.request("GET", "/connections", None)?;
-                Ok(crate::tun_bridge::compact_connections_response(&raw))
-            }
-            "dns_endpoint" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?;
-                Ok(json!({"ok":true,"address":session.config["dns"]["listen"]}))
-            }
-            "flush_dns" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?.request("POST", "/cache/dns/flush", None)?;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "stop" => {
-                session.take();
-                crate::dns_artifact::clear();
-                Ok(json!({"ok":true,"enabled":false}))
-            }
-            "status" => {
-                if session.as_ref().is_some_and(|s| !process_alive(s.pid)) {
-                    session.take();
-                }
-                let enabled = session.is_some();
-                let recovering = session.as_mut().and_then(|s| {
-                    if !s.process.as_mut().is_some_and(|p| p.alive()) {
-                        Some(s.recovering.clone().unwrap_or_else(|| "协议内核恢复中".to_owned()))
-                    } else {
-                        s.recovering.clone()
-                    }
-                });
-                Ok(json!({"ok":true,"enabled":enabled,"recovering":recovering,"dns_settings_version":3}))
-            }
-            _ => Err(err("未知服务操作")),
-        }
-    })();
-    result
+    let value = service_socket::receive(stream, Instant::now() + Duration::from_secs(3))?;
+    service_unix::handle(pid, value, &STOP)
 }
 
 fn run(owner: u32) -> io::Result<()> {
@@ -463,213 +230,7 @@ fn run(owner: u32) -> io::Result<()> {
     let listener = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666))?;
     let _ready=crate::linux_service_manager::mark_ready()?;
-    let watcher = thread::spawn(move || {
-        enum CoreAction {
-            Restart {
-                pid: u32,
-                previous: Option<crate::managed::CoreProcess>,
-                config: Value,
-            },
-            Reconfigure {
-                pid: u32,
-                process: crate::managed::CoreProcess,
-                config: Value,
-                changed: bool,
-            },
-        }
-        while !STOP.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(250));
-            let refresh_work = {
-                let mut session = SESSION.lock().unwrap();
-                if session.as_ref().is_some_and(|s| !process_alive(s.pid)) {
-                    session.take();
-                    None
-                } else if let Some(s) = session.as_mut() {
-                    s.egress.take().map(|egress| (s.pid, egress))
-                } else {
-                    None
-                }
-            };
-            let Some((pid, mut egress)) = refresh_work else {
-                continue;
-            };
-            let refresh_result = egress.refresh();
-            let has_routes = egress.routes.any();
-            let (changed, health_work) = {
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    drop(session);
-                    drop(egress);
-                    continue;
-                };
-                s.egress = Some(egress);
-                let changed = match refresh_result {
-                    Ok(changed) => changed,
-                    Err(error) => {
-                        s.recovering = Some(error.to_string());
-                        continue;
-                    }
-                };
-                if !has_routes {
-                    s.recovering = Some(
-                        io::Error::new(io::ErrorKind::NotConnected, "等待网络恢复").to_string(),
-                    );
-                    continue;
-                }
-                let alive = s.process.as_mut().is_some_and(|p| p.alive());
-                let health_work = if alive && s.next_health <= Instant::now() {
-                    s.next_health = Instant::now() + Duration::from_secs(2);
-                    s.process
-                        .as_ref()
-                        .map(|process| process.health_probe(s.config.clone()))
-                } else {
-                    None
-                };
-                (changed, health_work)
-            };
-            if let Some(probe) = health_work {
-                let health = probe.verify();
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    continue;
-                };
-                if s.process.as_ref().is_some_and(|p| p.matches_probe(&probe))
-                    && s.config["dns"]["listen"].as_str() == probe.dns_listen()
-                {
-                    match health {
-                        Ok(()) => s.health_failures = 0,
-                        Err(error) => {
-                            s.health_failures = s.health_failures.saturating_add(1);
-                            if s.health_failures < 3 {
-                                s.recovering = Some(error.to_string());
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            let action = {
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    continue;
-                };
-                let alive = s.process.as_mut().is_some_and(|p| p.alive());
-                if !alive || s.health_failures >= 3 {
-                    if !alive && s.next_health > Instant::now() {
-                        s.recovering = Some("TUN 内核恢复中".to_owned());
-                        None
-                    } else {
-                        s.next_health = Instant::now() + Duration::from_secs(3);
-                        Some(CoreAction::Restart {
-                            pid,
-                            previous: s.process.take(),
-                            config: s.config.clone(),
-                        })
-                    }
-                } else if s.health_failures != 0 {
-                    s.recovering = Some("TUN 内核健康检查失败，正在确认".to_owned());
-                    None
-                } else if changed || s.recovering.is_some() {
-                    s.process.take().map(|process| CoreAction::Reconfigure {
-                        pid,
-                        process,
-                        config: s.config.clone(),
-                        changed,
-                    })
-                } else {
-                    None
-                }
-            };
-            match action {
-                Some(CoreAction::Restart {
-                    pid,
-                    previous,
-                    mut config,
-                }) => {
-                    // Close the previously owned adapter and sockets before
-                    // a new process applies this session's capture settings.
-                    if let Some(mut previous) = previous {
-                        previous.terminate_failed_tun();
-                        drop(previous);
-                    }
-                    let result = (|| {
-                        let executable = std::env::current_exe()?;
-                        let directory = executable
-                            .parent()
-                            .ok_or_else(|| err("无效服务目录"))?;
-                        let next = crate::tun_bridge::start_tun_core(
-                            &directory.join(crate::managed::CORE_BINARY_NAME),
-                            directory.join("runtime"),
-                            &mut config,
-                        )?;
-                        next.request("DELETE", "/connections", None)?;
-                        next.configure(config.clone())?;
-                        next.request("POST", "/cache/dns/flush", None)?;
-                        Ok::<_, io::Error>(next)
-                    })();
-                    let orphaned = {
-                        let mut session = SESSION.lock().unwrap();
-                        if let Some(s) = session.as_mut().filter(|s| {
-                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
-                        }) {
-                            match result {
-                                Ok(process) => {
-                                    s.process = Some(process);
-                                    s.config = config;
-                                    s.health_failures = 0;
-                                    s.recovering = None;
-                                }
-                                Err(error) => s.recovering = Some(error.to_string()),
-                            }
-                            None
-                        } else {
-                            result.ok()
-                        }
-                    };
-                    drop(orphaned);
-                }
-                Some(CoreAction::Reconfigure {
-                    pid,
-                    process,
-                    config,
-                    changed,
-                }) => {
-                    let result = (|| {
-                        if changed {
-                            process.request("DELETE", "/connections", None)?;
-                        }
-                        process.configure(config)?;
-                        process.request("POST", "/cache/dns/flush", None)?;
-                        Ok::<(), io::Error>(())
-                    })();
-                    let orphaned = {
-                        let mut session = SESSION.lock().unwrap();
-                        if let Some(s) = session.as_mut().filter(|s| {
-                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
-                        }) {
-                            s.process = Some(process);
-                            s.recovering = result.err().map(|e| e.to_string());
-                            None
-                        } else {
-                            Some(process)
-                        }
-                    };
-                    drop(orphaned);
-                }
-                None => {}
-            }
-        }
-        SESSION.lock().unwrap().take();
-    });
+    let watcher = thread::spawn(|| service_unix::watch(&STOP, process_alive));
     listener.set_nonblocking(true)?;
     while !STOP.load(Ordering::Relaxed) {
         // Wait for readiness instead of sleeping between sequential artifact
@@ -694,21 +255,7 @@ fn run(owner: u32) -> io::Result<()> {
                     Ok(v) => v,
                     Err(e) => json!({"ok":false,"error":e.to_string()}),
                 };
-                if send(
-                    &mut stream,
-                    &response,
-                    Instant::now() + Duration::from_secs(2),
-                )
-                .is_ok()
-                {
-                    let mut ack = [0];
-                    let _ = transfer(
-                        &mut stream,
-                        &mut ack,
-                        false,
-                        Instant::now() + Duration::from_secs(2),
-                    );
-                }
+                service_unix::accept_reply(service_socket::reply(&mut stream, &response));
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
             Err(_) => thread::sleep(Duration::from_millis(100)),

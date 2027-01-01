@@ -2611,6 +2611,7 @@ struct Parsed {
 struct RawGroup {
     name: String,
     filters: Vec<String>,
+    exclude: Option<crate::group_filter::NodeExclusions>,
     policy: Option<Policy>,
     default: Option<String>,
     final_outbound: Option<String>,
@@ -2683,6 +2684,9 @@ pub(crate) fn saved_alias_references() -> HashSet<String> {
         );
         for filter in group.filters {
             names.extend(crate::group_filter::literal_node_names(&filter).unwrap_or_default());
+        }
+        if let Some(exclude) = group.exclude {
+            names.extend(exclude.exact_names().map(str::to_owned));
         }
     }
 
@@ -3085,6 +3089,9 @@ fn resolve_groups(
                 )),
             }
         }
+        if let Some(exclude) = &raw.exclude {
+            exclude.remove_nodes(&mut members, nodes);
+        }
         if raw.dialer.is_some() && raw.landing.is_some() {
             members.clear();
         }
@@ -3174,6 +3181,7 @@ fn parse(content: &str) -> Parsed {
                     group = Some(RawGroup {
                         name: name.clone(),
                         filters: Vec::new(),
+                        exclude: None,
                         policy: None,
                         default: None,
                         final_outbound: None,
@@ -3222,7 +3230,7 @@ fn parse(content: &str) -> Parsed {
                 parse_routing_line(text, line, routing_handoff::is_mode_comment(comment), &mut parsed);
             }
             Some(Ctx::Node) => parse_node_line(text, line, &mut parsed),
-            Some(Ctx::Group(_)) => parse_group_line(text, line, &mut group),
+            Some(Ctx::Group(_)) => parse_group_line(text, line, &mut group, &mut parsed.diagnostics),
             Some(Ctx::DnsUpstream) => {
                 if upstream_block {
                     parse_upstream_line(text, line, &mut parsed);
@@ -3322,7 +3330,12 @@ fn parse_node_line(text: &str, line: u32, parsed: &mut Parsed) {
     }
 }
 
-fn parse_group_line(text: &str, line: u32, group: &mut Option<RawGroup>) {
+fn parse_group_line(
+    text: &str,
+    line: u32,
+    group: &mut Option<RawGroup>,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
     let Some(group) = group.as_mut() else { return };
     let Some((key, value)) = text.split_once(':') else {
         return;
@@ -3330,6 +3343,17 @@ fn parse_group_line(text: &str, line: u32, group: &mut Option<RawGroup>) {
     let value = unquote(value.trim());
     match key.trim() {
         "filter" => group.filters.push(value),
+        "exclude" => {
+            let result = if group.exclude.is_some() {
+                Err("同一个策略组只能设置一条 exclude".to_owned())
+            } else {
+                crate::group_filter::NodeExclusions::parse(&value)
+            };
+            match result {
+                Ok(exclude) => group.exclude = Some(exclude),
+                Err(message) => diagnostics.push(diagnostic(line, "group_exclude", message)),
+            }
+        }
         "policy" => {
             group.policy = parse_policy(&value);
             if group.policy.is_none() {
@@ -4005,6 +4029,128 @@ mod tests {
         assert!(super::group_body(&config, "group-all")
             .unwrap()
             .contains("node-jp-1"));
+    }
+
+    #[test]
+    fn group_exclusions_apply_after_all_inclusion_filters_and_provider_refresh() {
+        let source = r#"
+node {
+  'US Foo 01': 'socks5://10.0.0.1:1080'
+  'US Foo 010': 'socks5://10.0.0.2:1080'
+  'US Skip 02': 'socks5://10.0.0.3:1080'
+  'JP Skip 01': 'socks5://10.0.0.4:1080'
+  'JP Keep 01': 'socks5://10.0.0.5:1080'
+  'US skip 03': 'socks5://10.0.0.6:1080'
+}
+group {
+  east {
+    filter: name(keyword: 'JP')
+    policy: select
+  }
+  screened {
+    filter: name(regex: '^US')
+    filter: group(east)
+    filter: subtag(feed)
+    filter: name('US Foo 01')
+    exclude: name('US Foo 01', keyword: 'Skip')
+    policy: select
+    default: 'US Foo 01'
+  }
+}
+routing {
+  fallback: screened
+}
+"#;
+        let initial = config(source);
+        let screened = |config: &super::Config| {
+            config
+                .groups
+                .iter()
+                .find(|g| g.name == "screened")
+                .unwrap()
+                .members
+                .clone()
+        };
+        assert_eq!(screened(&initial), ["US Foo 010", "US skip 03", "JP Keep 01"]);
+        assert_eq!(
+            super::select_member(&initial.groups[1], &initial).as_deref(),
+            Some("US Foo 010")
+        );
+        assert!(initial.diagnostics.iter().all(|d| d.level != "error"));
+        let node = |name: &str| super::Node {
+            name: name.to_owned(),
+            subscription_tag: Some("feed".to_owned()),
+            provider: Some("feed".to_owned()),
+            ..initial.nodes[0].clone()
+        };
+        let refreshed = super::build_with_providers(
+            source.to_owned(),
+            None,
+            &[node("DE Skip 01"), node("DE Keep 01")],
+        );
+        assert_eq!(
+            screened(&refreshed),
+            ["US Foo 010", "US skip 03", "JP Keep 01", "DE Keep 01"]
+        );
+        assert!(refreshed.diagnostics.iter().all(|d| d.level != "error"));
+    }
+
+    #[test]
+    fn group_exclusions_preserve_legacy_filters_and_explicit_outbounds() {
+        let config = config(r#"
+node {
+  'A, (02)': 'socks5://10.0.0.1:1080'
+  keep: 'socks5://10.0.0.2:1080'
+}
+group {
+  nested {
+    filter: name('A, (02)')
+    policy: select
+  }
+  all-except {
+    exclude: name('A, (02)')
+    policy: select
+  }
+  outbounds {
+    filter: outbound('A, (02)', keep, direct, block, nested)
+    exclude: name('A, (02)', keyword: 'nested', direct, block)
+    policy: select
+  }
+}
+routing {
+  fallback: outbounds
+}
+"#);
+        assert!(config.diagnostics.is_empty());
+        assert_eq!(config.groups[0].members, ["A, (02)"]);
+        assert_eq!(config.groups[1].members, ["keep"]);
+        assert_eq!(
+            config.groups[2].members,
+            ["keep", "direct", "block", "nested"]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_group_exclusion_syntax() {
+        for invalid in [
+            "exclude: name()",
+            "exclude: name(keyword: '')",
+            "exclude: name(regex: '.*')",
+            "exclude: subtag(feed)",
+            "exclude: !name(edge)",
+            "exclude: name(edge) && name(other)",
+            "exclude: name(edge)\n    exclude: name(other)",
+        ] {
+            let source = format!("group {{\n  proxy {{\n    policy: select\n    {invalid}\n  }}\n}}\n");
+            let parsed = super::parse(&source);
+            assert!(
+                parsed
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.code == "group_exclude" && d.level == "error"),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

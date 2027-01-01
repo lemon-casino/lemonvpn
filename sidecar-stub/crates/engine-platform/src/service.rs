@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex, OnceLock,
+        Condvar, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -49,6 +49,63 @@ mod pipe_io;
 static OWNER: OnceLock<String> = OnceLock::new();
 static STOP: AtomicBool = AtomicBool::new(false);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+static SESSION_RELEASED: Condvar = Condvar::new();
+const HEALTH_FAILURE_LIMIT: u8 = 3;
+const RETRY_DELAY: Duration = Duration::from_secs(3);
+
+// The watcher temporarily owns the core outside SESSION. Keep its lease in
+// the slot until the watcher has published the replacement or removed all
+// orphaned routes, even when the same engine PID calls stop and start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestartState {
+    AwaitingAck,
+    ReadyAt(Instant),
+    Restarting,
+    Stopping,
+}
+
+impl RestartState {
+    // The broker handles one pipe request at a time. Only a newly created
+    // session depends on this reply. Losing a repeated start/status reply
+    // must not cancel an already established session.
+    fn accept_reply(&mut self, acknowledged: bool) -> bool {
+        if *self == Self::AwaitingAck {
+            if !acknowledged {
+                return false;
+            }
+            *self = Self::ReadyAt(Instant::now());
+        }
+        true
+    }
+
+    fn begin_if_due(&mut self, now: Instant, alive: bool, failures: u8) -> bool {
+        if matches!(*self, Self::ReadyAt(at) if at <= now)
+            && (!alive || failures >= HEALTH_FAILURE_LIMIT)
+        {
+            *self = Self::Restarting;
+            return true;
+        }
+        false
+    }
+
+    fn cancel_in_flight(&mut self) -> bool {
+        if matches!(*self, Self::ReadyAt(_) | Self::AwaitingAck) {
+            return false;
+        }
+        *self = Self::Stopping;
+        true
+    }
+
+    fn still_wanted(self, owner_alive: bool, service_stopping: bool) -> bool {
+        self == Self::Restarting && owner_alive && !service_stopping
+    }
+
+    fn finish(&mut self, now: Instant) {
+        debug_assert_eq!(*self, Self::Restarting);
+        *self = Self::ReadyAt(now + RETRY_DELAY);
+    }
+}
+
 struct Session {
     pid: u32,
     parent: usize,
@@ -56,7 +113,7 @@ struct Session {
     binary: PathBuf,
     directory: PathBuf,
     config: Value,
-    retry_at: Instant,
+    restart: RestartState,
     recovery: Option<String>,
     next_health: Instant,
     health_failures: u8,
@@ -64,6 +121,13 @@ struct Session {
 impl Session {
     fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
         self.process.as_ref().ok_or_else(|| err("TUN 内核恢复中"))
+    }
+
+    fn restart_wanted(&self) -> bool {
+        self.restart.still_wanted(
+            unsafe { WaitForSingleObject(self.parent as HANDLE, 0) } == WAIT_TIMEOUT,
+            STOP.load(Ordering::Relaxed),
+        )
     }
 }
 impl Drop for Session {
@@ -329,6 +393,9 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
         }
         match value.get("action").and_then(Value::as_str).unwrap_or("") {
             "start" => {
+                if STOP.load(Ordering::Relaxed) {
+                    return Err(err("TUN 服务正在停止"));
+                }
                 if let Some(session) = session.as_mut() {
                     return if session.process.as_mut().is_some_and(|process| process.alive()) {
                         Ok(json!({"ok":true,"enabled":true}))
@@ -376,7 +443,7 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                     binary,
                     directory,
                     config,
-                    retry_at: Instant::now(),
+                    restart: RestartState::AwaitingAck,
                     recovery: None,
                     next_health: Instant::now() + Duration::from_secs(2),
                     health_failures: 0,
@@ -423,7 +490,24 @@ fn handle(file: &mut File, owner: &str) -> io::Result<Value> {
                 Ok(json!({"ok":true,"enabled":true}))
             }
             "stop" => {
-                session.take();
+                if session
+                    .as_mut()
+                    .is_some_and(|s| s.restart.cancel_in_flight())
+                {
+                    // Release SESSION while the watcher finishes the outstanding
+                    // start. Never acknowledge stop before its routes are gone.
+                    let (guard, _) = SESSION_RELEASED
+                        .wait_timeout_while(session, Duration::from_secs(14), |slot| {
+                            slot.as_ref()
+                                .is_some_and(|s| s.restart == RestartState::Stopping)
+                        })
+                        .unwrap();
+                    if guard.is_some() {
+                        return Err(err("TUN 内核仍在关闭，等待清理超时"));
+                    }
+                } else {
+                    session.take();
+                }
                 crate::dns_artifact::clear();
                 Ok(json!({"ok":true,"enabled":false}))
             }
@@ -523,7 +607,7 @@ fn run() -> io::Result<()> {
                             }
                             Err(error) => {
                                 s.health_failures = s.health_failures.saturating_add(1);
-                                if s.health_failures < 3 {
+                                if s.health_failures < HEALTH_FAILURE_LIMIT {
                                     s.recovery = Some(error.to_string());
                                     continue;
                                 }
@@ -546,13 +630,13 @@ fn run() -> io::Result<()> {
                         None
                     } else {
                         let alive = s.process.as_mut().is_some_and(|process| process.alive());
-                        if (!alive && s.retry_at <= Instant::now()) || s.health_failures >= 3 {
+                        if s.restart
+                            .begin_if_due(Instant::now(), alive, s.health_failures)
+                        {
                             let previous = s.process.take();
-                            s.retry_at = Instant::now() + Duration::from_secs(3);
-                            s.next_health = Instant::now() + Duration::from_secs(3);
+                            s.health_failures = 0;
                             s.recovery = Some("TUN 内核恢复中".to_owned());
                             Some((
-                                s.pid,
                                 previous,
                                 s.binary.clone(),
                                 s.directory.clone(),
@@ -569,39 +653,40 @@ fn run() -> io::Result<()> {
                     None
                 }
             };
-            if let Some((pid, previous, binary, directory, mut config)) = restart {
+            if let Some((previous, binary, directory, mut config)) = restart {
                 if let Some(mut previous) = previous {
                     previous.terminate_failed_tun();
                     drop(previous);
                 }
                 crate::windows::cleanup_stale();
-                let result = crate::tun_bridge::start_tun_core(&binary, directory, &mut config);
-                let mut cleanup_orphaned = false;
-                {
-                    let mut session = SESSION.lock().unwrap();
-                    if let Some(s) = session.as_mut().filter(|s| {
-                        s.pid == pid
-                            && unsafe { WaitForSingleObject(s.parent as HANDLE, 0) } == WAIT_TIMEOUT
-                            && !STOP.load(Ordering::Relaxed)
-                    }) {
-                        match result {
-                            Ok(process) => {
-                                s.process = Some(process);
-                                s.config = config;
-                                s.health_failures = 0;
-                                s.recovery = None;
-                                s.next_health = Instant::now() + Duration::from_secs(2);
-                            }
-                            Err(error) => s.recovery = Some(error.to_string()),
+                let wanted = SESSION
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(Session::restart_wanted);
+                let result = if wanted {
+                    crate::tun_bridge::start_tun_core(&binary, directory, &mut config)
+                } else {
+                    Err(err("TUN 恢复已取消"))
+                };
+                let mut session = SESSION.lock().unwrap();
+                if let Some(s) = session.as_mut().filter(|s| s.restart_wanted()) {
+                    match result {
+                        Ok(process) => {
+                            s.process = Some(process);
+                            s.config = config;
+                            s.recovery = None;
+                            s.next_health = Instant::now() + Duration::from_secs(2);
                         }
-                        s.retry_at = Instant::now() + Duration::from_secs(3);
-                    } else if result.is_ok() {
-                        drop(result);
-                        cleanup_orphaned = true;
+                        Err(error) => s.recovery = Some(error.to_string()),
                     }
-                }
-                if cleanup_orphaned {
-                    crate::windows::cleanup_stale();
+                    s.restart.finish(Instant::now());
+                } else {
+                    // Session::drop removes stale routes. Finish both drops
+                    // before another call can acquire the adapter.
+                    drop(result);
+                    session.take();
+                    SESSION_RELEASED.notify_all();
                 }
             }
         }
@@ -658,20 +743,22 @@ fn run() -> io::Result<()> {
                 Ok(v) => v,
                 Err(e) => json!({"ok":false,"error":e.to_string()}),
             };
-            if send(
+            let mut ack = [0];
+            let acknowledged = send(
                 &mut file,
                 &response,
                 Instant::now() + Duration::from_secs(2),
             )
-            .is_ok()
-            {
-                let mut ack = [0];
-                let _ = transfer(
+            .is_ok() && transfer(
                     &mut file,
                     &mut ack,
                     false,
                     Instant::now() + Duration::from_secs(2),
-                );
+                ).is_ok() && ack == [1];
+            let mut session = SESSION.lock().unwrap();
+            if session.as_mut().is_some_and(|s| !s.restart.accept_reply(acknowledged)) {
+                session.take();
+                crate::dns_artifact::clear();
             }
         }
         unsafe {
@@ -1195,4 +1282,59 @@ fn uninstall() -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Duration, Instant, RestartState, HEALTH_FAILURE_LIMIT, RETRY_DELAY};
+
+    #[test]
+    fn lost_start_ack_discards_only_an_unconfirmed_lease() {
+        let mut state = RestartState::AwaitingAck;
+        assert!(!state.begin_if_due(Instant::now(), false, u8::MAX));
+        assert!(!state.accept_reply(false));
+        assert!(state.accept_reply(true));
+        assert!(state.accept_reply(false));
+        assert!(state.begin_if_due(Instant::now(), false, 0));
+        assert!(state.accept_reply(false));
+        assert_eq!(state, RestartState::Restarting);
+    }
+
+    #[test]
+    fn unhealthy_core_obeys_backoff_after_a_failed_restart() {
+        let now = Instant::now();
+        let mut state = RestartState::ReadyAt(now);
+        assert!(!state.begin_if_due(now, true, HEALTH_FAILURE_LIMIT - 1));
+        assert!(state.begin_if_due(now, true, HEALTH_FAILURE_LIMIT));
+
+        // Retry timing starts after the attempt, even if the old failure
+        // counter was already at its limit and no process remains.
+        let finished = now + Duration::from_secs(5);
+        state.finish(finished);
+        assert!(!state.begin_if_due(finished + Duration::from_millis(250), false, u8::MAX));
+        assert!(!state.begin_if_due(finished + Duration::from_secs(2), true, u8::MAX));
+        assert!(state.begin_if_due(finished + RETRY_DELAY, false, 0));
+    }
+
+    #[test]
+    fn stop_reserves_the_adapter_until_in_flight_restart_is_discarded() {
+        let now = Instant::now();
+        let mut state = RestartState::ReadyAt(now);
+        assert!(!state.cancel_in_flight());
+        assert!(state.begin_if_due(now, false, 0));
+        assert!(state.still_wanted(true, false));
+        assert!(!state.begin_if_due(now + RETRY_DELAY, false, u8::MAX));
+        assert!(state.cancel_in_flight());
+        assert!(!state.still_wanted(true, false));
+        assert!(!state.begin_if_due(now + RETRY_DELAY, false, u8::MAX));
+        assert!(state.cancel_in_flight());
+        assert_eq!(state, RestartState::Stopping);
+    }
+
+    #[test]
+    fn owner_exit_or_service_shutdown_discards_restart() {
+        let state = RestartState::Restarting;
+        assert!(!state.still_wanted(false, false));
+        assert!(!state.still_wanted(true, true));
+    }
 }

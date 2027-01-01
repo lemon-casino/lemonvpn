@@ -89,8 +89,16 @@ pub(crate) fn available() -> bool {
 pub(crate) fn tun_active() -> bool {
     TUN.lock().unwrap().as_mut().is_some_and(TunBridge::alive)
 }
-pub(crate) fn tun_recovery() -> Option<String> {
-    TUN.lock().unwrap().as_ref().and_then(|bridge|bridge.recovery().map(str::to_owned))
+pub(crate) fn tun_status() -> (bool, bool, Option<String>) {
+    let mut guard = TUN.lock().unwrap();
+    let Some(bridge) = guard.as_mut() else {
+        return (false, false, None);
+    };
+    let enabled = bridge.alive();
+    if bridge.stop_requested() {
+        return (enabled, false, Some("正在等待 TUN 服务确认关闭".to_owned()));
+    }
+    (enabled, true, bridge.recovery().map(str::to_owned))
 }
 
 pub(crate) fn apply_dns_settings(settings: &crate::platform::dns_settings::DnsSettings) -> io::Result<()> {
@@ -471,8 +479,8 @@ fn control(
 ) -> io::Result<(TcpStream, SocketAddr)> {
     let budget=crate::io_budget::Budget::new(Duration::from_secs(12));
     let _scope=budget.enter();
-    let stream = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], listener.port)),
+    let stream = managed::connect_loopback(
+        listener.port,
         crate::io_budget::remaining(Duration::from_secs(3))?,
     )?;
     let mut stream=crate::io_budget::Stream(stream);
@@ -1497,7 +1505,11 @@ pub(crate) fn refresh_network() {
     use std::sync::atomic::AtomicU64;
     static REVISION: AtomicU64 = AtomicU64::new(0);
     if let Ok(mut guard) = TUN.try_lock() {
-        if let Some(bridge) = guard.as_mut() { bridge.alive(); }
+        if guard.as_ref().is_some_and(TunBridge::stop_requested) {
+            let _ = stop_bridge(&mut guard);
+        } else if let Some(bridge) = guard.as_mut() {
+            bridge.alive();
+        }
     }
     let Some(revision)=managed::network_revision() else {return};
     let previous=REVISION.swap(revision,Ordering::AcqRel);
@@ -1579,12 +1591,15 @@ pub(crate) fn enable_tun() -> io::Result<()> {
         ));
     }
     let mut tun = TUN.lock().unwrap();
-    if tun.as_mut().is_some_and(TunBridge::alive) {
-        return Err(io::Error::other("TUN 模式已开启"));
+    if let Some(bridge) = tun.as_ref() {
+        // An existing bridge owns its own recovery. Dropping a temporarily
+        // unreachable broker would also send a stop to its current session.
+        return if bridge.stop_requested() {
+            Err(io::Error::other("TUN 仍在关闭，请稍后再试"))
+        } else {
+            Ok(())
+        };
     }
-    // Drop the old broker owner before starting a replacement; its stop request
-    // must never be delivered to the newly created session.
-    tun.take();
     // Start the non-privileged protocol backend before installing capture routes.
     listener(None, None)?;
     if ROUTER_PASSWORD.get().is_none() {
@@ -1610,7 +1625,9 @@ pub(crate) fn enable_tun() -> io::Result<()> {
     Ok(())
 }
 pub(crate) fn disable_tun() -> io::Result<()> {
-    let mut guard = TUN.lock().unwrap();
+    stop_bridge(&mut TUN.lock().unwrap())
+}
+fn stop_bridge(guard: &mut Option<TunBridge>) -> io::Result<()> {
     if let Some(bridge) = guard.as_mut() {
         bridge.shutdown()?;
         guard.take();

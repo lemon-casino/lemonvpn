@@ -32,6 +32,10 @@ mod linux;
 pub mod network;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod egress;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod service_socket;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+mod service_unix;
 
 /// Packet addressing agreed between the host adapter and the user-space stack.
 #[derive(Clone, Debug)]

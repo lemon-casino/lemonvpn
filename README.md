@@ -2,7 +2,7 @@
 
 基于共享 Rust 代理引擎、[doona](https://github.com/Zakkaus/doona) 界面与 Tauri 2 构建的跨平台代理应用，覆盖 Windows / macOS / Linux（x86_64 / aarch64）以及单容器 Docker 部署。
 
-- **当前版本**：`v0.1.78`（2026-12-27）
+- **当前版本**：`v0.1.80`（2027-01-01）
 - **多平台自动发布**：推送版本 tag 后自动构建并发布 Windows、macOS、Linux 各 x64 / ARM64 共六种未签名原生安装包，全部成功后公开 GitHub Release 并附带 SHA256 校验，详见 [Tag 自动发布](docs/tag-release.zh.md)。
 - **局域网共享**：在「设置 → 通用 → 局域网共享」启用独立的 HTTP / SOCKS5 TCP 端口，可选监听网卡、用户名密码与复制连接地址；默认关闭、端口 `18081`，沿用当前规则与出站，保存后即时启停，管理 API 保持回环监听。详见 [局域网共享](docs/lan-sharing.zh.md)。
 - **架构与文档**：[引擎架构](docs/engine-architecture.zh.md) · [开发方案](docs/desktop-development-plan.zh.md) · [平台集成](docs/posix-network-integration.zh.md) · [桌面平台补齐](docs/desktop-platform-completion.zh.md) · [Docker 版](docs/docker.zh.md)
@@ -10,7 +10,14 @@
 
 ## 版本更新记录（Tag）
 
-以下按 Git tag 整理自 `v0.1.78` 至 `v0.1.32`；早期 `0.1.3`–`0.1.31` 桌面记录见下方折叠区。
+以下按 Git tag 整理自 `v0.1.80` 至 `v0.1.32`。早期 `0.1.3`–`0.1.31` 桌面记录见下方折叠区。
+
+### `v0.1.79` – `v0.1.80`（TUN 恢复与策略组筛选）
+
+| 版本 | 日期 | 说明 |
+|---|---|---|
+| `v0.1.80` | 2027-01-01 | 修复 Windows、Linux 和 macOS 的 TUN 状态与恢复竞态。策略组支持在按地区和订阅筛选后排除指定节点或名称关键词。 |
+| `v0.1.79` | 2026-12-28 | 支持修改系统代理端口和 MCP 服务端口。 |
 
 ### `v0.1.71` – `v0.1.78`（通信工作台、HTTPS 解密、内网直通与界面重构）
 

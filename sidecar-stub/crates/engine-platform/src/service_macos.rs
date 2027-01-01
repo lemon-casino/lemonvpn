@@ -2,10 +2,11 @@
 //! peer-euid validation, fixed config and an owned process group that ends
 //! when the engine exits. The wire protocol matches the Windows pipe broker.
 use crate::service_install::{lock_installation, StagedFiles};
+use crate::{service_socket, service_unix};
 use serde_json::{json, Value};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io,
     os::unix::{fs::PermissionsExt, io::AsRawFd, net::UnixListener},
     path::{Path, PathBuf},
     process::Command,
@@ -27,23 +28,7 @@ const SOL_LOCAL: i32 = 0;
 const LOCAL_PEERPID: i32 = 0x0002;
 
 static STOP: AtomicBool = AtomicBool::new(false);
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-struct Session {
-    pid: u32,
-    process: Option<crate::managed::CoreProcess>,
-    config: Value,
-    // Drop capture before its egress routes.
-    egress: Option<crate::egress::Egress>,
-    retry_at: Instant,
-    recovering: Option<String>,
-    next_health: Instant,
-    health_failures: u8,
-}
-impl Session {
-    fn process(&self) -> io::Result<&crate::managed::CoreProcess> {
-        self.process.as_ref().ok_or_else(|| err("TUN 内核恢复中"))
-    }
-}
+
 fn err(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
@@ -126,76 +111,6 @@ pub fn update_required() -> bool {
     required
 }
 
-/// Bounded reads/writes on the socket: timeouts only gate each chunk, the
-/// deadline decides when the whole transfer has failed.
-fn transfer(
-    stream: &mut UnixStream,
-    bytes: &mut [u8],
-    write: bool,
-    deadline: Instant,
-) -> io::Result<()> {
-    let mut offset = 0;
-    while offset < bytes.len() {
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "TUN 服务通信超时"));
-        }
-        let step = deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(500));
-        stream.set_read_timeout(Some(step))?;
-        stream.set_write_timeout(Some(step))?;
-        let result = if write {
-            stream.write(&bytes[offset..])
-        } else {
-            stream.read(&mut bytes[offset..])
-        };
-        match result {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    if write {
-                        io::ErrorKind::WriteZero
-                    } else {
-                        io::ErrorKind::UnexpectedEof
-                    },
-                    if write {
-                        "TUN 服务写入未完成"
-                    } else {
-                        "TUN 服务响应提前结束"
-                    },
-                ))
-            }
-            Ok(n) => offset += n,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                ) => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-fn send(stream: &mut UnixStream, value: &Value, deadline: Instant) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > 128 * 1024 {
-        return Err(err("服务消息过大"));
-    }
-    let mut frame = (bytes.len() as u32).to_le_bytes().to_vec();
-    frame.extend(bytes);
-    transfer(stream, &mut frame, true, deadline)
-}
-fn receive(stream: &mut UnixStream, deadline: Instant) -> io::Result<Value> {
-    let mut len = [0; 4];
-    transfer(stream, &mut len, false, deadline)?;
-    let length = u32::from_le_bytes(len) as usize;
-    if length > 128 * 1024 {
-        return Err(err("服务消息过大"));
-    }
-    let mut bytes = vec![0; length];
-    transfer(stream, &mut bytes, false, deadline)?;
-    serde_json::from_slice(&bytes).map_err(|_| err("服务消息无效"))
-}
-
 pub fn request(value: &Value) -> io::Result<Value> {
     if update_required() {
         return Err(io::Error::new(
@@ -203,19 +118,8 @@ pub fn request(value: &Value) -> io::Result<Value> {
             "TUN 服务需要更新，请在 TUN 模式内点击修复服务并完成管理员授权",
         ));
     }
-    let deadline = Instant::now() + Duration::from_secs(18);
-    let mut stream = loop {
-        match UnixStream::connect(SOCKET) {
-            Ok(stream) => break stream,
-            Err(e)
-                if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
-                    && Instant::now() < deadline =>
-            {
-                thread::sleep(Duration::from_millis(30))
-            }
-            Err(e) => return Err(e),
-        }
-    };
+    let deadline = service_socket::request_deadline(value);
+    let mut stream = service_socket::connect(SOCKET, deadline)?;
     let mut uid = u32::MAX;
     let mut gid = u32::MAX;
     if unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
@@ -227,17 +131,7 @@ pub fn request(value: &Value) -> io::Result<Value> {
             "TUN 服务端身份异常",
         ));
     }
-    send(&mut stream, value, deadline)?;
-    let response = receive(&mut stream, deadline)?;
-    let mut ack = [1];
-    let _ = transfer(&mut stream, &mut ack, true, deadline);
-    if response.get("ok").and_then(Value::as_bool) != Some(true) {
-        return Err(err(response
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("TUN 服务请求失败")));
-    }
-    Ok(response)
+    service_socket::exchange(&mut stream, value, deadline)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -301,27 +195,14 @@ fn request_fast(value: &Value, budget: Duration) -> Option<io::Result<Value>> {
     if !installed() || update_required() {
         return None;
     }
-    let mut stream = UnixStream::connect(SOCKET).ok()?;
     let deadline = Instant::now() + budget;
+    let mut stream = service_socket::try_connect(SOCKET, deadline).ok()?;
     let mut uid = u32::MAX;
     let mut gid = u32::MAX;
     if unsafe { getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 || uid != 0 {
         return None;
     }
-    let res = (|| -> io::Result<Value> {
-        send(&mut stream, value, deadline)?;
-        let response = receive(&mut stream, deadline)?;
-        let mut ack = [1];
-        let _ = transfer(&mut stream, &mut ack, true, deadline);
-        if response.get("ok").and_then(Value::as_bool) != Some(true) {
-            return Err(err(response
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("TUN 服务请求失败")));
-        }
-        Ok(response)
-    })();
-    Some(res)
+    Some(service_socket::exchange(&mut stream, value, deadline))
 }
 
 /// Local-Network-Privacy-exempt LAN TCP reachability probe executed by the root
@@ -440,221 +321,110 @@ fn handle(stream: &mut UnixStream, owner: u32) -> io::Result<Value> {
         return Err(err("当前用户无权使用此服务"));
     }
     let pid = peer_pid(stream)?;
-    let value = receive(stream, Instant::now() + Duration::from_secs(3));
-    let result = (|| {
-        let value = value?;
-        let mut session = SESSION.lock().unwrap();
-        if session.as_ref().is_some_and(|s| s.pid != pid) {
-            return Err(err("TUN 已由其他引擎使用"));
+    let value = service_socket::receive(stream, Instant::now() + Duration::from_secs(3))?;
+    match value.get("action").and_then(Value::as_str).unwrap_or("") {
+        "lan_probe_tcp" => {
+            let tun_running = service_unix::occupied(pid)?;
+            let ip: std::net::IpAddr = value
+                .get("ip")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .filter(|&ip| crate::lan::is_lan_ip(ip))
+                .ok_or_else(|| err("仅允许探测局域网私网目标"))?;
+            let ports: Vec<u16> = value
+                .get("ports")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err("缺少探测端口"))?
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter_map(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)
+                .take(4)
+                .collect();
+            if ports.is_empty() {
+                return Err(err("探测端口为空"));
+            }
+            let timeout_ms = value
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(400)
+                .clamp(50, 1200);
+            let iface = value.get("interface").and_then(Value::as_str);
+            let if_index = resolve_lan_if_index(ip, iface, tun_running);
+            let started = Instant::now();
+            let deadline = started + Duration::from_millis(timeout_ms);
+            let mut last_err = String::from("内网端口未响应");
+            // The IPC server also processes TUN status. Share one budget
+            // across ports so a slow LAN probe cannot monopolize the socket.
+            for (index, &port) in ports.iter().enumerate() {
+                let timeout = deadline.saturating_duration_since(Instant::now())
+                    / (ports.len() - index) as u32;
+                if timeout.is_zero() {
+                    break;
+                }
+                let addr = std::net::SocketAddr::new(ip, port);
+                match crate::darwin::connect_tcp_with_index(addr, timeout, if_index) {
+                    Ok(sock) => {
+                        let _ = sock.shutdown(std::net::Shutdown::Both);
+                        let ms = started.elapsed().as_millis() as u64;
+                        return Ok(json!({"ok":true,"reachable":true,"port":port,"latency_ms":ms}));
+                    }
+                    Err(e) => {
+                        last_err = format!("内网探测 {addr} 失败: {e}");
+                    }
+                }
+            }
+            Ok(json!({"ok":true,"reachable":false,"error":last_err}))
         }
-        match value.get("action").and_then(Value::as_str).unwrap_or("") {
-            "start" => {
-                if let Some(session) = session.as_mut() {
-                    return if session.process.as_mut().is_some_and(|process| process.alive()) {
-                        Ok(json!({"ok":true,"enabled":true}))
-                    } else {
-                        Err(err("TUN 内核恢复中"))
-                    };
+        "lan_dns_query" => {
+            let tun_running = service_unix::occupied(pid)?;
+            let server: std::net::SocketAddr = value
+                .get("server")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse().ok())
+                .filter(|s: &std::net::SocketAddr| crate::lan::is_lan_ip(s.ip()))
+                .ok_or_else(|| err("仅允许查询局域网私网 DNS"))?;
+            let query = value
+                .get("query_hex")
+                .and_then(Value::as_str)
+                .filter(|s| s.len() <= 1024)
+                .and_then(hex_decode)
+                .filter(|q| (12..=512).contains(&q.len()) && (q[2] & 0x80) == 0)
+                .ok_or_else(|| err("无效的 DNS 查询载荷"))?;
+            let timeout_ms = value
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(400)
+                .clamp(50, 1200);
+            let iface = value.get("interface").and_then(Value::as_str);
+            let if_index = resolve_lan_if_index(server.ip(), iface, tun_running);
+            let local: std::net::SocketAddr = if server.is_ipv6() {
+                "[::]:0".parse().unwrap()
+            } else {
+                "0.0.0.0:0".parse().unwrap()
+            };
+            let timeout = Duration::from_millis(timeout_ms);
+            let reply_res = (|| -> io::Result<Vec<u8>> {
+                let sock = crate::darwin::bind_udp_with_index(local, if_index)?;
+                sock.set_read_timeout(Some(timeout))?;
+                sock.set_write_timeout(Some(timeout))?;
+                sock.connect(server)?;
+                sock.send(&query)?;
+                let mut buf = vec![0u8; 4096];
+                let n = sock.recv(&mut buf)?;
+                if n < 12 || buf[0..2] != query[0..2] {
+                    return Err(err("内网 DNS 响应事务 ID 不匹配"));
                 }
-                let port = value
-                    .get("router_port")
-                    .and_then(Value::as_u64)
-                    .filter(|p| *p >= 1024 && *p <= 65535)
-                    .ok_or_else(|| err("无效引擎端口"))? as u16;
-                let password = value
-                    .get("password")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| err("缺少桥接凭证"))?;
-                let dns_port = value
-                    .get("dns_port")
-                    .and_then(Value::as_u64)
-                    .filter(|p| *p >= 1024 && *p <= 65535)
-                    .ok_or_else(|| err("无效 DNS 端口"))? as u16;
-                let mut config = crate::tun_bridge::configuration(port, dns_port, password)?;
-                crate::dns_settings::DnsSettings::from_request(&value)?.apply(&mut config);
-                crate::tun_bridge::apply_processes(
-                    &mut config,
-                    &crate::tun_bridge::process_list(&value)?,
-                )?;
-                // RAII also rolls back when secret generation/core startup fails.
-                let egress = crate::egress::Egress::new()?;
-                let binary = std::env::current_exe()?
-                    .parent()
-                    .ok_or_else(|| err("无效服务目录"))?
-                    .join(crate::managed::CORE_BINARY_NAME);
-                let directory = binary
-                    .parent()
-                    .ok_or_else(|| err("无效服务目录"))?
-                    .join("runtime");
-                let process =
-                    crate::tun_bridge::start_tun_core(&binary, directory, &mut config)?;
-                *session = Some(Session {
-                    pid,
-                    process: Some(process),
-                    config,
-                    egress: Some(egress),
-                    retry_at: Instant::now(),
-                    recovering: None,
-                    next_health: Instant::now() + Duration::from_secs(2),
-                    health_failures: 0,
-                });
-                Ok(json!({"ok":true,"enabled":true}))
+                buf.truncate(n);
+                Ok(buf)
+            })();
+            match reply_res {
+                Ok(reply) => Ok(json!({"ok":true,"reply_hex":hex_encode(&reply)})),
+                Err(e) => Ok(json!({"ok":true,"error":format!("查询内网 DNS ({server}) 失败: {e}")})),
             }
-            "dns_artifact_begin" | "dns_artifact_part" | "dns_artifact_commit" => crate::dns_artifact::handle(&value).unwrap(),
-            "dns_settings" => {
-                let settings = crate::dns_settings::DnsSettings::from_request(&value)?;
-                let session = session.as_mut().ok_or_else(||err("TUN 未运行"))?;
-                let mut next = session.config.clone();
-                settings.apply(&mut next);
-                crate::dns_settings::hot_apply(session.process()?,&session.config,&next)?;
-                session.config = next;
-                Ok(json!({"ok":true,"enabled":true,"dns_settings_version":3,"dns_settings_sha256":crate::dns_artifact::settings_digest(&settings)?}))
-            }
-            "process_rules" => {
-                let names = crate::tun_bridge::process_list(&value)?;
-                let session = session.as_mut().ok_or_else(|| err("TUN 未运行"))?;
-                let mut next = session.config.clone();
-                crate::tun_bridge::apply_processes(&mut next, &names)?;
-                session.process()?.configure(next.clone())?;
-                session.config = next;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "flush_fakeip" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?.request("POST", "/cache/fakeip/flush", None)?;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "connections" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                let raw = session.process()?.request("GET", "/connections", None)?;
-                Ok(crate::tun_bridge::compact_connections_response(&raw))
-            }
-            "dns_endpoint" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?;
-                Ok(json!({"ok":true,"address":session.config["dns"]["listen"]}))
-            }
-            "flush_dns" => {
-                let session = session.as_ref().ok_or_else(|| err("TUN 未运行"))?;
-                session.process()?.request("POST", "/cache/dns/flush", None)?;
-                Ok(json!({"ok":true,"enabled":true}))
-            }
-            "stop" => {
-                session.take();
-                crate::dns_artifact::clear();
-                Ok(json!({"ok":true,"enabled":false}))
-            }
-            "status" => {
-                if session.as_ref().is_some_and(|s|!process_alive(s.pid)) {session.take();}
-                let enabled=session.is_some();
-                let recovering=session.as_mut().and_then(|s| {
-                    if !s.process.as_mut().is_some_and(|p| p.alive()) {
-                        Some(s.recovering.clone().unwrap_or_else(|| "协议内核恢复中".to_owned()))
-                    } else {
-                        s.recovering.clone()
-                    }
-                });
-                Ok(json!({"ok":true,"enabled":enabled,"recovering":recovering,"dns_settings_version":3}))
-            }
-            "lan_probe_tcp" => {
-                let tun_running = session.is_some();
-                drop(session);
-                let ip: std::net::IpAddr = value
-                    .get("ip")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse().ok())
-                    .filter(|&ip| crate::lan::is_lan_ip(ip))
-                    .ok_or_else(|| err("仅允许探测局域网私网目标"))?;
-                let ports: Vec<u16> = value
-                    .get("ports")
-                    .and_then(Value::as_array)
-                    .ok_or_else(|| err("缺少探测端口"))?
-                    .iter()
-                    .filter_map(Value::as_u64)
-                    .filter_map(|p| u16::try_from(p).ok())
-                    .filter(|&p| p > 0)
-                    .take(4)
-                    .collect();
-                if ports.is_empty() {
-                    return Err(err("探测端口为空"));
-                }
-                let timeout_ms = value
-                    .get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(400)
-                    .clamp(50, 1200);
-                let iface = value.get("interface").and_then(Value::as_str);
-                let if_index = resolve_lan_if_index(ip, iface, tun_running);
-                let timeout = Duration::from_millis(timeout_ms);
-                let started = Instant::now();
-                let mut last_err = String::from("内网端口未响应");
-                for port in ports {
-                    let addr = std::net::SocketAddr::new(ip, port);
-                    match crate::darwin::connect_tcp_with_index(addr, timeout, if_index) {
-                        Ok(sock) => {
-                            let _ = sock.shutdown(std::net::Shutdown::Both);
-                            let ms = started.elapsed().as_millis() as u64;
-                            return Ok(json!({"ok":true,"reachable":true,"port":port,"latency_ms":ms}));
-                        }
-                        Err(e) => {
-                            last_err = format!("内网探测 {addr} 失败: {e}");
-                        }
-                    }
-                }
-                Ok(json!({"ok":true,"reachable":false,"error":last_err}))
-            }
-            "lan_dns_query" => {
-                let tun_running = session.is_some();
-                drop(session);
-                let server: std::net::SocketAddr = value
-                    .get("server")
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse().ok())
-                    .filter(|s: &std::net::SocketAddr| crate::lan::is_lan_ip(s.ip()))
-                    .ok_or_else(|| err("仅允许查询局域网私网 DNS"))?;
-                let query = value
-                    .get("query_hex")
-                    .and_then(Value::as_str)
-                    .filter(|s| s.len() <= 1024)
-                    .and_then(hex_decode)
-                    .filter(|q| (12..=512).contains(&q.len()) && (q[2] & 0x80) == 0)
-                    .ok_or_else(|| err("无效的 DNS 查询载荷"))?;
-                let timeout_ms = value
-                    .get("timeout_ms")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(400)
-                    .clamp(50, 1200);
-                let iface = value.get("interface").and_then(Value::as_str);
-                let if_index = resolve_lan_if_index(server.ip(), iface, tun_running);
-                let local: std::net::SocketAddr = if server.is_ipv6() {
-                    "[::]:0".parse().unwrap()
-                } else {
-                    "0.0.0.0:0".parse().unwrap()
-                };
-                let timeout = Duration::from_millis(timeout_ms);
-                let reply_res = (|| -> io::Result<Vec<u8>> {
-                    let sock = crate::darwin::bind_udp_with_index(local, if_index)?;
-                    sock.set_read_timeout(Some(timeout))?;
-                    sock.set_write_timeout(Some(timeout))?;
-                    sock.connect(server)?;
-                    sock.send(&query)?;
-                    let mut buf = vec![0u8; 4096];
-                    let n = sock.recv(&mut buf)?;
-                    if n < 12 || buf[0..2] != query[0..2] {
-                        return Err(err("内网 DNS 响应事务 ID 不匹配"));
-                    }
-                    buf.truncate(n);
-                    Ok(buf)
-                })();
-                match reply_res {
-                    Ok(reply) => Ok(json!({"ok":true,"reply_hex":hex_encode(&reply)})),
-                    Err(e) => Ok(json!({"ok":true,"error":format!("查询内网 DNS ({server}) 失败: {e}")})),
-                }
-            }
-            _ => Err(err("未知服务操作")),
         }
-    })();
-    result
+        _ => service_unix::handle(pid, value, &STOP),
+    }
 }
 
 fn run(owner: u32) -> io::Result<()> {
@@ -676,215 +446,7 @@ fn run(owner: u32) -> io::Result<()> {
     let _ = fs::remove_file(SOCKET);
     let listener = UnixListener::bind(SOCKET)?;
     fs::set_permissions(SOCKET, fs::Permissions::from_mode(0o666))?;
-    let watcher = thread::spawn(|| {
-        enum CoreAction {
-            Restart {
-                pid: u32,
-                previous: Option<crate::managed::CoreProcess>,
-                config: Value,
-            },
-            Reconfigure {
-                pid: u32,
-                process: crate::managed::CoreProcess,
-                config: Value,
-                changed: bool,
-            },
-        }
-        while !STOP.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(250));
-            let refresh_work = {
-                let mut session = SESSION.lock().unwrap();
-                if session.as_ref().is_some_and(|s| !process_alive(s.pid)) {
-                    session.take();
-                    None
-                } else if let Some(s) = session.as_mut() {
-                    s.egress.take().map(|egress| (s.pid, egress))
-                } else {
-                    None
-                }
-            };
-            let Some((pid, mut egress)) = refresh_work else {
-                continue;
-            };
-            let refresh_result = egress.refresh();
-            let has_routes = egress.routes.any();
-            let (changed, health_work) = {
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    drop(session);
-                    drop(egress);
-                    continue;
-                };
-                s.egress = Some(egress);
-                let changed = match refresh_result {
-                    Ok(changed) => changed,
-                    Err(error) => {
-                        s.recovering = Some(error.to_string());
-                        continue;
-                    }
-                };
-                if !has_routes {
-                    s.recovering = Some(
-                        io::Error::new(io::ErrorKind::NotConnected, "等待网络恢复").to_string(),
-                    );
-                    continue;
-                }
-                let alive = s.process.as_mut().is_some_and(|p| p.alive());
-                let health_work = if alive && s.next_health <= Instant::now() {
-                    s.next_health = Instant::now() + Duration::from_secs(2);
-                    s.process
-                        .as_ref()
-                        .map(|process| process.health_probe(s.config.clone()))
-                } else {
-                    None
-                };
-                (changed, health_work)
-            };
-            if let Some(probe) = health_work {
-                let health = probe.verify();
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    continue;
-                };
-                if s.process.as_ref().is_some_and(|p| p.matches_probe(&probe))
-                    && s.config["dns"]["listen"].as_str() == probe.dns_listen()
-                {
-                    match health {
-                        Ok(()) => s.health_failures = 0,
-                        Err(error) => {
-                            s.health_failures = s.health_failures.saturating_add(1);
-                            if s.health_failures < 3 {
-                                s.recovering = Some(error.to_string());
-                                continue;
-                            }
-                        }
-                    }
-                }
-            }
-            let action = {
-                let mut session = SESSION.lock().unwrap();
-                let Some(s) = session
-                    .as_mut()
-                    .filter(|s| s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed))
-                else {
-                    continue;
-                };
-                let alive = s.process.as_mut().is_some_and(|p| p.alive());
-                if !alive || s.health_failures >= 3 {
-                    if !alive && s.retry_at > Instant::now() {
-                        s.recovering
-                            .get_or_insert_with(|| "协议内核恢复中".to_owned());
-                        None
-                    } else {
-                        s.retry_at = Instant::now() + Duration::from_secs(3);
-                        s.next_health = Instant::now() + Duration::from_secs(3);
-                        Some(CoreAction::Restart {
-                            pid,
-                            previous: s.process.take(),
-                            config: s.config.clone(),
-                        })
-                    }
-                } else if s.health_failures != 0 {
-                    s.recovering = Some("TUN 内核健康检查失败，正在确认".to_owned());
-                    None
-                } else if changed || s.recovering.is_some() {
-                    s.process.take().map(|process| CoreAction::Reconfigure {
-                        pid,
-                        process,
-                        config: s.config.clone(),
-                        changed,
-                    })
-                } else {
-                    None
-                }
-            };
-            match action {
-                Some(CoreAction::Restart {
-                    pid,
-                    previous,
-                    mut config,
-                }) => {
-                    if let Some(mut previous) = previous {
-                        previous.terminate_failed_tun();
-                        drop(previous);
-                    }
-                    let result = (|| {
-                        let executable = std::env::current_exe()?;
-                        let directory = executable
-                            .parent()
-                            .ok_or_else(|| err("无效服务目录"))?;
-                        let next = crate::tun_bridge::start_tun_core(
-                            &directory.join(crate::managed::CORE_BINARY_NAME),
-                            directory.join("runtime"),
-                            &mut config,
-                        )?;
-                        next.request("DELETE", "/connections", None)?;
-                        next.configure(config.clone())?;
-                        next.request("POST", "/cache/dns/flush", None)?;
-                        Ok::<_, io::Error>(next)
-                    })();
-                    let orphaned = {
-                        let mut session = SESSION.lock().unwrap();
-                        if let Some(s) = session.as_mut().filter(|s| {
-                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
-                        }) {
-                            match result {
-                                Ok(process) => {
-                                    s.process = Some(process);
-                                    s.config = config;
-                                    s.health_failures = 0;
-                                    s.recovering = None;
-                                    s.next_health = Instant::now() + Duration::from_secs(2);
-                                }
-                                Err(error) => s.recovering = Some(error.to_string()),
-                            }
-                            s.retry_at = Instant::now() + Duration::from_secs(3);
-                            None
-                        } else {
-                            result.ok()
-                        }
-                    };
-                    drop(orphaned);
-                }
-                Some(CoreAction::Reconfigure {
-                    pid,
-                    process,
-                    config,
-                    changed,
-                }) => {
-                    let result = (|| {
-                        if changed {
-                            process.request("DELETE", "/connections", None)?;
-                        }
-                        process.configure(config)?;
-                        process.request("POST", "/cache/dns/flush", None)?;
-                        Ok::<(), io::Error>(())
-                    })();
-                    let orphaned = {
-                        let mut session = SESSION.lock().unwrap();
-                        if let Some(s) = session.as_mut().filter(|s| {
-                            s.pid == pid && process_alive(s.pid) && !STOP.load(Ordering::Relaxed)
-                        }) {
-                            s.process = Some(process);
-                            s.recovering = result.err().map(|e| e.to_string());
-                            None
-                        } else {
-                            Some(process)
-                        }
-                    };
-                    drop(orphaned);
-                }
-                None => {}
-            }
-        }
-        SESSION.lock().unwrap().take();
-    });
+    let watcher = thread::spawn(|| service_unix::watch(&STOP, process_alive));
     listener.set_nonblocking(true)?;
     while !STOP.load(Ordering::Relaxed) {
         // Large DNS artifacts use sequential frames; wake as soon as the next
@@ -909,15 +471,7 @@ fn run(owner: u32) -> io::Result<()> {
                     Ok(v) => v,
                     Err(e) => json!({"ok":false,"error":e.to_string()}),
                 };
-                if send(&mut stream, &response, Instant::now() + Duration::from_secs(2)).is_ok() {
-                    let mut ack = [0];
-                    let _ = transfer(
-                        &mut stream,
-                        &mut ack,
-                        false,
-                        Instant::now() + Duration::from_secs(2),
-                    );
-                }
+                service_unix::accept_reply(service_socket::reply(&mut stream, &response));
             }
             Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => {}
             Err(_) => thread::sleep(Duration::from_millis(100)),
@@ -1132,7 +686,7 @@ fn start_launchd_broker() -> io::Result<()> {
 
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
-        if daemon_alive() && UnixStream::connect(SOCKET).is_ok() {
+        if daemon_alive() && service_socket::connect(SOCKET, deadline).is_ok() {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));

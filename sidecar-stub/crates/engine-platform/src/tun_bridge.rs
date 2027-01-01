@@ -234,6 +234,7 @@ pub struct TunBridge {
     owner: Owner,
     checked: Instant,
     cached: bool,
+    stop_requested: bool,
     stopped: bool,
     config: Value,
     dns_settings: DnsSettings,
@@ -275,6 +276,7 @@ impl TunBridge {
                     owner: Owner::Service,
                     checked: Instant::now(),
                     cached: true,
+                    stop_requested: false,
                     stopped: false,
                     config,
                     dns_settings: dns_settings.clone(),
@@ -298,6 +300,7 @@ impl TunBridge {
             owner: Owner::Local { process: Some(process), binary, directory },
             checked: Instant::now(),
             cached: true,
+            stop_requested: false,
             stopped: false,
             config,
             dns_settings: dns_settings.clone(),
@@ -396,6 +399,11 @@ impl TunBridge {
         if self.stopped {
             return false;
         }
+        // If the broker didn't confirm a stop, retain the last known state.
+        // Never send a new start while waiting to finish that stop.
+        if self.stop_requested {
+            return self.cached;
+        }
         if self.checked.elapsed() < Duration::from_millis(500) {
             return self.cached;
         }
@@ -450,10 +458,14 @@ impl TunBridge {
     pub fn recovery(&self) -> Option<&str> {
         self.recovery.as_deref()
     }
+    pub fn stop_requested(&self) -> bool {
+        self.stop_requested
+    }
     pub fn shutdown(&mut self) -> io::Result<()> {
         if self.stopped {
             return Ok(());
         }
+        self.stop_requested = true;
         match &mut self.owner {
             Owner::Local { process, .. } => {
                 process.take();

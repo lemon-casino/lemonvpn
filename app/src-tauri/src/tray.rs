@@ -2,7 +2,6 @@
 use crate::{engine::Engine, proxy_for_port, show_main};
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpStream},
     sync::{
         atomic::{AtomicBool, Ordering},
         Mutex,
@@ -16,6 +15,31 @@ use tauri::{
     Manager,
 };
 pub const TUN_ID: &str = "tray_tun";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TunState {
+    Off,
+    On,
+    Recovering,
+}
+
+impl TunState {
+    fn from_status(status: &serde_json::Value) -> Self {
+        // Older engines reported a recovery reason but no desired flag.
+        let legacy_recovery = status["desired"].as_bool().is_none()
+            && status["recovering"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty());
+        if legacy_recovery || (status["desired"] == true && status["enabled"] != true) {
+            Self::Recovering
+        } else if status["enabled"] == true {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+
 pub struct TrayUi {
     proxy: CheckMenuItem<tauri::Wry>,
     tun: CheckMenuItem<tauri::Wry>,
@@ -24,7 +48,7 @@ pub struct TrayUi {
     refreshing: AtomicBool,
     refresh_pending: AtomicBool,
     can_hide: bool,
-    last: Mutex<Option<(bool, bool, bool, bool)>>,
+    last: Mutex<Option<(bool, bool, TunState, bool)>>,
 }
 impl TrayUi {
     pub fn stopped(&self) -> bool {
@@ -114,10 +138,7 @@ pub fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
 }
 
 fn tun_status(port: u16) -> Result<serde_json::Value, String> {
-    let mut stream = TcpStream::connect_timeout(
-        &SocketAddr::from(([127, 0, 0, 1], port)),
-        Duration::from_millis(300),
-    )
+    let mut stream = lemonvpn_engine_platform::managed::connect_loopback(port, Duration::from_millis(700))
     .map_err(|e| e.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_millis(700)))
@@ -208,11 +229,14 @@ pub fn refresh(app: &tauri::AppHandle) {
                         let values = (
                             running && proxy.enabled,
                             running && proxy.supported,
-                            running
-                                && tun
-                                    .as_ref()
-                                    .map(|v| v["enabled"].as_bool() == Some(true))
-                                    .unwrap_or(previous.is_some_and(|v| v.2)),
+                            if running {
+                                tun.as_ref()
+                                    .map(TunState::from_status)
+                                    .or_else(|| previous.map(|v| v.2))
+                                    .unwrap_or(TunState::Off)
+                            } else {
+                                TunState::Off
+                            },
                             running
                                 && tun
                                     .as_ref()
@@ -235,7 +259,12 @@ pub fn refresh(app: &tauri::AppHandle) {
                             if !ui.stopped() && !ui.busy.load(Ordering::Acquire) {
                                 let _ = ui.proxy.set_checked(values.0);
                                 let _ = ui.proxy.set_enabled(values.1);
-                                let _ = ui.tun.set_checked(values.2);
+                                let _ = ui.tun.set_text(if values.2 == TunState::Recovering {
+                                    "TUN 模式（恢复中）"
+                                } else {
+                                    "TUN 模式"
+                                });
+                                let _ = ui.tun.set_checked(values.2 != TunState::Off);
                                 let _ = ui.tun.set_enabled(values.3);
                             }
                         }
@@ -269,7 +298,7 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
             // Native check items toggle on click. Keep the confirmed state while
             // authorization and the engine operation are still in progress.
             let _ = ui.proxy.set_checked(previous.0);
-            let _ = ui.tun.set_checked(previous.2);
+            let _ = ui.tun.set_checked(previous.2 != TunState::Off);
         }
         let _ = ui.proxy.set_enabled(false);
         let _ = ui.tun.set_enabled(false);
@@ -289,8 +318,9 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
                 if current["supported"].as_bool() != Some(true) {
                     return Err("当前环境不支持 TUN 模式".into());
                 }
+                let enable = TunState::from_status(&current) == TunState::Off;
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if current["enabled"].as_bool() != Some(true) {
+                if enable {
                     let service = crate::integration::status();
                     #[cfg(target_os = "linux")]
                     let dormant = lemonvpn_engine_platform::service_linux::needs_start();
@@ -301,9 +331,12 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
                         crate::integration::service_action(&resources, true)?;
                     }
                 }
-                crate::set_tun(engine.port(), current["enabled"].as_bool() != Some(true))
+                crate::set_tun(engine.port(), enable)
             } else {
-                crate::set_system_proxy(&engine, !proxy_for_port(engine.system_proxy_port()).enabled)
+                crate::set_system_proxy(
+                    &engine,
+                    !proxy_for_port(engine.system_proxy_port()).enabled,
+                )
             }
         })();
         ui.busy.store(false, Ordering::Release);
@@ -325,6 +358,33 @@ pub fn toggle(app: &tauri::AppHandle, tun: bool) {
         }
         refresh(&handle);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TunState;
+    use serde_json::json;
+
+    #[test]
+    fn tun_keeps_the_toggle_checked_during_recovery() {
+        for status in [
+            json!({"enabled":false, "desired":true}),
+            json!({"enabled":false, "recovering":"retry"}),
+        ] {
+            assert_eq!(TunState::from_status(&status), TunState::Recovering);
+        }
+        for status in [
+            json!({"enabled":false, "desired":false, "recovering":"old error"}),
+            json!({"enabled":false, "recovering":" "}),
+            json!({"enabled":false}),
+        ] {
+            assert_eq!(TunState::from_status(&status), TunState::Off);
+        }
+        assert_eq!(
+            TunState::from_status(&json!({"enabled":true})),
+            TunState::On
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
